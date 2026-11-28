@@ -133,11 +133,18 @@ compatibility, runtime or inventory problem; this is not verification. Raw
 evidence stays available on E. Entry, refresh and explicit suggestions use a
 separate discovery progress view with PROGRESS, TASKS / STATUS and RESULT.
 Show observed inventory, release lookup, suggestions and assessment states,
-with a successful-task count and no invented progress. Complete discovery
-opens the dashboard automatically. Incomplete evidence permits explicit Enter
-only for an accepted current inventory and snapshot; failed discovery stays
-on the progress view with D details, F5 retry and Esc back. Local target edits
-and reset retain the dashboard; no discovery panel replaces plan details.
+with a completed-task count and no invented progress. Discovery without findings
+opens the dashboard automatically. Completed checks with unresolved compatibility
+or conflicts show Review, count as completed, and require explicit Continue;
+this is not verified compatibility. Actual retrieval failures and exhausted
+lookup budgets show Partial, with F5 retry. RESULT names the affected component,
+target, source and observed reason; scroll with arrows/Page Up/Page Down or use
+D for all available evidence and versions. Missing upstream evidence is not
+proof of incompatibility or a promise that retry will fix it. Error categories
+are sanitized; when no specific diagnostic was recorded, say so. Enter is
+available only for an accepted current inventory and snapshot. Esc returns to
+the menu. Local target edits and reset retain the dashboard; no discovery panel
+replaces plan details.
 A failed inventory refresh invalidates the previous review and hides stale rows.
 The worker uses the
 existing bounded requests and cooperative cancellation on exit, not forced

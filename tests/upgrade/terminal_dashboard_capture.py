@@ -73,6 +73,18 @@ def capture(screen, language):
             result.append(dict(scenario='discovery', height=h, width=w, color=bool(menu.colors),
                                lines=[screen.instr(y, 0).decode('utf-8', errors='replace').rstrip()
                                       for y in range(h)]))
+        # Completed evidence can contain unresolved findings. Capture a narrow
+        # diagnostic panel and its scroll indicator before returning to progress.
+        dashboard.future = None
+        dashboard._discovery_states.update(releases='done', suggestions='done', assessment='review')
+        for h, w in ((16, 50), (30, 120)):
+            curses.resizeterm(h, w)
+            assert dashboard._draw()
+            result.append(dict(scenario='findings', height=h, width=w, color=bool(menu.colors),
+                               lines=[screen.instr(y, 0).decode('utf-8', errors='replace').rstrip()
+                                      for y in range(h)]))
+        dashboard.future = Future()
+        dashboard._discovery_states.update(releases='running', suggestions='pending', assessment='pending')
         # Read actual curses cell attributes, not only the FakeScreen calls.
         # Compare low/peak phases at the same size so only the marker can vary.
         curses.resizeterm(30, 120)

@@ -358,7 +358,7 @@ with ThreadPoolExecutor(max_workers=1) as pool:
             time.sleep(0.15)
 assert dashboard.model is not None and dashboard.snapshot is not None
 assert dashboard._inventory_valid and not dashboard.error
-if dashboard._discovery_incomplete():
+if dashboard._discovery_screen is not None:
     assert dashboard._discovery_screen == 'full'
     assert dashboard._discovery_can_continue()
     assert not dashboard._discovery_key(10, None)
