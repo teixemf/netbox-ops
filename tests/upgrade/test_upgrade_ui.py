@@ -510,6 +510,57 @@ class UpgradeTuiTests(InterfaceFixture):
                               dashboard._overview_lines())
             self.assertFalse(dashboard._enabled('execute'))
 
+    def test_discovery_findings_details_and_scroll(self):
+        from concurrent.futures import Future
+        from netbox_ops.plugin_compatibility import CompatibilityEvidence
+        from netbox_ops.upgrade_targets import TargetAssessment, TargetRow, TargetSnapshot
+
+        for language in LANGUAGES:
+            dashboard, menu = self._dashboard(dimensions=(16, 50), language=language)
+            request = dashboard.model.request('assess')
+            rows = (TargetRow(None, '4.4.0', request.selection.netbox, TargetAssessment('warning', 'verified')),
+                    TargetRow('demo-plugin', '1.0.0', '2.0.0', TargetAssessment('conflict', 'verified', (
+                        CompatibilityEvidence('PluginConfig', 'Requires another NetBox release', 'blocks'),
+                        CompatibilityEvidence('PyPI', 'Missing explicit dependency', 'unknown'),
+                        CompatibilityEvidence('Release', 'Supporting evidence', 'supports'),
+                    ))))
+            snapshot = TargetSnapshot(request, request.selection, rows, 'conflict', (), False)
+            dashboard._discovery_screen = 'full'
+            dashboard._discovery_states = dict(inventory='done', releases='done',
+                                               suggestions='done', assessment='review')
+            dashboard.future = Future()
+            dashboard.future.set_result(snapshot)
+            dashboard._poll()
+            self.assertFalse(dashboard._discovery_incomplete())
+            self.assertTrue(dashboard._discovery_can_continue())
+            self.assertEqual(dashboard._discovery_screen, 'full')
+            self.assertFalse(dashboard._enabled('execute'))
+            self.assertTrue(dashboard._draw())
+            self.assertTrue(any('4/4' in text for _, _, text, _ in menu.stdscr.frames[-1]))
+            lines = dashboard._discovery_result_lines()
+            self.assertIn('demo-plugin 2.0.0', lines[0][0])
+            self.assertEqual(lines[0][1], 'failure')
+            self.assertGreater(dashboard._discovery_result_limit, 0)
+            dashboard._discovery_key(curses.KEY_END, Mock())
+            self.assertGreater(dashboard._discovery_result_offset, 0)
+            self.assertTrue(dashboard._draw())
+            menu.stdscr.dimensions = (40, 120)
+            self.assertTrue(dashboard._draw())
+            self.assertEqual(dashboard._discovery_result_offset, 0)
+            with patch.object(menu, '_show_lines') as show:
+                dashboard._discovery_key(ord('d'), Mock())
+                details = str(show.call_args.args[1])
+                self.assertIn('1.0.0', details)
+                self.assertIn('2.0.0', details)
+                self.assertIn('Supporting evidence', details)
+                self.assertIn('PluginConfig', details)
+            with patch.object(dashboard, '_start') as start:
+                dashboard._discovery_key(curses.KEY_F5, Mock())
+                start.assert_not_called()
+            dashboard._discovery_key(10, Mock())
+            self.assertIsNone(dashboard._discovery_screen)
+            self.assertFalse(dashboard._enabled('execute'))
+
     def test_picker_scrolls_continuous_catalogue_and_keeps_status_colors(self):
         from concurrent.futures import Future
         from netbox_ops.upgrade_targets import TargetModel

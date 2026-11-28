@@ -37,6 +37,7 @@ class _Budget:
         self.cancelled = cancelled
         self.remaining = limit
         self.failed = set()
+        self.failed_attempts = 0
 
     def take(self, cost: int) -> None:
         if self.cancelled is not None and self.cancelled():
@@ -297,12 +298,14 @@ class TargetModel:
             return cache[key]
         identity = (id(cache), key)
         if identity in budget.failed:
+            budget.failed_attempts += 1
             raise CompatibilityError('Metadata retrieval failed in this request')
         budget.take(cost)
         try:
             value = loader()
         except (CompatibilityError, OSError, URLError, TimeoutError, ValueError):
             budget.failed.add(identity)
+            budget.failed_attempts += 1
             raise
         return self._cache_put(cache, key, value, limit)
 
@@ -525,19 +528,21 @@ class TargetModel:
             selection, warnings, partial = self._suggest(selection, budget)
             notes.extend(warnings)
             if progress is not None:
-                progress('suggestions', 'partial' if partial or warnings else 'done', None)
+                progress('suggestions', 'partial' if partial or budget.failed_attempts else
+                         'review' if warnings else 'done', None)
         budget.take(0)
         if progress is not None:
             progress('assessment', 'running', None)
+        failures_before = budget.failed_attempts
         rows = self._rows(selection, budget)
         pending = any(row.assessment.pending for row in rows)
         partial = partial or pending
         if progress is not None:
-            incomplete = pending or any(
-                row.assessment.status == 'unchecked' or row.assessment.availability == 'unknown'
-                or any(item.status == 'unknown' for item in row.assessment.evidence)
-                for row in rows)
-            progress('assessment', 'partial' if incomplete else 'done', None)
+            # Missing compatibility declarations are findings, not unfinished work.
+            # Keep actual failed retrievals and exhausted lookup budgets distinct.
+            incomplete = pending or budget.failed_attempts > failures_before
+            findings = any(row.assessment.status != 'supported' for row in rows)
+            progress('assessment', 'partial' if incomplete else 'review' if findings else 'done', None)
         if request.action == 'suggest' and not partial:
             # A subsequent explicit suggestion can retry uncertain evidence;
             # only continuations reuse the completed search decisions.

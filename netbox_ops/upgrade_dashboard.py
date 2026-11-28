@@ -60,6 +60,9 @@ class UpgradeDashboard:
         self._discovery_screen = None
         self._discovery_request = 'suggest'
         self._discovery_error_detail = ''
+        self._discovery_result_offset = 0
+        self._discovery_result_limit = 0
+        self._discovery_result_page = 1
         self._discovery_states = {}
         self._discovery_events = SimpleQueue()
         self._preview_context = None
@@ -127,6 +130,7 @@ class UpgradeDashboard:
         self._discovery_screen = 'full'
         self._discovery_request = action
         self._discovery_error_detail = ''
+        self._discovery_result_offset = 0
         self._discovery_states = {'inventory': 'pending', 'releases': 'pending',
                                   'suggestions': 'pending' if action == 'suggest' else 'not_applicable',
                                   'assessment': 'pending'}
@@ -157,6 +161,7 @@ class UpgradeDashboard:
         self.error = ''
         request = self.model.request(action)
         self._discovery_error_detail = ''
+        self._discovery_result_offset = 0
         if action == 'suggest' and self._discovery_screen is None:
             self._discovery_screen = 'suggest'
             self._discovery_request = action
@@ -271,7 +276,7 @@ class UpgradeDashboard:
 
     def _discovery_incomplete(self):
         return bool(self._discovery_states and any(
-            state not in ('done', 'not_applicable') for state in self._discovery_states.values()))
+            state not in ('done', 'review', 'not_applicable') for state in self._discovery_states.values()))
 
     def _name(self, component):
         return component or 'NetBox'
@@ -705,22 +710,60 @@ class UpgradeDashboard:
                 and self.model is not None and self.snapshot is not None
                 and self.snapshot.selection == self.model.selection)
 
-    def _discovery_result_lines(self):
+    def _discovery_result_lines(self, *, full=False):
         if self.future is not None:
             return [('—', 'muted')]
         if self.error:
             return [(self._discovery_error_detail or self.error, 'failure')]
-        lines = [(self.t('ut_discovery_incomplete_retry'), 'warning')]
-        if self.snapshot:
-            lines.extend((warning, 'warning') for warning in self.snapshot.warnings)
-        return lines
+        t = self.t
+        snapshot = self.snapshot
+        lines = []
+        if snapshot is not None:
+            rows = snapshot.rows
+            # Core evidence also aggregates final plugin findings. Show those
+            # once under the plugin, retaining distinct stage-specific evidence.
+            duplicates = {(row.component, f'{row.target}: {item.source}: {item.detail}', item.status)
+                          for row in rows if row.component is not None
+                          for item in row.assessment.evidence}
+            groups = []
+            for row in rows:
+                evidence = [item for item in row.assessment.evidence
+                            if full or item.status in ('blocks', 'unknown', 'warns')]
+                if row.component is None:
+                    evidence = [item for item in evidence
+                                if (item.source, item.detail, item.status) not in duplicates]
+                if full:
+                    lines.extend(self._component_lines(row))
+                    continue
+                if not evidence and row.assessment.status in ('warning', 'conflict', 'unchecked'):
+                    evidence = []
+                    if row.component is not None or not duplicates:
+                        groups.append((1, [(f'{self._name(row.component)} {row.target}: '
+                                            + t('ut_discovery_reason_unavailable'), 'warning')]))
+                if evidence:
+                    priority = {'blocks': 0, 'unknown': 1, 'warns': 2}
+                    evidence.sort(key=lambda item: priority[item.status])
+                    groups.append((priority[evidence[0].status], [
+                        (f'{self._name(row.component)} {row.target}: {item.source}: {item.detail}',
+                         'failure' if item.status == 'blocks' else 'warning') for item in evidence]))
+            if full:
+                lines.insert(0, (f'NetBox {t("ut_col_target")}: {snapshot.selection.netbox}', 'section'))
+            else:
+                for _, group in sorted(groups, key=lambda group: group[0]):
+                    lines.extend(group)
+            lines.extend((warning, 'warning') for warning in snapshot.warnings)
+        if not lines:
+            lines.append((t('ut_discovery_reason_unavailable'), 'warning'))
+        return list(dict.fromkeys(lines))
 
     def _draw_discovery(self):
         """Show observed read-only phases; never infer success from a finished worker."""
         menu, t = self.menu, self.t
         busy = self.future is not None
+        incomplete = self._discovery_incomplete()
         hint = t('ut_discovery_busy_hint' if busy else
-                 'ut_discovery_continue_hint' if self._discovery_can_continue() else
+                 'ut_discovery_continue_hint' if self._discovery_can_continue() and incomplete else
+                 'ut_discovery_review_hint' if self._discovery_can_continue() else
                  'ut_discovery_failed_hint')
         frame = menu._frame(t('ut_discovery_title'), hint)
         if not frame:
@@ -730,14 +773,15 @@ class UpgradeDashboard:
         tasks = [(task, state) for task, state in self._discovery_states.items()
                  if state != 'not_applicable' and
                  (self._discovery_screen != 'suggest' or task in ('suggestions', 'assessment'))]
-        done = sum(state == 'done' for _, state in tasks)
+        done = sum(state in ('done', 'review') for _, state in tasks)
         count = f'{done}/{len(tasks)}' if tasks else '—'
         gap = 1 if h >= 22 else 0
         menu._paint(3, 2, w - 4, 3)
         menu._put(3, 3, t('nbo_progress_heading'), 'section')
         current = next((t('ut_discovery_' + task) for task, state in tasks if state == 'running'),
                        t('ut_checking') if busy else
-                       t('ut_discovery_partial') if not self.error else t('nbo_task_state_failed'))
+                       t('nbo_task_state_failed') if self.error else
+                       t('ut_discovery_partial') if incomplete else t('ut_discovery_complete_review'))
         menu._put(4, 3, _clip(current, width), 'failure' if self.error else 'title')
         length = min(50, width - len(count) - 3)
         filled = length * done // len(tasks) if tasks else 0
@@ -747,9 +791,10 @@ class UpgradeDashboard:
         menu._paint(task_y, 2, w - 4, len(tasks) + 1)
         menu._put(task_y, 3, t('nbo_task_header'), 'section')
         labels = {state: t('nbo_task_state_' + state) for state in ('running', 'done', 'failed', 'not_run')}
-        labels.update(pending='', partial=t('ut_discovery_partial'))
+        labels.update(pending='', partial=t('ut_discovery_partial'), review=t('ut_discovery_review'))
         status_width = max(map(len, labels.values()))
-        styles = {'done': 'success', 'running': 'title', 'failed': 'failure', 'partial': 'warning'}
+        styles = {'done': 'success', 'running': 'title', 'failed': 'failure',
+                  'partial': 'warning', 'review': 'warning'}
         for y, (task, state) in enumerate(tasks, task_y + 1):
             menu._put(y, 3, task_marker(state) + ' ' + labels[state].ljust(status_width),
                       styles.get(state, 'muted'))
@@ -761,9 +806,17 @@ class UpgradeDashboard:
         lines = [(part, style) for text, style in self._discovery_result_lines()
                  for part in menu._backup_wrap(text, width)]
         result_height = min(len(lines) + 1, h - 2 - result_y)
+        page = max(1, result_height - 1)
+        self._discovery_result_page = page
+        self._discovery_result_limit = max(0, len(lines) - page)
+        self._discovery_result_offset = min(self._discovery_result_offset, self._discovery_result_limit)
+        offset = self._discovery_result_offset
         menu._paint(result_y, 2, w - 4, result_height)
         menu._put(result_y, 3, t('nbo_result_heading'), 'section')
-        for y, (line, style) in enumerate(lines[:result_height - 1], result_y + 1):
+        if self._discovery_result_limit:
+            indicator = f'↑↓ {offset + 1}-{min(offset + page, len(lines))}/{len(lines)}'
+            menu._put(result_y, w - len(indicator) - 3, indicator, 'muted')
+        for y, (line, style) in enumerate(lines[offset:offset + page], result_y + 1):
             menu._put(y, 3, line, style)
         menu.stdscr.refresh()
         return True
@@ -774,7 +827,19 @@ class UpgradeDashboard:
             return True
         if self.future is not None:
             return False
-        if key == curses.KEY_F5:
+        if key in _MOVE:
+            page = self._discovery_result_page
+            offset = self._discovery_result_offset
+            if key == curses.KEY_HOME:
+                offset = 0
+            elif key == curses.KEY_END:
+                offset = self._discovery_result_limit
+            elif key in (curses.KEY_UP, ord('k'), curses.KEY_PPAGE):
+                offset -= page if key == curses.KEY_PPAGE else 1
+            else:
+                offset += page if key == curses.KEY_NPAGE else 1
+            self._discovery_result_offset = max(0, min(offset, self._discovery_result_limit))
+        elif key == curses.KEY_F5 and self._discovery_incomplete():
             # A bounded assessment/suggestion can continue with the current
             # model's caches. Refresh inventory when it or releases failed.
             continue_assessment = (self._discovery_can_continue()
@@ -786,20 +851,19 @@ class UpgradeDashboard:
                 self._start(pool, self._discovery_request)
         elif key in (ord('d'), ord('D')):
             self.menu._show_lines(self.t('ut_discovery_title'),
-                                  [*self._discovery_lines(100, compact=False),
-                                   *self._discovery_result_lines()], allow_quit=True)
+                                  self._discovery_result_lines(full=True), allow_quit=True)
         elif key in _ENTER and self._discovery_can_continue():
             self._discovery_screen = None
         return False
 
     def _discovery_lines(self, width, *, compact):
         styles = {'done': 'success', 'running': 'title', 'failed': 'failure',
-                  'partial': 'warning'}
+                  'partial': 'warning', 'review': 'warning'}
         tasks = [(task, state) for task, state in self._discovery_states.items()
                  if state != 'not_applicable']
         if not compact:
-            labels = [((self.t('nbo_task_state_' + state) if state != 'partial'
-                        else self.t('ut_discovery_partial')) if state != 'pending' else '',
+            labels = [((self.t('ut_discovery_' + state) if state in ('partial', 'review')
+                        else self.t('nbo_task_state_' + state)) if state != 'pending' else '',
                        self.t('ut_discovery_' + task), styles.get(state, 'muted'), task_marker(state))
                       for task, state in tasks]
             state_width = max((len(state) for state, _, _, _ in labels), default=0)
@@ -808,7 +872,7 @@ class UpgradeDashboard:
                                              for state in ('running', 'done', 'failed', 'not_run')))
             lines = [(f'{marker} {state:<{state_width}}  {task}', style)
                      for state, task, style, marker in labels]
-            if self.future is None:
+            if self.future is None and self._discovery_incomplete():
                 lines.append((self.t('ut_discovery_retry'), 'warning'))
             return lines
         # Compact layout keeps unstarted tasks visible without a status label.

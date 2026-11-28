@@ -96,6 +96,31 @@ class TargetModelTests(unittest.TestCase):
         self.assertEqual([call.args for call in self.fetcher.call_args_list],
                          [('demo-plugin',), ('demo-plugin', '3.0.0'), ('demo-plugin', '2.0.0')])
 
+    def test_completed_missing_evidence_is_review_not_partial(self):
+        self.versions['demo-plugin']['3.0.0'] = ('', published())
+        self.versions['demo-plugin']['2.0.0'] = ('netbox<4.6', published())
+        model = self.model()
+        progress = Mock()
+        result = model.evaluate(model.request('suggest'), progress=progress)
+        self.assertFalse(result.partial)
+        self.assertEqual(result.rows[1].assessment.status, 'warning')
+        progress.assert_any_call('suggestions', 'review', None)
+        progress.assert_any_call('assessment', 'review', None)
+
+    def test_failed_metadata_retrieval_is_partial_and_retryable(self):
+        model = self.model()
+        self.exact['demo-plugin', '1.0.0'] = TimeoutError('secret not for display')
+        progress = Mock()
+        result = model.evaluate(model.request('assess'), progress=progress)
+        self.assertTrue(model.accept(result))
+        progress.assert_any_call('assessment', 'partial', None)
+        self.assertNotIn('secret not for display', str(result))
+        self.exact.clear()
+        progress.reset_mock()
+        result = model.evaluate(model.request('assess'), progress=progress)
+        self.assertTrue(model.accept(result))
+        progress.assert_any_call('assessment', 'review', None)
+
     def test_uncertain_newer_candidate_does_not_claim_latest_compatible(self):
         self.versions['demo-plugin']['3.0.0'] = ('', published())
         model = self.model()
