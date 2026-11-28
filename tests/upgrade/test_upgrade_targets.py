@@ -342,6 +342,69 @@ class TargetModelTests(unittest.TestCase):
         with self.assertRaises(UpgradePlanError):
             TargetSelection('4.4.0', (('demo-plugin', '0.9.0'),)).plan_arguments(model.installed)
 
+    def test_ltree_probe_is_lazy_reused_and_invalidated_on_refresh(self):
+        from netbox_ops.upgrade_runtime import LtreeEvidence
+
+        self.context = replace(self.context, tags=('v4.7.3', 'v4.6.2', 'v4.5.0', 'v4.4.0'),
+                               cfg=Mock(), postgres='16.0')
+        probe = Mock(return_value=LtreeEvidence('installed', ('service and migration usable',), 'private identity'))
+        model = self.model(ltree_probe=probe)
+        model.select(None, '4.6.2')
+        self.run_request(model)
+        probe.assert_not_called()
+        model.select(None, '4.7.3')
+        result = self.run_request(model)
+        self.assertEqual(result.rows[0].assessment.ltree.status, 'installed')
+        checks = [item for _, item in result.rows[0].assessment.prerequisites if 'ltree' in item.name]
+        self.assertTrue(checks)
+        self.assertTrue(all(item.status == 'ok' for item in checks))
+        self.assertTrue(any('service and migration usable' in item.detail for item in result.rows[0].assessment.evidence))
+        probe.assert_called_once_with(self.context.cfg, self.context.installation)
+        self.run_request(model)
+        probe.assert_called_once()
+        refreshed = model.refreshed(self.context)
+        self.run_request(refreshed)
+        self.assertEqual(probe.call_count, 2)
+
+    def test_ltree_discovery_distinguishes_actual_prerequisite_states(self):
+        from netbox_ops.upgrade_runtime import LtreeEvidence
+
+        self.context = replace(self.context, tags=('v4.7.3', 'v4.6.2', 'v4.5.0', 'v4.4.0'),
+                               cfg=Mock(), postgres='16.0')
+        for status, expected, reason in (
+            ('installed', 'ok', 'installed and usable'),
+            ('available', 'unknown', 'native NetBox migration'),
+            ('missing', 'blocked', 'extension package'),
+            ('permission', 'blocked', 'creation privileges'),
+            ('unusable', 'blocked', 'schema/search path'),
+            ('mismatch', 'blocked', 'backup target'),
+            ('unknown', 'unknown', 'unverified'),
+        ):
+            with self.subTest(status=status):
+                probe = Mock(return_value=LtreeEvidence(status, ('observed detail',)))
+                result = self.run_request(self.model(ltree_probe=probe))
+                assessment = result.rows[0].assessment
+                self.assertEqual(assessment.ltree.status, status)
+                checks = [item for _, item in assessment.prerequisites if 'ltree' in item.name]
+                self.assertTrue(checks)
+                self.assertTrue(all(item.status == expected and reason in item.detail for item in checks))
+                probe.assert_called_once()
+        probe = Mock(side_effect=UpgradeExecutionError('secret failure'))
+        result = self.run_request(self.model(ltree_probe=probe))
+        self.assertEqual(result.rows[0].assessment.ltree.status, 'unknown')
+        self.assertNotIn('secret failure', str(result))
+        self.assertIn('Read-only database/runtime probe failed', result.rows[0].assessment.ltree.details)
+
+    def test_ltree_available_does_not_authorize_plugin_only_creation(self):
+        from netbox_ops.upgrade_runtime import LtreeEvidence
+
+        self.context = replace(self.context, installation=replace(self.context.installation, version='4.7.3'),
+                               tags=('v4.7.3',), cfg=Mock(), postgres='16.0')
+        result = self.run_request(self.model(ltree_probe=Mock(return_value=LtreeEvidence('available'))))
+        checks = [item for _, item in result.rows[0].assessment.prerequisites if 'ltree' in item.name]
+        self.assertTrue(checks)
+        self.assertTrue(all(item.status == 'blocked' and 'plugin-only' in item.detail for item in checks))
+
     def test_discovery_failure_keeps_installed_inventory(self):
         with (patch('netbox_ops.upgrade_targets.discover_context', return_value=self.context),
               patch('netbox_ops.upgrade_targets.official_tags',

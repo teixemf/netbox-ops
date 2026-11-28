@@ -64,6 +64,13 @@ them. Arbitrary source-only packages remain unsupported.
 
 ### PostgreSQL ltree
 
+Target discovery lazily runs the existing read-only database/runtime probe once
+per discovery context when a reviewed target requires ltree. It distinguishes
+installed and usable, available for native migration, missing extension files,
+permissions, unusable schema/type, identity mismatch and unverified results.
+Refresh repeats the probe. Preliminary evidence cannot authorize creation;
+validation, approval and execution-time checks remain independent.
+
 For NetBox 4.7 and later, the plan checks the extension in the verified
 database, service and migration contexts. It distinguishes installed/usable,
 available/installable, missing extension files, insufficient permissions,

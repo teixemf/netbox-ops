@@ -473,6 +473,7 @@
   "ut_evidence_hint": "E: Ver detalhes técnicos",
   "ut_check_ok": "OK",
   "ut_check_blocked": "Bloqueado",
+  "ut_check_required": "Necessário",
   "ut_check_unknown": "Incerto",
   "ut_action_pins": "Rever pins",
   "ut_action_pins_short": "Pins",
