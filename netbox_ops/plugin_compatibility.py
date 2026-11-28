@@ -570,6 +570,23 @@ def parse_compatibility_document(markdown: str, plugin_version: str, source: str
     return CompatibilityDeclaration(source, *matches[0], advisory=advisory)
 
 
+def _github_repo_url(candidate: object) -> tuple[str, str] | None:
+    if not isinstance(candidate, str):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (parsed.scheme != 'https' or parsed.hostname != 'github.com' or
+            parsed.username or parsed.password or port or parsed.query or parsed.fragment):
+        return None
+    parts = parsed.path.strip('/').removesuffix('.git').split('/')
+    if len(parts) == 2 and all(_PACKAGE.fullmatch(x) and x not in ('.', '..') for x in parts):
+        return tuple(parts)
+    return None
+
+
 def _github_source_repo(metadata: dict) -> tuple[str, str] | None:
     info = metadata.get('info', {})
     if not isinstance(info, dict):
@@ -582,20 +599,56 @@ def _github_source_repo(metadata: dict) -> tuple[str, str] | None:
         if not isinstance(key, str) or key.lower() not in (
                 'source', 'repository', 'source code', 'code', 'homepage', 'home page'):
             continue
-        if not isinstance(candidate, str):
-            continue
-        try:
-            parsed = urlsplit(candidate)
-            port = parsed.port
-        except ValueError:
-            continue
-        if (parsed.scheme != 'https' or parsed.hostname != 'github.com' or
-                parsed.username or parsed.password or port or parsed.query or parsed.fragment):
-            continue
-        parts = parsed.path.strip('/').removesuffix('.git').split('/')
-        if len(parts) == 2 and all(_PACKAGE.fullmatch(x) and x not in ('.', '..') for x in parts):
-            repos.add(tuple(parts))
+        repo = _github_repo_url(candidate)
+        if repo is not None:
+            repos.add(repo)
     return next(iter(repos)) if len(repos) == 1 else None
+
+
+def _legacy_github_repo(metadata: dict, opener: Callable) -> tuple[str, str] | None:
+    """Resolve a legacy PyPI homepage through a narrowly bounded GitHub transfer."""
+    info = metadata.get('info', {})
+    links = info.get('project_urls')
+    if isinstance(links, dict) and any(
+        isinstance(key, str) and key.lower() in (
+            'source', 'repository', 'source code', 'code', 'homepage', 'home page')
+        for key in links
+    ):
+        return None  # Do not override ambiguous or invalid explicit source links.
+    repo = _github_repo_url(info.get('home_page'))
+    if repo is None or normalize_name(repo[1]) != normalize_name(info['name']):
+        return None
+    url = f'https://api.github.com/repos/{repo[0]}/{repo[1]}'
+    expected_id = None
+    for attempt in range(2):
+        try:
+            request = Request(url, headers={'User-Agent': 'netbox-ops-upgrade-check',
+                                            'Accept': 'application/vnd.github+json'})
+            with opener(request, timeout=8) as response:
+                if hasattr(response, 'geturl') and response.geturl() != url:
+                    return None
+                data = response.read(128 * 1024 + 1)
+            if len(data) > 128 * 1024:
+                return None
+            result = json.loads(data)
+            if not isinstance(result, dict) or result.get('private') is not False:
+                return None
+            if expected_id is not None and result.get('id') != expected_id:
+                return None
+            canonical = _github_repo_url(result.get('html_url'))
+            if (canonical is None or result.get('full_name') != '/'.join(canonical)
+                    or normalize_name(canonical[1]) != normalize_name(repo[1])):
+                return None
+            return canonical
+        except HTTPError as exc:
+            location = exc.headers.get('Location', '') if exc.headers else ''
+            match = re.fullmatch(r'https://api\.github\.com/repositories/([1-9][0-9]{0,19})', location)
+            if attempt or exc.code not in (301, 302, 307, 308) or not match:
+                return None
+            url, expected_id = location, int(match[1])
+        except (OSError, ValueError, RecursionError):
+            return None
+    return None
 
 
 def parse_plugin_config(source_text: str, module: str, version: str,
@@ -791,6 +844,8 @@ def fetch_release_declaration(metadata: dict, version: str, *,
     # Evaluate its actual target later; never skip an accessible exact runtime gate.
     declared, _ = _netbox_requirements(info.get('requires_dist'), '4.0.0')
     explicit_range = bool(declared) and all(item.status in ('supports', 'blocks') for item in declared)
+    if repo is None:
+        repo = _legacy_github_repo(metadata, opener)
     if repo is None:
         return None if preliminary and explicit_range else _distribution_gate(metadata, version, opener)
     owner, name = repo

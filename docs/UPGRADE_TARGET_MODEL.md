@@ -32,8 +32,8 @@ out Git tags or invokes pip preflight.
 
 ## Evidence and bounds
 
-Each request permits at most 12 uncached lookups, charging a documentation
-lookup for its potential two requests. Release/documentation fetches retain
+Each request permits at most 12 lookup-budget units, charging a bounded
+release-documentation resolution two units (not a raw HTTP request count). Release/documentation fetches retain
 the existing eight-second per-request timeout and fixed hosts. Picker pages
 have at most eight rows. Raw responses use small bounded LRU caches; completed
 exact assessments are keyed by package, version, NetBox target and Python in
@@ -52,6 +52,9 @@ report unresolved NetBox support once rather than warning about absent optional
 metadata. Prefer exact-tag COMPATIBILITY.md, then an unambiguous exact-version
 row from the default-branch COMPATIBILITY.md. Check accessible exact-release
 PluginConfig runtime bounds even when the matrix or PyPI supplies support.
+Legacy PyPI homepages may be resolved through the fixed GitHub API when no
+explicit source link exists. Allow at most one verified same-host numeric
+repository transfer, and require a matching public repository name/identity.
 README is a fallback, and preliminary assessment avoids artifact downloads
 when the existing range or matrix is sufficient. Full validation still checks
 verified artifact evidence when exact runtime gates are absent.

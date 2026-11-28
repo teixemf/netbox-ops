@@ -386,7 +386,7 @@ class OrchestrationTests(unittest.TestCase):
                                       digests={'sha256': '0' * 64 if case == 'bad-digest'
                                                else hashlib.sha256(data).hexdigest()}))
                 metadata = {'info': {'name': module, 'version': version,
-                                     'home_page': 'https://github.com/minitriga/netbox-reorder-rack/',
+                                     'home_page': 'https://example.invalid/netbox-reorder-rack/',
                                      'project_urls': {'Bug Tracker':
                                                       'https://github.com/minitriga/netbox-reorder-rack/issues'}},
                             'urls': files}
@@ -500,6 +500,40 @@ class OrchestrationTests(unittest.TestCase):
             fetch_release_declaration(metadata, '2.0.0', opener=lambda *_a, **_kw: FakeResponse(b''),
                                       preliminary=True)
             artifact.assert_called_once()
+
+    def test_legacy_homepage_resolves_only_verified_github_transfer(self):
+        from urllib.error import HTTPError
+        from netbox_ops.plugin_compatibility import fetch_release_declaration
+
+        metadata = {'info': {'name': 'netbox-reorder-rack', 'version': '1.1.4',
+                             'home_page': 'https://github.com/minitriga/netbox-reorder-rack/',
+                             'project_urls': {'Bug Tracker': 'https://github.com/minitriga/netbox-reorder-rack/issues'}}}
+        original = 'https://api.github.com/repos/minitriga/netbox-reorder-rack'
+        transferred = 'https://api.github.com/repositories/123'
+        canonical = 'https://github.com/netbox-community/netbox-reorder-rack'
+        matrix = b'|Release|Minimum NetBox Version|Maximum NetBox Version|\n|1.1.4|4.3.0|4.5.x|'
+        for destination, identity in ((transferred, 123), (transferred, 456),
+                                      ('https://example.invalid/repositories/123', 123)):
+            calls = []
+            def opener(request, timeout):
+                url = request.full_url
+                calls.append(url)
+                if url == original:
+                    raise HTTPError(url, 301, 'moved', {'Location': destination}, None)
+                if url == transferred:
+                    return FakeResponse(json.dumps({'id': identity, 'private': False, 'html_url': canonical,
+                                                    'full_name': 'netbox-community/netbox-reorder-rack'}).encode())
+                if url.endswith('/HEAD/COMPATIBILITY.md'):
+                    return FakeResponse(matrix)
+                return FakeResponse(b'')
+            result = fetch_release_declaration(metadata, '1.1.4', opener=opener, preliminary=True)
+            if destination == transferred and identity == 123:
+                self.assertEqual(result.min_netbox, '4.3.0')
+                self.assertEqual(result.max_netbox, '4.5.x')
+                self.assertIn('/netbox-community/netbox-reorder-rack/HEAD/', result.source)
+            else:
+                self.assertIsNone(result)
+                self.assertEqual(calls, [original, transferred] if destination == transferred else [original])
 
     def test_default_branch_matrix_rejects_ambiguous_or_other_release(self):
         from netbox_ops.plugin_compatibility import fetch_release_declaration
