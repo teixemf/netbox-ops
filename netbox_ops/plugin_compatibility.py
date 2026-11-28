@@ -64,8 +64,8 @@ class ReleaseCatalog:
 class CompatibilityDeclaration:
     """A curated claim from a plugin release's own documentation or a catalog.
 
-    Documents must be checked against the *selected plugin release*, not a
-    mutable main-branch README that may describe newer functionality.
+    Documents must identify the *selected plugin release*. A default-branch
+    compatibility matrix is usable only for an unambiguous exact release row.
     """
     source: str
     min_netbox: str | None = None
@@ -267,16 +267,16 @@ def discover_stable_releases(package: str, project: dict, python_version: str) -
 def _netbox_requirements(requires_dist: object, target: str) -> tuple[list[CompatibilityEvidence], bool]:
     evidence: list[CompatibilityEvidence] = []
     supported = False
+    if requires_dist is None:
+        return evidence, False
     if not isinstance(requires_dist, list):
-        return [CompatibilityEvidence('PyPI Requires-Dist', 'No explicit NetBox distribution dependency', 'warns')], False
-    found = False
+        return [CompatibilityEvidence('PyPI Requires-Dist', 'Malformed dependency metadata', 'unknown')], False
     for requirement in requires_dist:
         if not isinstance(requirement, str):
             continue
         match = _DIST.fullmatch(requirement)
         if match is None or normalize_name(match.group(1)) != 'netbox':
             continue
-        found = True
         spec = (match.group(2) or match.group(3) or '').strip()
         if match.group(4):
             evidence.append(CompatibilityEvidence('PyPI Requires-Dist',
@@ -293,9 +293,6 @@ def _netbox_requirements(requires_dist: object, target: str) -> tuple[list[Compa
         else:
             evidence.append(CompatibilityEvidence('PyPI Requires-Dist',
                              'NetBox dependency cannot be evaluated safely', 'unknown'))
-    if not found:
-        evidence.append(CompatibilityEvidence('PyPI Requires-Dist',
-                                              'No explicit NetBox distribution dependency', 'warns'))
     return evidence, supported
 
 
@@ -327,6 +324,7 @@ def assess_compatibility(package: str, version: str, netbox_version: str,
     evidence: list[CompatibilityEvidence] = []
     confirmed_python = False
     confirmed_netbox = False
+    netbox_evidence = False
     info = metadata.get('info') if isinstance(metadata, dict) else None
     if not isinstance(info, dict):
         evidence.append(CompatibilityEvidence('PyPI', 'Release metadata unavailable', 'unknown'))
@@ -354,6 +352,7 @@ def assess_compatibility(package: str, version: str, netbox_version: str,
                                                                   netbox_version.removeprefix('v'))
             evidence.extend(dependency_evidence)
             confirmed_netbox = supported
+            netbox_evidence = bool(dependency_evidence)
     if published_files is not None:
         possible = [_check_specifiers(f.get('requires_python'), python_version)
                     for f in published_files if isinstance(f, dict) and not f.get('yanked')]
@@ -371,6 +370,7 @@ def assess_compatibility(package: str, version: str, netbox_version: str,
                         ('NetBox Labs plugin catalog', catalog)):
         if item is None:
             continue
+        netbox_evidence = True
         if not item.source.startswith('https://'):
             evidence.append(CompatibilityEvidence(label, 'Unverified source', 'unknown'))
             continue
@@ -402,11 +402,10 @@ def assess_compatibility(package: str, version: str, netbox_version: str,
                              'not proof of a technical conflict', 'warns'))
     # Record the same preliminary checks without changing the existing
     # full-compatibility contract. A missing resolver is never a pass.
-    material_warning = any(
-        item.status == 'unknown' or
-        (item.status == 'warns' and item.detail != 'No explicit NetBox distribution dependency')
-        for item in evidence
-    )
+    if not confirmed_netbox and not netbox_evidence:
+        evidence.append(CompatibilityEvidence('NetBox compatibility',
+                                             f'No source establishes support for NetBox {netbox_version}', 'unknown'))
+    material_warning = any(item.status in ('unknown', 'warns') for item in evidence)
     preliminary = ('conflict' if any(item.status == 'blocks' for item in evidence)
                    else 'supported' if confirmed_python and confirmed_netbox and not material_warning
                    else 'warning')
@@ -543,6 +542,7 @@ def parse_compatibility_document(markdown: str, plugin_version: str, source: str
             version_at = locate(('plugin version', 'version', 'release'))
             minimum_at = locate(('minimum netbox', 'min netbox', 'netbox minimum', 'min netbox version', 'minimum netbox version'))
             maximum_at = locate(('maximum netbox', 'max netbox', 'netbox maximum', 'max netbox version', 'maximum netbox version'))
+            header_indexes = None
             if version_at is not None and (minimum_at is not None or maximum_at is not None):
                 header_indexes = (version_at, minimum_at, maximum_at)
             continue
@@ -555,8 +555,10 @@ def parse_compatibility_document(markdown: str, plugin_version: str, source: str
         linked = re.fullmatch(r'\[([^\]]+)\]\([^()]+\)', release)
         if (linked.group(1) if linked else release).removeprefix('v') != plugin_version:
             continue
-        minimum = columns[minimum_at].removeprefix('v') if minimum_at is not None and len(columns) > minimum_at else ''
-        maximum = columns[maximum_at].removeprefix('v') if maximum_at is not None and len(columns) > maximum_at else ''
+        if any(index is not None and index >= len(columns) for index in (minimum_at, maximum_at)):
+            return None
+        minimum = columns[minimum_at].removeprefix('v') if minimum_at is not None else ''
+        maximum = columns[maximum_at].removeprefix('v') if maximum_at is not None else ''
         if (minimum and not (_TARGET.fullmatch(minimum) or re.fullmatch(r'\d+\.\d+\.[x*]', minimum)) or
                 maximum and not (_TARGET.fullmatch(maximum) or re.fullmatch(r'\d+\.\d+\.[x*]', maximum))):
             return None
@@ -772,8 +774,9 @@ def _distribution_gate(metadata: dict, version: str, opener: Callable) -> Compat
 
 
 def fetch_release_declaration(metadata: dict, version: str, *,
-                              opener: Callable | None = None) -> CompatibilityDeclaration | None:
-    """Use exact-tag source or matching bounded PyPI artifacts; never execute code."""
+                              opener: Callable | None = None,
+                              preliminary: bool = False) -> CompatibilityDeclaration | None:
+    """Prefer exact matrices and gates; keep full validation's artifact fallback."""
     if _release_key(version) is None:
         raise CompatibilityError('Invalid plugin version')
     repo = _github_source_repo(metadata)
@@ -784,8 +787,12 @@ def fetch_release_declaration(metadata: dict, version: str, *,
     if not isinstance(package, str) or not _PACKAGE.fullmatch(package):
         return None
     opener = opener or build_opener(_NoReleaseRedirect()).open
+    # A valid unconditional explicit range supplies preliminary NetBox evidence.
+    # Evaluate its actual target later; never skip an accessible exact runtime gate.
+    declared, _ = _netbox_requirements(info.get('requires_dist'), '4.0.0')
+    explicit_range = bool(declared) and all(item.status in ('supports', 'blocks') for item in declared)
     if repo is None:
-        return _distribution_gate(metadata, version, opener)
+        return None if preliminary and explicit_range else _distribution_gate(metadata, version, opener)
     owner, name = repo
     module = normalize_name(package).replace('-', '_')
     mapped = normalize_name(name) == normalize_name(package) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', module)
@@ -801,28 +808,48 @@ def fetch_release_declaration(metadata: dict, version: str, *,
         except (HTTPError, URLError, OSError, TimeoutError, UnicodeDecodeError):
             return None
 
-    for tag in ('v' + version, version):
-        base = f'https://raw.githubusercontent.com/{owner}/{name}/{tag}/'
-        declaration = None
-        for filename in ('COMPATIBILITY.md', 'README.md'):
-            url = base + filename
-            doc = read(url)
-            if doc is not None:
-                declaration = parse_compatibility_document(doc, version, url)
-                if declaration is not None:
-                    break
-        gate = None
-        if mapped:
+    root = f'https://raw.githubusercontent.com/{owner}/{name}/'
+    bases = [root + tag + '/' for tag in ('v' + version, version)]
+
+    def document(base, filename):
+        url = base + filename
+        text = read(url)
+        return parse_compatibility_document(text, version, url) if text is not None else None
+
+    declaration = None
+    preferred = bases
+    for index, base in enumerate(bases):
+        declaration = document(base, 'COMPATIBILITY.md')
+        if declaration is not None:
+            preferred = [base, *bases[:index], *bases[index + 1:]]
+            break
+    if declaration is None:
+        # GitHub's HEAD ref resolves the publisher's default branch. Only an
+        # exact, unique release row is accepted; never read mutable README/config.
+        declaration = document(root + 'HEAD/', 'COMPATIBILITY.md')
+
+    gate = None
+    if mapped:
+        for base in preferred:
             url = base + module + '/__init__.py'
             source_text = read(url)
             if source_text is not None:
                 gate = parse_plugin_config(source_text, module, version, url)
-        if declaration is not None:
-            return replace(declaration, runtime_gate=gate or _distribution_gate(metadata, version, opener))
-        if gate is not None:
-            return gate
-    return _distribution_gate(metadata, version, opener)
-
+                if gate is not None:
+                    break
+    if declaration is None and (not preliminary or (gate is None and not explicit_range)):
+        for base in preferred:
+            declaration = document(base, 'README.md')
+            if declaration is not None:
+                break
+    # Full planning still checks the verified artifact fallback whenever the
+    # exact runtime gate is absent. Preliminary browsing avoids downloading
+    # distributions just to repeat an already sufficient matrix/range.
+    if gate is None and (not preliminary or (declaration is None and not explicit_range)):
+        gate = _distribution_gate(metadata, version, opener)
+    if declaration is not None:
+        return replace(declaration, runtime_gate=gate)
+    return gate
 
 def review_plugin_upgrade(package: str, netbox_steps: Sequence[str],
                           python_versions: Sequence[str], *, version: str | None = None,

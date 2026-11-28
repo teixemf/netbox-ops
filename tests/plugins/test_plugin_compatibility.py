@@ -88,7 +88,14 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_missing_netbox_declaration_is_uncertain(self):
         metadata = {'info': {**META['info'], 'requires_dist': ['requests>=2']}}
-        self.assertEqual(self.assess(metadata=metadata).status, 'uncertain')
+        result = self.assess(metadata=metadata)
+        self.assertEqual(result.status, 'uncertain')
+        self.assertEqual([e.detail for e in result.evidence if e.status == 'unknown'],
+                         ['No source establishes support for NetBox 4.5.1'])
+        declaration = CompatibilityDeclaration('https://example.com/matrix', '4.5.0', '4.6.x')
+        supported = self.assess(metadata=metadata, declaration=declaration)
+        self.assertEqual(supported.preliminary_status, 'supported')
+        self.assertFalse(any(e.status in ('warns', 'unknown') for e in supported.evidence))
 
     def test_catalog_mismatch_is_warning_not_block(self):
         catalog = CompatibilityDeclaration(source='https://netboxlabs.com/plugins/demo',
@@ -283,6 +290,7 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(requested, [
             'https://raw.githubusercontent.com/example/netbox-plugin-demo/v2.0.0/COMPATIBILITY.md',
             'https://raw.githubusercontent.com/example/netbox-plugin-demo/v2.0.0/netbox_plugin_demo/__init__.py',
+            'https://raw.githubusercontent.com/example/netbox-plugin-demo/2.0.0/netbox_plugin_demo/__init__.py',
         ])
 
     def test_reorder_rack_release_matrix_and_runtime_gate(self):
@@ -435,11 +443,77 @@ class OrchestrationTests(unittest.TestCase):
             return FakeResponse(b'')
         declaration = fetch_release_declaration(metadata, '2.0.0', opener=opener)
         self.assertTrue(declaration.source.endswith('/v2.0.0/README.md'))
-        self.assertTrue(all('/v2.0.0/' in url for url in calls))
+        self.assertTrue(calls[-1].endswith('/v2.0.0/README.md'))
+        self.assertTrue(any('/HEAD/COMPATIBILITY.md' in url for url in calls))
+        self.assertFalse(any('/HEAD/README.md' in url for url in calls))
         calls.clear()
         metadata['info']['project_urls']['Homepage'] = 'https://github.com/other/other'
         self.assertIsNone(fetch_release_declaration(metadata, '2.0.0', opener=opener))
         self.assertEqual(calls, [])
+
+    def test_default_branch_exact_matrix_and_runtime_gate_priority(self):
+        from netbox_ops.plugin_compatibility import fetch_release_declaration
+
+        metadata = self.metadata()
+        metadata['info']['requires_dist'] = None
+        matrix = b'|Release|Minimum NetBox Version|Maximum NetBox Version|\n|2.0.0|4.5.0|4.6.x|'
+        source = ('from netbox.plugins import PluginConfig\n'
+                  'class Config(PluginConfig):\n'
+                  '    name = "netbox_plugin_demo"\n'
+                  '    version = "2.0.0"\n'
+                  '    min_version = "4.6.0"\n'
+                  'config = Config\n').encode()
+        calls = []
+        def opener(request, timeout):
+            url = request.full_url
+            calls.append(url)
+            if url.endswith('/HEAD/COMPATIBILITY.md'):
+                return FakeResponse(matrix)
+            if url.endswith('/v2.0.0/netbox_plugin_demo/__init__.py'):
+                return FakeResponse(source)
+            return FakeResponse(b'')
+        declaration = fetch_release_declaration(metadata, '2.0.0', opener=opener, preliminary=True)
+        self.assertTrue(declaration.source.endswith('/HEAD/COMPATIBILITY.md'))
+        self.assertTrue(declaration.runtime_gate.enforced)
+        self.assertEqual([url.split('/netbox-plugin-demo/')[1] for url in calls], [
+            'v2.0.0/COMPATIBILITY.md', '2.0.0/COMPATIBILITY.md', 'HEAD/COMPATIBILITY.md',
+            'v2.0.0/netbox_plugin_demo/__init__.py',
+        ])
+        result = assess_compatibility('netbox-plugin-demo', '2.0.0', '4.5.1', '3.12.3',
+                                      metadata, declaration=declaration)
+        self.assertEqual(result.preliminary_status, 'conflict')
+
+    def test_preliminary_skips_artifact_only_when_evidence_is_sufficient(self):
+        from unittest.mock import patch
+        from netbox_ops.plugin_compatibility import fetch_release_declaration
+
+        metadata = self.metadata()
+        with patch('netbox_ops.plugin_compatibility._distribution_gate') as artifact:
+            artifact.return_value = None
+            fetch_release_declaration(metadata, '2.0.0', opener=lambda *_a, **_kw: FakeResponse(b''),
+                                      preliminary=True)
+            artifact.assert_not_called()
+            fetch_release_declaration(metadata, '2.0.0', opener=lambda *_a, **_kw: FakeResponse(b''))
+            artifact.assert_called_once()
+            artifact.reset_mock()
+            metadata['info']['requires_dist'] = None
+            fetch_release_declaration(metadata, '2.0.0', opener=lambda *_a, **_kw: FakeResponse(b''),
+                                      preliminary=True)
+            artifact.assert_called_once()
+
+    def test_default_branch_matrix_rejects_ambiguous_or_other_release(self):
+        from netbox_ops.plugin_compatibility import fetch_release_declaration
+
+        metadata = self.metadata()
+        metadata['info']['requires_dist'] = None
+        for matrix in (
+            b'|Release|Minimum NetBox Version|Maximum NetBox Version|\n|2.1.0|4.5.0|4.6.x|',
+            b'|Release|Minimum NetBox Version|Maximum NetBox Version|\n|2.0.0|4.5.0|',
+            b'|Release|Minimum NetBox Version|Maximum NetBox Version|\n|2.0.0|4.5.0|4.6.x|\n|2.0.0|4.6.0|4.7.x|',
+        ):
+            def opener(request, timeout):
+                return FakeResponse(matrix if request.full_url.endswith('/HEAD/COMPATIBILITY.md') else b'')
+            self.assertIsNone(fetch_release_declaration(metadata, '2.0.0', opener=opener, preliminary=True))
 
     def test_release_response_redirect_and_oversize_rejected(self):
         from netbox_ops.plugin_compatibility import fetch_release_declaration

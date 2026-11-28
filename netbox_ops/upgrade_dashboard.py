@@ -267,8 +267,6 @@ class UpgradeDashboard:
             else:
                 neutral = not any(
                     item.status == 'warns' and item.source != 'Release'
-                    and not (item.source == 'PyPI Requires-Dist'
-                             and item.detail == 'No explicit NetBox distribution dependency')
                     for item in assessment.evidence
                 )
         if neutral:

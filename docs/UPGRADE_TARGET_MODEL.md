@@ -47,6 +47,14 @@ stop at preliminary support and include the installed version as an unchanged
 candidate. If support is not established, only a verified published uncertain
 release may be suggested, with an explicit warning; otherwise retain installed
 or unchanged intent. A partial search does not claim latest compatibility.
+Read exact PyPI metadata first. Missing a NetBox Requires-Dist entry is normal;
+report unresolved NetBox support once rather than warning about absent optional
+metadata. Prefer exact-tag COMPATIBILITY.md, then an unambiguous exact-version
+row from the default-branch COMPATIBILITY.md. Check accessible exact-release
+PluginConfig runtime bounds even when the matrix or PyPI supplies support.
+README is a fallback, and preliminary assessment avoids artifact downloads
+when the existing range or matrix is sufficient. Full validation still checks
+verified artifact evidence when exact runtime gates are absent.
 Release availability is separate from compatibility. Missing discovery,
 unmapped configured plugins, unknown prerequisites and uncertain declarations
 are not confirmed incompatibilities.
