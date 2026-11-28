@@ -343,7 +343,7 @@ def _python_compatibility(requirement, files, netbox_version, python_version, *,
         specs = {requirement}
     if not specs:
         return CompatibilityEvidence(source, 'Python requirement could not be established', 'unknown')
-    if len(specs) > 64:
+    if potential and len(specs) > 64:
         return CompatibilityEvidence(source, 'Python requirements exceed the evaluation limit', 'unknown')
     valid = {value for value in specs if _check_specifiers(value, '3.12.0') is not None}
     malformed = valid != specs
