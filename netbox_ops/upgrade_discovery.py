@@ -222,6 +222,15 @@ def _parse_version(value: str | None) -> tuple[int, ...] | None:
     return tuple(int(i) for i in match.groups() if i is not None) if match else None
 
 
+def reviewed_python_range(netbox_version: str) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """Reuse the reviewed NetBox runtime table; unknown releases have no range."""
+    match = _RELEASE.fullmatch(netbox_version)
+    if match is None:
+        return None
+    requirements = _OFFICIAL_REQUIREMENTS.get((int(match[1]), int(match[2])))
+    return requirements[:2] if requirements is not None else None
+
+
 LTREE_PREREQUISITE = 'PostgreSQL ltree/CREATE privilege'
 
 

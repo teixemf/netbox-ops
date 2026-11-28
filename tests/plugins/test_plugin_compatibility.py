@@ -80,6 +80,50 @@ class CompatibilityTests(unittest.TestCase):
         result = self.assess(python_version='3.15.0')
         self.assertEqual(result.status, 'blocked')
 
+    def test_python_metadata_combines_optional_release_and_file_fields(self):
+        for release, files, expected in (
+            ('>=3.12', [{'requires_python': None}], 'supports'),
+            (None, [{'requires_python': '>=3.12'}], 'supports'),
+            (None, [{'requires_python': None}], 'supports'),
+            ('>=3.13', [{'requires_python': '<3.13'}], 'blocks'),
+            ('>=3.12', [{'requires_python': 'unparseable'}], 'unknown'),
+            ({'unexpected': True}, [{'requires_python': '>=3.12'}], 'unknown'),
+            (None, [{'requires_python': '>=3.13'}, {'requires_python': None}], 'unknown'),
+        ):
+            with self.subTest(release=release, files=files):
+                metadata = {'info': {**META['info'], 'requires_python': release}}
+                result = self.assess(metadata=metadata, published_files=files)
+                evidence = [item for item in result.evidence if item.source == 'PyPI Requires-Python']
+                self.assertEqual(len(evidence), 1)
+                self.assertEqual(evidence[0].status, expected)
+        rejected = self.assess(metadata={'info': {**META['info'], 'requires_python': '>=3.13'}},
+                               published_files=[])
+        self.assertEqual(rejected.status, 'blocked')
+        missing = self.assess(metadata=None, published_files=[{'requires_python': None}])
+        self.assertEqual(next(e.status for e in missing.evidence if e.source == 'PyPI Requires-Python'), 'unknown')
+        unknown = self.assess(metadata={'info': {**META['info'], 'requires_python': None, 'requires_dist': None}})
+        self.assertEqual(next(e.status for e in unknown.evidence if e.source == 'PyPI Requires-Python'), 'unknown')
+
+    def test_python_potential_uses_reviewed_range_without_authorizing_actual_runtime(self):
+        for installed, release, files, expected in (
+            ('3.12.0', '>=3.13', [{'requires_python': '>=3.13'}], 'supported'),
+            ('3.14.0', '<3.14', [{'requires_python': '<3.14'}], 'supported'),
+            ('3.12.0', '>=3.15', [{'requires_python': '>=3.15'}], 'conflict'),
+            ('3.12.0', '>=3.13', [{'requires_python': '<3.13'}], 'conflict'),
+            ('3.12.0', '==3.13.99', [{'requires_python': '>=3.13.99'}], 'supported'),
+            ('3.12.0', '>=3.13.99,<3.13.100,!=3.13.99', [{'requires_python': '>=3.13'}], 'conflict'),
+            ('3.12.0', '>=3.12', [{'requires_python': 'invalid'}], 'warning'),
+        ):
+            with self.subTest(installed=installed, release=release):
+                metadata = {'info': {**META['info'], 'requires_python': release}}
+                result = self.assess(metadata=metadata, python_version=installed, published_files=files,
+                                     potential_python=True)
+                self.assertEqual(result.preliminary_status, expected)
+                self.assertNotEqual(result.status, 'compatible')
+                if expected == 'supported':
+                    actual = self.assess(metadata=metadata, python_version=installed, published_files=files)
+                    self.assertEqual(actual.status, 'blocked')
+
     def test_missing_metadata_is_uncertain(self):
         result = self.assess(metadata=None)
         self.assertEqual(result.status, 'uncertain')

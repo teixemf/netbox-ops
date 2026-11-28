@@ -136,6 +136,26 @@ class TargetModelTests(unittest.TestCase):
         self.assertIn('demo-plugin 1.0.0: PyPI release metadata: HTTP 404', result.retrieval_diagnostics)
         self.assertNotIn('example.invalid', str(result))
 
+    def test_suggestion_considers_upward_and_downward_supported_python(self):
+        for installed, required in (('3.12.3', '>=3.13'), ('3.14.1', '<3.14,>=3.12')):
+            with self.subTest(installed=installed, required=required):
+                self.context = replace(self.context, installation=replace(self.context.installation,
+                                                                          python_version=installed))
+                self.exact['demo-plugin', '2.0.0'] = {
+                    'info': {'name': 'demo-plugin', 'version': '2.0.0',
+                             'requires_python': required, 'requires_dist': ['netbox>=4.6,<4.7']},
+                    'urls': [published(requires_python=required)],
+                }
+                model = self.model()
+                result = self.run_request(model, 'suggest')
+                self.assertEqual(dict(result.selection.plugins), {'demo-plugin': '2.0.0'})
+                self.assertEqual(result.rows[1].assessment.status, 'supported')
+        self.exact['demo-plugin', '2.0.0']['info']['requires_python'] = '>=3.15'
+        self.exact['demo-plugin', '2.0.0']['urls'] = [published(requires_python='>=3.15')]
+        model = self.model()
+        result = self.run_request(model, 'suggest')
+        self.assertNotEqual(dict(result.selection.plugins), {'demo-plugin': '2.0.0'})
+
     def test_uncertain_newer_candidate_does_not_claim_latest_compatible(self):
         self.versions['demo-plugin']['3.0.0'] = ('', published())
         model = self.model()

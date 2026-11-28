@@ -19,7 +19,8 @@ out Git tags or invokes pip preflight.
 - `request('catalogue', component, offset=0, limit=8)` evaluates a page of
   stable, non-downgrade candidates plus the installed version. A component of
   None denotes NetBox, not a plugin. Plugin candidates use the selected NetBox
-  target and its installed Python; NetBox candidates check the current plugin
+  target's reviewed Python range, preferring the installed interpreter when it
+  satisfies the constraints; NetBox candidates check the current plugin
   targets and server prerequisites. `select(component, version)` changes only
   that target. `reset()` restores installed versions.
 - Re-discover inventory on refresh and replace the session with
@@ -64,6 +65,15 @@ verified artifact evidence when exact runtime gates are absent.
 Release availability is separate from compatibility. Missing discovery,
 unmapped configured plugins, unknown prerequisites and uncertain declarations
 are not confirmed incompatibilities.
+
+Combine release-level and eligible-file Requires-Python evidence into one
+result. Missing optional metadata is not a conflict; malformed metadata and
+failed retrieval remain uncertain. If neither declares Python and exact NetBox
+support is established, use the reviewed NetBox minimum. Preliminary search
+checks numeric specifier boundary witnesses within the supported minor range;
+it establishes numeric range feasibility, not availability of a particular
+Python patch release, and does not select or install a runtime. Only the actual interpreter
+is accepted by the full planner and resolver. Unreviewed ranges remain unknown.
 
 The same plugin compatibility rules supply preliminary status: supported,
 warning, conflict or unchecked. A green preliminary result does not satisfy

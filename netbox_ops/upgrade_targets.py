@@ -371,7 +371,7 @@ class TargetModel:
             review = review_plugin_upgrade(
                 package, [netbox], [python], version=version,
                 fetcher=lambda name, selected=None: self._fetch(name, selected, budget),
-                docs_fetcher=docs,
+                docs_fetcher=docs, potential_python=True,
             )
         except _BudgetExhausted:
             return _unchecked()
