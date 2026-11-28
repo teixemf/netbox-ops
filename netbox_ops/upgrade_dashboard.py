@@ -249,26 +249,15 @@ class UpgradeDashboard:
                 and self.model.selection == self.model.installed)
 
     def _row_status(self, row):
-        """Neutral presentation only for the installed combination, not a compatibility claim."""
+        """Use neutral Unchanged only for a current, supported baseline."""
         assessment = row.assessment
-        neutral = (self._no_changes() and self.future is None and self.snapshot is not None
-                   and self.snapshot.selection == self.model.selection
-                   and row.current == row.target and row.current != '?'
-                   and assessment.status != 'conflict'
-                   and not any(item.status == 'blocks' for item in assessment.evidence))
-        if neutral:
-            # Existing runtime/inventory problems must remain visible. Plugin
-            # evidence is propagated onto the core row by the target model.
-            if row.component is None:
-                neutral = (not self.model.context.plugin_selection_incomplete
-                           and all(item.status == 'ok' for _, item in assessment.prerequisites)
-                           and all(self._row_status(plugin)[1] == 'muted'
-                                   for plugin in self.snapshot.rows if plugin.component is not None))
-            else:
-                neutral = not any(
-                    item.status == 'warns' and item.source != 'Release'
-                    for item in assessment.evidence
-                )
+        neutral = (self._inventory_valid and self.model is not None and self.future is None
+                   and self.snapshot is not None and self.snapshot.selection == self.model.selection
+                   and self.model.selection.netbox == self.model.installed.netbox
+                   and not self.model.runtime_changed and row.current == row.target and row.current != '?'
+                   and assessment.status == 'supported'
+                   and not any(item.status in ('blocks', 'warns', 'unknown') for item in assessment.evidence)
+                   and all(item.status == 'ok' for _, item in assessment.prerequisites))
         if neutral:
             return self.t('ut_unchanged'), 'muted'
         return self._status(assessment), _STYLES[assessment.status]
@@ -491,7 +480,9 @@ class UpgradeDashboard:
                 if detail:
                     reason = (f'{self._name(row.component)}: {detail[0]}', detail[1])
                     break
-            if reason is None and self.snapshot.warnings and not self._no_changes():
+            if reason is None and self.snapshot.retrieval_diagnostics:
+                reason = (self.snapshot.retrieval_diagnostics[0], 'warning')
+            if reason is None and self.snapshot.warnings and (not self._no_changes() or self._discovery_incomplete()):
                 reason = (self.snapshot.warnings[0], 'warning')
             if reason is None and affected:
                 reason = (f'{self._name(affected[0].component)}: {t("ut_discovery_reason_unavailable")}',

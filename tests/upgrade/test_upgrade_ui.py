@@ -643,16 +643,18 @@ class UpgradeTuiTests(InterfaceFixture):
                 CompatibilityEvidence('PyPI', 'Release metadata unavailable', 'unknown'),
                 CompatibilityEvidence('NetBox compatibility', 'No source establishes support', 'unknown'),
             ))
-            rows = tuple(TargetRow(row.component, row.current, row.current, warning)
+            baseline = TargetAssessment('supported', 'installed', (
+                CompatibilityEvidence('Installed combination', 'Unchanged installed combination; not revalidated', 'supports'),))
+            rows = tuple(TargetRow(row.component, row.current, row.current, baseline)
                          for row in dashboard._rows())
-            dashboard.snapshot = TargetSnapshot(request, request.selection, rows, 'warning', (), False)
+            dashboard.snapshot = TargetSnapshot(request, request.selection, rows, 'supported', (), False)
             for dimensions in ((16, 50), (45, 160)):
                 menu.stdscr.dimensions = dimensions
                 dashboard._draw()
                 self.assertIn(menu.t('ut_no_changes'), ' '.join(text for _, _, text, _ in menu.stdscr.frames[-1]))
                 for row in rows:
                     self.assertEqual(dashboard._row_status(row), (menu.t('ut_unchanged'), 'muted'))
-                    self.assertEqual(row.assessment.status, 'warning')
+                    self.assertEqual(row.assessment.status, 'supported')
                     self.assertIn((menu.t('ut_evidence_hint'), 'muted'),
                                   dashboard._compact_component_lines(row, 55))
             conflict = replace(warning, status='conflict', evidence=(
@@ -669,9 +671,11 @@ class UpgradeTuiTests(InterfaceFixture):
             self.assertEqual(dashboard._row_status(core)[1], 'warning')
             advisory = replace(rows[1], assessment=replace(warning, evidence=(
                 CompatibilityEvidence('publisher', 'Outside declared range', 'warns'),)))
-            dashboard.snapshot = replace(dashboard.snapshot, rows=(rows[0], advisory))
+            core_warning = replace(rows[0], assessment=warning)
+            dashboard.snapshot = replace(dashboard.snapshot, rows=(core_warning, advisory))
             self.assertEqual(dashboard._row_status(advisory)[1], 'warning')
-            self.assertEqual(dashboard._row_status(rows[0])[1], 'warning')
+            self.assertEqual(dashboard._row_status(core_warning)[1], 'warning')
+            rows = tuple(replace(row, assessment=warning) for row in rows)
             dashboard.snapshot = replace(dashboard.snapshot, rows=rows, status='warning')
             dashboard.model.selection = replace(dashboard.model.selection, netbox='4.4.2')
             self.assertEqual(dashboard._row_status(rows[1])[1], 'warning')

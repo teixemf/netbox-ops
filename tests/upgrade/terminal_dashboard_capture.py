@@ -74,9 +74,11 @@ def capture(screen, language):
         warning = TargetAssessment('warning', 'installed', (
             CompatibilityEvidence('PyPI', 'Release metadata unavailable', 'unknown'),
         ))
-        rows = tuple(TargetRow(row.component, row.current, row.current, warning)
+        baseline = TargetAssessment('supported', 'installed', (
+            CompatibilityEvidence('Installed combination', 'Unchanged installed combination; not revalidated', 'supports'),))
+        rows = tuple(TargetRow(row.component, row.current, row.current, baseline)
                      for row in dashboard._rows())
-        dashboard.snapshot = TargetSnapshot(request, request.selection, rows, 'warning', (), False)
+        dashboard.snapshot = TargetSnapshot(request, request.selection, rows, 'supported', (), False)
         for h, w in ((30, 120), (16, 50)):
             curses.resizeterm(h, w)
             assert dashboard._draw()
@@ -97,6 +99,8 @@ def capture(screen, language):
         # Completed evidence can contain unresolved findings. Capture a narrow
         # diagnostic panel and its scroll indicator before returning to progress.
         dashboard.future = None
+        dashboard.snapshot = replace(dashboard.snapshot, rows=tuple(replace(row, assessment=warning) for row in rows),
+                                     status='warning')
         dashboard._discovery_states.update(releases='done', suggestions='done', assessment='review')
         for h, w in ((16, 50), (30, 120)):
             curses.resizeterm(h, w)
