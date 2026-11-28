@@ -391,13 +391,14 @@ class UpgradeDashboard:
                    {'blocks': 'failure', 'warns': 'warning', 'unknown': 'warning'}.get(item.status, 'muted'))
                   for item in row.assessment.evidence)]
 
-    def _primary_reason(self, row):
+    def _primary_reason(self, row, *, include_source=True):
         """Prefer confirmed conflicts, then observed uncertainty, over generic status."""
         evidence = row.assessment.evidence
         for status in ('blocks', 'unknown', 'warns'):
             item = next((item for item in evidence if item.status == status), None)
             if item is not None:
-                return f'{item.source}: {item.detail}', 'failure' if status == 'blocks' else 'warning'
+                detail = f'{item.source}: {item.detail}' if include_source else item.detail
+                return detail, 'failure' if status == 'blocks' else 'warning'
         return None
 
     def _compact_component_lines(self, row, width):
@@ -475,7 +476,7 @@ class UpgradeDashboard:
             # Prefer specific plugin reasons over duplicate aggregated core evidence.
             affected.sort(key=lambda row: (self._row_status(row)[1] != 'failure', row.component is None))
             for row in affected:
-                detail = self._primary_reason(row)
+                detail = self._primary_reason(row, include_source=False)
                 if detail:
                     reason = (f'{self._name(row.component)}: {detail[0]}', detail[1])
                     break
@@ -776,7 +777,8 @@ class UpgradeDashboard:
             if side_by_side:
                 split = min(w - 43, max(50, w * 3 // 5))
                 component_width, plan_width = split - 5, w - split - 5
-                available = min(h - 2 - detail_y, detail_height)
+                # Short component lists leave more room for real details.
+                available = min(h - 2 - detail_y, 16)
                 component = self._fit_detail_lines(self._compact_component_lines(row, component_width),
                                                    component_width, available - 1, t('ut_evidence_hint'))
                 plan = self._fit_detail_lines(self._summary_lines(rows), plan_width, available - 1,
