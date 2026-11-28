@@ -575,9 +575,57 @@ class OrchestrationTests(unittest.TestCase):
                 self.assertEqual(result.min_netbox, '4.3.0')
                 self.assertEqual(result.max_netbox, '4.5.x')
                 self.assertIn('/netbox-community/netbox-reorder-rack/HEAD/', result.source)
+                # The PyPI API may also publish the same homepage in project_urls.
+                duplicated = {'info': {**metadata['info'], 'project_urls': {
+                    **metadata['info']['project_urls'], 'Homepage': metadata['info']['home_page']}}}
+                calls.clear()
+                self.assertEqual(fetch_release_declaration(duplicated, '1.1.4', opener=opener,
+                                                           preliminary=True), result)
+                self.assertEqual(calls[:2], [original, transferred])
             else:
                 self.assertIsNone(result)
                 self.assertEqual(calls, [original, transferred] if destination == transferred else [original])
+
+    def test_stale_legacy_fork_uses_only_api_verified_upstream(self):
+        from netbox_ops.plugin_compatibility import fetch_release_declaration
+
+        metadata = {'info': {'name': 'netbox-reorder-rack', 'version': '1.1.4',
+                             'home_page': 'https://github.com/minitriga/netbox-reorder-rack/',
+                             'project_urls': {'Homepage': 'https://github.com/minitriga/netbox-reorder-rack/'}}}
+        fork = {'id': 11, 'private': False, 'fork': True,
+                'html_url': 'https://github.com/minitriga/netbox-reorder-rack',
+                'full_name': 'minitriga/netbox-reorder-rack'}
+        source = {'id': 22, 'private': False, 'fork': False,
+                  'html_url': 'https://github.com/netbox-community/netbox-reorder-rack',
+                  'full_name': 'netbox-community/netbox-reorder-rack'}
+        matrix = b'|Release|Minimum NetBox Version|Maximum NetBox Version|\n|1.1.4|4.3.0|4.5.x|'
+        for case in ('verified', 'fork-has-evidence', 'different-parent', 'private-source'):
+            with self.subTest(case=case):
+                result = {**fork, 'parent': dict(source), 'source': dict(source)}
+                if case == 'different-parent':
+                    result['parent']['id'] = 33
+                if case == 'private-source':
+                    result['source']['private'] = True
+                calls = []
+                def opener(request, timeout):
+                    url = request.full_url
+                    calls.append(url)
+                    if url.startswith('https://api.github.com/'):
+                        return FakeResponse(json.dumps(result).encode())
+                    if ('/netbox-community/' in url and url.endswith('/HEAD/COMPATIBILITY.md')
+                            or case == 'fork-has-evidence' and '/minitriga/' in url
+                            and url.endswith('/v1.1.4/COMPATIBILITY.md')):
+                        return FakeResponse(matrix)
+                    return FakeResponse(b'')
+                declaration = fetch_release_declaration(metadata, '1.1.4', opener=opener, preliminary=True)
+                if case == 'verified':
+                    self.assertIn('/netbox-community/', declaration.source)
+                elif case == 'fork-has-evidence':
+                    self.assertIn('/minitriga/', declaration.source)
+                    self.assertFalse(any('/netbox-community/' in url for url in calls))
+                else:
+                    self.assertIsNone(declaration)
+                    self.assertFalse(any('/netbox-community/' in url for url in calls))
 
     def test_default_branch_matrix_rejects_ambiguous_or_other_release(self):
         from netbox_ops.plugin_compatibility import fetch_release_declaration
