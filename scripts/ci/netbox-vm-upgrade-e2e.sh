@@ -249,6 +249,30 @@ model.select(None, target)
 preliminary = model.evaluate(model.request('assess'))
 assert preliminary.rows[0].assessment.ltree.status == 'available', preliminary.rows[0].assessment.evidence
 print('PASS: discovery observes native ltree creation requirement before migration')
+# The published legacy homepage must lead to the transferred repository's
+# exact-version matrix, not merely a synthetic fixture or artifact fallback.
+from urllib.error import HTTPError
+from urllib.request import build_opener
+from netbox_ops.plugin_compatibility import fetch_pypi_json, fetch_release_declaration, _NoReleaseRedirect
+
+metadata = fetch_pypi_json(plugin, '1.1.4')
+source_requests = []
+source_opener = build_opener(_NoReleaseRedirect()).open
+def observe_source(request, timeout):
+    try:
+        response = source_opener(request, timeout=timeout)
+    except HTTPError as exc:
+        source_requests.append((request.full_url, exc.code))
+        raise
+    except OSError:
+        source_requests.append((request.full_url, 'unavailable'))
+        raise
+    source_requests.append((request.full_url, response.status))
+    return response
+older = fetch_release_declaration(metadata, '1.1.4', preliminary=True, opener=observe_source)
+assert older is not None and older.source.endswith('/HEAD/COMPATIBILITY.md'), (older, source_requests)
+assert older.min_netbox == '4.3.0' and older.max_netbox == '4.5.x', older
+print('PASS: real published legacy homepage resolves exact default-branch compatibility row')
 bad = make_plan(context, 'plugins', None, {plugin: version})
 assert not bad.can_execute
 check = next(c for stage in bad.stages for c in stage.plugin_checks if c.package == plugin)

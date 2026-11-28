@@ -641,7 +641,7 @@ class UpgradeTuiTests(InterfaceFixture):
             request = dashboard.model.request('assess')
             warning = TargetAssessment('warning', 'installed', (
                 CompatibilityEvidence('PyPI', 'Release metadata unavailable', 'unknown'),
-                CompatibilityEvidence('PyPI Requires-Dist', 'No explicit NetBox distribution dependency', 'warns'),
+                CompatibilityEvidence('NetBox compatibility', 'No source establishes support', 'unknown'),
             ))
             rows = tuple(TargetRow(row.component, row.current, row.current, warning)
                          for row in dashboard._rows())

@@ -32,8 +32,8 @@ out Git tags or invokes pip preflight.
 
 ## Evidence and bounds
 
-Each request permits at most 12 uncached lookups, charging a documentation
-lookup for its potential two requests. Release/documentation fetches retain
+Each request permits at most 12 lookup-budget units, charging a bounded
+release-documentation resolution two units (not a raw HTTP request count). Release/documentation fetches retain
 the existing eight-second per-request timeout and fixed hosts. Picker pages
 have at most eight rows. Raw responses use small bounded LRU caches; completed
 exact assessments are keyed by package, version, NetBox target and Python in
@@ -47,6 +47,20 @@ stop at preliminary support and include the installed version as an unchanged
 candidate. If support is not established, only a verified published uncertain
 release may be suggested, with an explicit warning; otherwise retain installed
 or unchanged intent. A partial search does not claim latest compatibility.
+Read exact PyPI metadata first. Missing a NetBox Requires-Dist entry is normal;
+report unresolved NetBox support once rather than warning about absent optional
+metadata. Prefer exact-tag COMPATIBILITY.md, then an unambiguous exact-version
+row from the default-branch COMPATIBILITY.md. Check accessible exact-release
+PluginConfig runtime bounds even when the matrix or PyPI supplies support.
+Legacy PyPI homepages (including matching duplicated Homepage links) may be
+resolved through the fixed GitHub API. Conflicting explicit sources are rejected. Allow at most one verified same-host numeric
+repository transfer, and require a matching public repository name/identity.
+For a stale public fork with no exact matrix or runtime gate, use its GitHub
+API-verified same-name upstream only when parent and source identities agree.
+Full validation still checks the matching published artifact independently.
+README is a fallback, and preliminary assessment avoids artifact downloads
+when the existing range or matrix is sufficient. Full validation still checks
+verified artifact evidence when exact runtime gates are absent.
 Release availability is separate from compatibility. Missing discovery,
 unmapped configured plugins, unknown prerequisites and uncertain declarations
 are not confirmed incompatibilities.

@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Callable
 from urllib.error import HTTPError, URLError
 
@@ -188,7 +189,7 @@ class TargetModel:
     A failed fetch may be retried on the next request.
     """
     def __init__(self, context: UpgradeContext, *, fetcher: Callable = fetch_pypi_json,
-                 docs_fetcher: Callable = fetch_release_declaration,
+                 docs_fetcher: Callable = partial(fetch_release_declaration, preliminary=True),
                  max_remote_lookups: int = MAX_REMOTE_LOOKUPS,
                  previous: TargetSelection | None = None,
                  ltree_probe: Callable = probe_ltree):
