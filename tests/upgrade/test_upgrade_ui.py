@@ -1029,7 +1029,7 @@ class UpgradeTuiTests(InterfaceFixture):
     def test_dashboard_summary_and_prerequisite_columns_are_stable(self):
         from netbox_ops.plugin_compatibility import CompatibilityEvidence
         from netbox_ops.upgrade_discovery import Prerequisite
-        from netbox_ops.upgrade_targets import TargetAssessment, TargetRow, TargetSnapshot
+        from netbox_ops.upgrade_targets import TargetAssessment, TargetSnapshot
 
         for language in LANGUAGES:
             dashboard, menu = self._dashboard(dimensions=(60, 240), language=language)
