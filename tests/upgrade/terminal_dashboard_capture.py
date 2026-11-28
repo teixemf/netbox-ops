@@ -18,6 +18,7 @@ from netbox_ops.i18n import Translator
 from netbox_ops.plugin_compatibility import CompatibilityEvidence
 from netbox_ops.tui import CursesMenu
 from netbox_ops.upgrade_dashboard import UpgradeDashboard
+from netbox_ops.upgrade_discovery import Prerequisite
 from netbox_ops.upgrade_targets import TargetAssessment, TargetRow, TargetSnapshot
 from tests.upgrade.test_upgrade_ui import UpgradeTuiTests
 
@@ -39,13 +40,33 @@ def capture(screen, language):
         dashboard.cursor = 24
         result = []
         with patch.object(dashboard, '_rows', return_value=rows):
-            for h, w in ((45, 160), (30, 120), (24, 80), (16, 50), (45, 160)):
+            for h, w in ((60, 240), (45, 160), (30, 120), (24, 80), (16, 50), (45, 160)):
                 curses.resizeterm(h, w)
                 assert dashboard._draw()
                 assert dashboard.cursor == 24 and not dashboard._enabled('execute')
                 result.append(dict(scenario='blocked', height=h, width=w, color=bool(menu.colors),
                                    lines=[screen.instr(y, 0).decode('utf-8', errors='replace').rstrip()
                                           for y in range(h)]))
+        dashboard._invalidate_plan()
+        request = dashboard.model.request('assess')
+        core, plugin = dashboard._rows()
+        checks = (('4.4.2', Prerequisite('Python', '>=3.12', '3.12.3', 'ok', 'Supported')),
+                  ('4.4.2', Prerequisite('PostgreSQL', '>=15 with a long requirement', None,
+                                         'unknown', 'Cannot determine version')),
+                  ('4.4.2', Prerequisite('Redis', '>=4.0', '7.2', 'ok', 'Supported')))
+        core = replace(core, assessment=TargetAssessment('warning', 'verified', (
+            CompatibilityEvidence('PostgreSQL', 'Cannot determine version', 'unknown'),),
+            prerequisites=checks))
+        plugin = replace(plugin, assessment=TargetAssessment('conflict', 'verified', (
+            CompatibilityEvidence('PluginConfig', 'Incompatible plugin: requires another NetBox release', 'blocks'),)))
+        dashboard.snapshot = TargetSnapshot(request, request.selection, (core, plugin), 'conflict', (), False)
+        dashboard.cursor = dashboard.scroll = 0
+        for h, w in ((60, 240), (30, 120)):
+            curses.resizeterm(h, w)
+            assert dashboard._draw()
+            result.append(dict(scenario='prerequisites', height=h, width=w, color=bool(menu.colors),
+                               lines=[screen.instr(y, 0).decode('utf-8', errors='replace').rstrip()
+                                      for y in range(h)]))
         dashboard.model.reset()
         dashboard._invalidate_plan()
         dashboard.cursor = dashboard.scroll = 0

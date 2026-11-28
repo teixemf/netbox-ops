@@ -125,7 +125,14 @@ execution stays disabled until the matching plan has been accepted. For an
 actual offline curses capture (synthetic plan, no live installation), run
 `python -m tests.upgrade.terminal_dashboard_capture /tmp/dashboard.json en`
 in a terminal from the repository root; use `pt` and `NO_COLOR=1` as needed.
-The regression suite captures 50x16, 80x24, 120x30 and 160x45, including resize.
+The regression suite captures 50x16, 80x24, 120x30, 160x45 and 240x60, including resize.
+On wide terminals, use roughly 60/40 aligned component and plan panels, with
+content-sized prerequisite names and neutral installed/required values. Colour
+only prerequisite status markers and text. Show the focused component/version
+and the primary reason, and reserve the global readiness, change counts and
+most relevant blocker or next action independently of focus. Keep counters
+separate from hints; D/E retain full plan and evidence, including on compact
+terminals. Wrap long reasons and requirements within the visible detail area.
 Dynamic
 pin actions retain focus by identity, never implicitly move focus to execution.
 With no changed targets, use neutral Unchanged labels unless there is a real

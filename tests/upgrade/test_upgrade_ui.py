@@ -988,7 +988,7 @@ class UpgradeTuiTests(InterfaceFixture):
                 if dimensions[1] >= 100:
                     count_line = next(text for _, _, text, _ in menu.stdscr.frames[-1]
                                       if menu.t('ut_counts', count=2, changed=1) in text)
-                    self.assertIn(menu.t('ut_details_key'), count_line)
+                    self.assertEqual(count_line, menu.t('ut_counts', count=2, changed=1))
                     self.assertNotIn(menu.t('ut_preliminary_short'), count_line)
                 with patch.object(menu, '_show_lines', return_value=False) as show:
                     dashboard._details(dashboard._rows()[0])
@@ -1013,7 +1013,7 @@ class UpgradeTuiTests(InterfaceFixture):
                          for i in range(25))
             with patch.object(dashboard, '_rows', return_value=rows):
                 dashboard.cursor = 24
-                for dimensions in ((45, 160), (30, 120), (24, 80), (16, 50), (45, 160)):
+                for dimensions in ((60, 240), (45, 160), (30, 120), (24, 80), (16, 50), (45, 160)):
                     menu.stdscr.dimensions = dimensions
                     self.assertTrue(dashboard._draw())
                     frame = menu.stdscr.frames[-1]
@@ -1025,6 +1025,44 @@ class UpgradeTuiTests(InterfaceFixture):
                     self.assertTrue(any('plugin-24' in text for _, _, text, _ in frame))
                     self.assertEqual(dashboard.cursor, 24)
                     self.assertFalse(dashboard._enabled('execute'))
+
+    def test_dashboard_summary_and_prerequisite_columns_are_stable(self):
+        from netbox_ops.plugin_compatibility import CompatibilityEvidence
+        from netbox_ops.upgrade_discovery import Prerequisite
+        from netbox_ops.upgrade_targets import TargetAssessment, TargetSnapshot
+
+        for language in LANGUAGES:
+            dashboard, menu = self._dashboard(dimensions=(60, 240), language=language)
+            request = dashboard.model.request('assess')
+            core, plugin = dashboard._rows()
+            prereqs = (('4.4.2', Prerequisite('Python', '>=3.12', '3.12.3', 'ok', 'Supported')),
+                       ('4.4.2', Prerequisite('PostgreSQL', '>=15, with an additional requirement',
+                                              None, 'unknown', 'Cannot determine version')))
+            core = replace(core, assessment=TargetAssessment('warning', 'verified', (
+                CompatibilityEvidence('PostgreSQL', 'Cannot determine version', 'unknown'),),
+                prerequisites=prereqs))
+            plugin = replace(plugin, assessment=TargetAssessment('conflict', 'verified', (
+                CompatibilityEvidence('PluginConfig', 'Requires a different NetBox version', 'blocks'),)))
+            rows = (core, plugin)
+            dashboard.snapshot = TargetSnapshot(request, request.selection, rows, 'conflict', (), False)
+            menu.colors.update(success=10, failure=20, warning=30, text=40)
+            self.assertTrue(dashboard._draw())
+            frame = menu.stdscr.frames[-1]
+            panel_y = next(y for y, _, text, _ in frame if text == menu.t('ut_plan'))
+            plan_x = next(x for _, x, text, _ in frame if text == menu.t('ut_plan'))
+            summary = [(y, x, text, attr) for y, x, text, attr in frame
+                       if y > panel_y and x == plan_x]
+            self.assertTrue(any('Requires a different NetBox version' in text for _, _, text, _ in summary))
+            self.assertTrue(any('PostgreSQL' in text and '?' in text and attr == 40
+                                for _, _, text, attr in frame))
+            self.assertTrue(any('additional requirement' in text for _, _, text, _ in frame))
+            self.assertTrue(any(text == '● ' + menu.t('ut_check_unknown') and attr == 30
+                                for _, _, text, attr in frame))
+            dashboard.cursor = 1
+            self.assertTrue(dashboard._draw())
+            self.assertEqual(summary, [(y, x, text, attr) for y, x, text, attr in menu.stdscr.frames[-1]
+                                       if y > panel_y and x == plan_x])
+            self.assertFalse(dashboard._enabled('execute'))
 
     def test_upgrade_operations_use_frame_background_and_distinct_disabled_focus(self):
         for language in LANGUAGES:
@@ -1103,7 +1141,8 @@ class UpgradeTuiTests(InterfaceFixture):
                     frames = json.loads(output.read_text())
                     t = Translator(language)
                     self.assertEqual([(f['height'], f['width']) for f in frames],
-                                     [(45, 160), (30, 120), (24, 80), (16, 50), (45, 160),
+                                     [(60, 240), (45, 160), (30, 120), (24, 80), (16, 50), (45, 160),
+                                      (60, 240), (30, 120),
                                       (30, 120), (16, 50), (30, 120), (16, 50), (30, 120),
                                       (16, 50), (30, 120), (30, 120), (30, 120)])
                     low, peak = frames[-2:]
@@ -1132,6 +1171,14 @@ class UpgradeTuiTests(InterfaceFixture):
                     for frame in frames[:-2]:
                         self.assertEqual(frame['color'], not monochrome)
                         lines = frame['lines']
+                        if frame['scenario'] == 'prerequisites':
+                            self.assertTrue(any(t('ut_prerequisites_short') in line for line in lines))
+                            self.assertTrue(any('PostgreSQL' in line and '?' in line for line in lines))
+                            self.assertTrue(any('Incompatible plugin:' in line for line in lines))
+                            self.assertTrue(any(t('ut_affected_summary', count=2) in line for line in lines))
+                            print(f"Actual prerequisite capture: {language} {frame['width']}x{frame['height']}\\n"
+                                  + '\\n'.join(lines))
+                            continue
                         if frame['scenario'] == 'findings':
                             self.assertTrue(any('4/4' in line for line in lines))
                             self.assertTrue(any(t('ut_discovery_review') in line for line in lines))
@@ -1161,7 +1208,7 @@ class UpgradeTuiTests(InterfaceFixture):
                             self.assertFalse(any('Warning' in line or 'Aviso' in line for line in lines))
                         self.assertLess(operations, readiness)
                         self.assertLess(readiness, frame['height'] - 2)
-                        if frame['width'] in (50, 80, 120, 160):
+                        if frame['width'] in (50, 80, 120, 160, 240):
                             print(f"Actual curses capture: {language} {frame['width']}x{frame['height']}"
                                   f" color={frame['color']} scenario={frame['scenario']}\n" + '\n'.join(lines))
 

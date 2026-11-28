@@ -391,37 +391,143 @@ class UpgradeDashboard:
                    {'blocks': 'failure', 'warns': 'warning', 'unknown': 'warning'}.get(item.status, 'muted'))
                   for item in row.assessment.evidence)]
 
+    def _primary_reason(self, row, *, include_source=True):
+        """Prefer confirmed conflicts, then observed uncertainty, over generic status."""
+        evidence = row.assessment.evidence
+        for status in ('blocks', 'unknown', 'warns'):
+            item = next((item for item in evidence if item.status == status), None)
+            if item is not None:
+                detail = f'{item.source}: {item.detail}' if include_source else item.detail
+                return detail, 'failure' if status == 'blocks' else 'warning'
+        return None
+
     def _compact_component_lines(self, row, width):
-        lines = self._component_lines(row)
-        evidence = lines[4:]
-        result = lines[:3] + [self._row_status(row)]
-        if result[-1][0] == self.t('ut_unchanged'):
-            return result + [(self.t('ut_evidence_hint'), 'muted')]
-        # Put blocking/uncertain reasons before ordinary supporting evidence.
-        attention = [line for line in evidence if line[1] in ('warning', 'failure')]
-        if attention:
-            result.append(attention[0])
+        t = self.t
+        name = self._name(row.component)
+        version = row.current if row.current == row.target else f'{row.current} → {row.target}'
+        state, style = self._row_status(row)
+        result = [(f'{name}  {version}', 'title'), (state, style)]
+        if row.component is not None and self.model is not None:
+            result.append((f'NetBox: {self.model.selection.netbox}', 'muted'))
+        reason = self._primary_reason(row) if style in ('warning', 'failure') else None
+        if reason:
+            result.append(reason)
         checks = row.assessment.prerequisites
-        if checks and width >= 34:
-            headers = [self.t('ut_col_status'), self.t('ut_col_component'),
-                       self.t('ut_col_current'), self.t('ut_col_required')]
-            status_width = max(len(headers[0]), len(self.t('ut_warning')), len(self.t('ut_conflict')))
-            current_width = max(len(headers[2]), 7)
-            required_width = max(len(headers[3]), 8)
-            name_width = width - status_width - current_width - required_width - 3
-            if name_width >= 8:
-                widths = (status_width, name_width, current_width, required_width)
-                result.append((self._row_text(headers, widths), 'muted'))
-                # The full stage-specific explanations remain in D.
-                for stage, item in sorted(checks, key=lambda check: check[1].status == 'ok'):
-                    state = {'ok': 'supported', 'blocked': 'conflict', 'unknown': 'warning'}[item.status]
-                    name = item.name if len({version for version, _ in checks}) == 1 else f'{stage}: {item.name}'
-                    result.append((self._row_text((self.t('ut_' + state), name,
-                                                   item.installed or '?', item.required), widths),
-                                   _STYLES[state]))
-        if not checks:
-            result.extend(line for line in evidence if line not in attention[:1])
+        # Exact validated prerequisites replace preliminary runtime checks only
+        # for a matching plan. ltree is not known until an actual check exists.
+        if row.component is None and self._plan_matches():
+            checks = tuple((stage.netbox_version, item) for stage in self.plan.stages
+                           for item in stage.prerequisites) or checks
+        if checks or (row.component is None and self._plan_matches() and
+                      any(review.ltree != 'not-required' for review in self.plan.dependency_reviews)):
+            result.extend([('', ''), (t('ut_prerequisites_short'), 'section')])
+            multiple = len({stage for stage, _ in checks}) > 1
+            entries = [(f'{stage}: {item.name}' if multiple else item.name,
+                        f'{item.installed or "?"} / {item.required}', item.status)
+                       for stage, item in checks]
+            if row.component is None and self._plan_matches():
+                for review in self.plan.dependency_reviews:
+                    if review.ltree != 'not-required':
+                        label = f'{review.version}: ltree' if multiple else 'ltree'
+                        status = ('ok' if review.ltree in ('installed', 'available') else
+                                  'unknown' if review.ltree == 'unknown' else 'blocked')
+                        entries.append((label, t('upgrade_ltree_' + review.ltree), status))
+            name_width = min(max((len(name) for name, _, _ in entries), default=0), max(8, width // 3))
+            status_width = max(len(t('ut_check_' + state)) for state in ('ok', 'blocked', 'unknown'))
+            for label, value, check in entries:
+                # Render the status separately from neutral names/values.
+                prefix = f'● {t("ut_check_" + check):<{status_width}}  '
+                content = f'{label:<{name_width}}  {value}'
+                available = max(1, width - len(prefix))
+                for index, part in enumerate(self.menu._backup_wrap(content, available)):
+                    result.append((prefix + part, 'check_' + check) if index == 0 else
+                                  (' ' * len(prefix) + part, ''))
+        result.append((t('ut_evidence_hint'), 'muted'))
         return result
+
+    def _summary_lines(self, rows, *, compact=False):
+        """Stable global readiness, actual primary reason and next action."""
+        t = self.t
+        lines = [self._readiness()]
+        reason = None
+        next_step = None
+        affected_count = 0
+        if self.future is not None and self._validation_selection is None:
+            reason = (t('ut_checking'), 'title')
+        elif self.error:
+            reason = (self._discovery_error_detail or self.error, 'failure')
+            next_step = (t('ut_discovery_retry'), 'muted')
+        elif self._plan_matches():
+            if self.plan.blockers:
+                reason = (self.plan.blockers[0], 'failure')
+            elif self.plan.warnings:
+                reason = (self.plan.warnings[0], 'warning')
+            if self._correctable_pins():
+                next_step = (t('ut_pin_review_from_plan'), 'title')
+            elif self._ltree_action_review() is not None:
+                next_step = (t('ut_ltree_review_from_plan'), 'title')
+            elif self.plan.can_execute:
+                next_step = (t('ut_review_next'), 'muted')
+            else:
+                next_step = (t('ut_plan_review_hint'), 'muted')
+        elif self.snapshot is not None and self.model is not None and self.snapshot.selection == self.model.selection:
+            affected = [row for row in rows if self._row_status(row)[1] in ('failure', 'warning')]
+            affected_count = len(affected)
+            # Prefer specific plugin reasons over duplicate aggregated core evidence.
+            affected.sort(key=lambda row: (self._row_status(row)[1] != 'failure', row.component is None))
+            for row in affected:
+                detail = self._primary_reason(row, include_source=False)
+                if detail:
+                    reason = (f'{self._name(row.component)}: {detail[0]}', detail[1])
+                    break
+            if reason is None and self.snapshot.warnings and not self._no_changes():
+                reason = (self.snapshot.warnings[0], 'warning')
+            if reason is None and affected:
+                reason = (f'{self._name(affected[0].component)}: {t("ut_discovery_reason_unavailable")}',
+                          self._row_status(affected[0])[1])
+            if self._discovery_incomplete() or self.snapshot.partial:
+                next_step = (t('ut_discovery_retry'), 'muted')
+        if next_step is None and self._discovery_incomplete() and self.future is None:
+            next_step = (t('ut_discovery_retry'), 'muted')
+        if next_step is None and self._enabled('validate') and not self._plan_matches():
+            next_step = (t('ut_validate_next'), 'muted')
+        if compact:
+            return lines + ([reason] if reason else [next_step] if next_step else [])
+        if self._inventory_valid and self.model is not None:
+            core = sum(row.component is None and row.target != row.current and row.target != '?' for row in rows)
+            plugins = sum(row.component is not None and row.target != row.current and row.target != '?' for row in rows)
+            lines.append((t('ut_change_summary', core=core, plugins=plugins), ''))
+        if affected_count:
+            lines.append((t('ut_affected_summary', count=affected_count), 'warning'))
+        if reason:
+            lines.extend([('', ''), reason])
+        if next_step:
+            lines.extend([('', ''), next_step])
+        hint = (t('ut_plan_review_hint'), 'muted')
+        if hint not in lines:
+            lines.append(hint)
+        return lines
+
+    def _fit_detail_lines(self, lines, width, height, hint):
+        """Wrap details, retaining an explicit route to full evidence if clipped."""
+        wrapped = [(part, style if index == 0 or not style.startswith('check_') else '')
+                   for line, style in lines for index, part in
+                   enumerate(self.menu._backup_wrap(line, width))]
+        if len(wrapped) <= height:
+            return wrapped
+        if height < 2:
+            return wrapped[:height]
+        return wrapped[:height - 1] + [(_clip(hint, width), 'muted')]
+
+    def _draw_detail_lines(self, y, x, lines):
+        for index, (line, style) in enumerate(lines):
+            if style.startswith('check_'):
+                status = style.removeprefix('check_')
+                self.menu._put(y + index, x, line)
+                self.menu._put(y + index, x, '● ' + self.t('ut_check_' + status),
+                               {'ok': 'success', 'blocked': 'failure', 'unknown': 'warning'}[status])
+            else:
+                self.menu._put(y + index, x, line, style)
 
     def _details(self, row):
         t = self.t
@@ -594,7 +700,7 @@ class UpgradeDashboard:
         action_height = 2 + self.positions[-1][1]
         gap = 1 if h >= 22 else 0
         side_by_side = w >= 100 and h >= 24
-        detail_height = min(12, max(5, (h - 12) // 2)) if side_by_side else 3
+        detail_height = min(16, max(6, (h - 12) // 2)) if side_by_side else 3
         # Reserve operations, readiness/evidence and footer before table rows.
         budget = max(1, h - 8 - action_height - detail_height - 2 * gap)
         self.scroll = max(0, min(self.scroll, self.cursor, len(rows) - 1))
@@ -644,19 +750,10 @@ class UpgradeDashboard:
                 menu._put(y, 3 + offsets[i], _clip(value, widths[i]), style)
             y += 1
         count = sum(row.target != '?' and row.current != row.target for row in rows)
-        note = (t('ut_checking') if self.future is not None else t('ut_discovery_retry_short')
-                if self._discovery_incomplete() else t('ut_partial')
-                if self.snapshot and self.snapshot.partial else t('ut_details_key')
-                if self._no_changes() or self.error or self.snapshot and self.snapshot.warnings
-                else t('ut_preliminary_short'))
-        if self._validation_selection is not None:
-            note = t('ut_validating')
-        elif self._plan_matches():
-            note = t('ut_details_key')
         counts = (t('ut_counts', count=len(rows), changed=count) if self._inventory_valid and self.model
                   else t('ut_inventory_pending'))
         position = f'{self.cursor + 1}/{len(rows)} | ' if len(visible) < len(rows) else ''
-        menu._put(counts_y, 3, _clip(f'{position}{counts} | {note}', width), 'muted')
+        menu._put(counts_y, 3, _clip(f'{position}{counts}', width), 'muted')
         heading = t('ut_operations')
         # On short terminals share separators with headings to retain the
         # readiness and primary-blocker rows instead of consuming two rows.
@@ -678,19 +775,21 @@ class UpgradeDashboard:
         row = rows[self.cursor]
         if detail_y < h - 2:
             if side_by_side:
-                split = w // 2
-                component = self._compact_component_lines(row, split - 5)
-                plan = self._overview_lines()
-                plan.extend(line for line in self._plan_lines()[1:] if line not in plan)
-                height = min(h - 2 - detail_y, max(len(component), len(plan)) + 1, detail_height)
+                split = min(w - 43, max(50, w * 3 // 5))
+                component_width, plan_width = split - 5, w - split - 5
+                # Short component lists leave more room for real details.
+                available = min(h - 2 - detail_y, 16)
+                component = self._fit_detail_lines(self._compact_component_lines(row, component_width),
+                                                   component_width, available - 1, t('ut_evidence_hint'))
+                plan = self._fit_detail_lines(self._summary_lines(rows), plan_width, available - 1,
+                                              t('ut_plan_review_hint'))
+                height = max(len(component), len(plan)) + 1
                 menu._paint(detail_y, 2, split - 3, height)
                 menu._paint(detail_y, split + 1, w - split - 3, height)
                 menu._put(detail_y, 3, t('ut_component_details'), 'section')
                 menu._put(detail_y, split + 2, t('ut_plan'), 'section')
-                for i, (line, style) in enumerate(component[:height - 1]):
-                    menu._put(detail_y + 1 + i, 3, _clip(line, split - 5), style)
-                for i, (line, style) in enumerate(plan[:height - 1]):
-                    menu._put(detail_y + 1 + i, split + 2, _clip(line, w - split - 5), style)
+                self._draw_detail_lines(detail_y + 1, 3, component)
+                self._draw_detail_lines(detail_y + 1, split + 2, plan)
             else:
                 height = min(detail_height, h - 2 - detail_y)
                 menu._paint(detail_y, 2, w - 4, height)
@@ -700,7 +799,7 @@ class UpgradeDashboard:
                     heading = t('ut_plan')
                     menu._put(detail_y, 3, heading, 'section')
                     menu._put(detail_y, 4 + len(heading), '─' * max(0, width - len(heading) - 2), 'muted')
-                lines = self._overview_lines()
+                lines = self._summary_lines(rows, compact=True)
                 for i, (line, style) in enumerate(lines[:height - 1]):
                     menu._put(detail_y + 1 + i, 3, _clip(line, width), style)
         menu.stdscr.refresh()
