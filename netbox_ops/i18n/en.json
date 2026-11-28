@@ -480,6 +480,7 @@
   "ut_available": "PLANNED CHANGES",
   "ut_operations": "UPGRADE OPERATIONS",
   "ut_prerequisites_short": "Prerequisites",
+  "ut_affected_summary": "Components needing review: {count}",
   "ut_change_summary": "NetBox: {core} | Plugins: {plugins} upgrades",
   "ut_plan_review_hint": "D: Full plan",
   "ut_component_details": "COMPONENT DETAILS",

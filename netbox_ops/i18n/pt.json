@@ -480,6 +480,7 @@
   "ut_available": "ALTERAÇÕES PLANEADAS",
   "ut_operations": "OPERAÇÕES DE ATUALIZAÇÃO",
   "ut_prerequisites_short": "Pré-requisitos",
+  "ut_affected_summary": "Componentes a rever: {count}",
   "ut_change_summary": "NetBox: {core} | Plugins: {plugins} atualizações",
   "ut_plan_review_hint": "D: Plano completo",
   "ut_component_details": "DETALHES DO COMPONENTE",

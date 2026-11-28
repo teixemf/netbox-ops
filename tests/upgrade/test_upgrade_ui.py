@@ -1142,6 +1142,7 @@ class UpgradeTuiTests(InterfaceFixture):
                     t = Translator(language)
                     self.assertEqual([(f['height'], f['width']) for f in frames],
                                      [(60, 240), (45, 160), (30, 120), (24, 80), (16, 50), (45, 160),
+                                      (60, 240), (30, 120),
                                       (30, 120), (16, 50), (30, 120), (16, 50), (30, 120),
                                       (16, 50), (30, 120), (30, 120), (30, 120)])
                     low, peak = frames[-2:]
@@ -1170,6 +1171,14 @@ class UpgradeTuiTests(InterfaceFixture):
                     for frame in frames[:-2]:
                         self.assertEqual(frame['color'], not monochrome)
                         lines = frame['lines']
+                        if frame['scenario'] == 'prerequisites':
+                            self.assertTrue(any(t('ut_prerequisites_short') in line for line in lines))
+                            self.assertTrue(any('PostgreSQL' in line and '?' in line for line in lines))
+                            self.assertTrue(any('Incompatible plugin:' in line for line in lines))
+                            self.assertTrue(any(t('ut_affected_summary', count=2) in line for line in lines))
+                            print(f"Actual prerequisite capture: {language} {frame['width']}x{frame['height']}\\n"
+                                  + '\\n'.join(lines))
+                            continue
                         if frame['scenario'] == 'findings':
                             self.assertTrue(any('4/4' in line for line in lines))
                             self.assertTrue(any(t('ut_discovery_review') in line for line in lines))

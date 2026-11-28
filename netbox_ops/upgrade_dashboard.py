@@ -409,6 +409,8 @@ class UpgradeDashboard:
         if row.component is not None and self.model is not None:
             result.append((f'NetBox: {self.model.selection.netbox}', 'muted'))
         reason = self._primary_reason(row) if style in ('warning', 'failure') else None
+        if reason:
+            result.append(reason)
         checks = row.assessment.prerequisites
         # Exact validated prerequisites replace preliminary runtime checks only
         # for a matching plan. ltree is not known until an actual check exists.
@@ -439,8 +441,6 @@ class UpgradeDashboard:
                 for index, part in enumerate(self.menu._backup_wrap(content, available)):
                     result.append((prefix + part, 'check_' + check) if index == 0 else
                                   (' ' * len(prefix) + part, ''))
-        if reason:
-            result.extend([('', ''), reason])
         result.append((t('ut_evidence_hint'), 'muted'))
         return result
 
@@ -450,7 +450,10 @@ class UpgradeDashboard:
         lines = [self._readiness()]
         reason = None
         next_step = None
-        if self.error:
+        affected_count = 0
+        if self.future is not None and self._validation_selection is None:
+            reason = (t('ut_checking'), 'title')
+        elif self.error:
             reason = (self._discovery_error_detail or self.error, 'failure')
             next_step = (t('ut_discovery_retry'), 'muted')
         elif self._plan_matches():
@@ -468,6 +471,7 @@ class UpgradeDashboard:
                 next_step = (t('ut_plan_review_hint'), 'muted')
         elif self.snapshot is not None and self.model is not None and self.snapshot.selection == self.model.selection:
             affected = [row for row in rows if self._row_status(row)[1] in ('failure', 'warning')]
+            affected_count = len(affected)
             # Prefer specific plugin reasons over duplicate aggregated core evidence.
             affected.sort(key=lambda row: (self._row_status(row)[1] != 'failure', row.component is None))
             for row in affected:
@@ -482,6 +486,8 @@ class UpgradeDashboard:
                           self._row_status(affected[0])[1])
             if self._discovery_incomplete() or self.snapshot.partial:
                 next_step = (t('ut_discovery_retry'), 'muted')
+        if next_step is None and self._discovery_incomplete() and self.future is None:
+            next_step = (t('ut_discovery_retry'), 'muted')
         if next_step is None and self._enabled('validate') and not self._plan_matches():
             next_step = (t('ut_validate_next'), 'muted')
         if compact:
@@ -490,12 +496,16 @@ class UpgradeDashboard:
             core = sum(row.component is None and row.target != row.current and row.target != '?' for row in rows)
             plugins = sum(row.component is not None and row.target != row.current and row.target != '?' for row in rows)
             lines.append((t('ut_change_summary', core=core, plugins=plugins), ''))
+        if affected_count:
+            lines.append((t('ut_affected_summary', count=affected_count), 'warning'))
         if reason:
             lines.extend([('', ''), reason])
         if next_step:
             lines.extend([('', ''), next_step])
-        lines.append((t('ut_plan_review_hint'), 'muted'))
-        return list(dict.fromkeys(lines)) if not any(not line for line, _ in lines) else lines
+        hint = (t('ut_plan_review_hint'), 'muted')
+        if hint not in lines:
+            lines.append(hint)
+        return lines
 
     def _fit_detail_lines(self, lines, width, height, hint):
         """Wrap details, retaining an explicit route to full evidence if clipped."""
@@ -766,11 +776,12 @@ class UpgradeDashboard:
             if side_by_side:
                 split = min(w - 43, max(50, w * 3 // 5))
                 component_width, plan_width = split - 5, w - split - 5
-                height = min(h - 2 - detail_y, detail_height)
+                available = min(h - 2 - detail_y, detail_height)
                 component = self._fit_detail_lines(self._compact_component_lines(row, component_width),
-                                                   component_width, height - 1, t('ut_evidence_hint'))
-                plan = self._fit_detail_lines(self._summary_lines(rows), plan_width, height - 1,
+                                                   component_width, available - 1, t('ut_evidence_hint'))
+                plan = self._fit_detail_lines(self._summary_lines(rows), plan_width, available - 1,
                                               t('ut_plan_review_hint'))
+                height = max(len(component), len(plan)) + 1
                 menu._paint(detail_y, 2, split - 3, height)
                 menu._paint(detail_y, split + 1, w - split - 3, height)
                 menu._put(detail_y, 3, t('ut_component_details'), 'section')
