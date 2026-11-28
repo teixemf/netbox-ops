@@ -39,7 +39,7 @@ def capture(screen, language):
         dashboard.cursor = 24
         result = []
         with patch.object(dashboard, '_rows', return_value=rows):
-            for h, w in ((45, 160), (30, 120), (24, 80), (16, 50), (45, 160)):
+            for h, w in ((60, 240), (45, 160), (30, 120), (24, 80), (16, 50), (45, 160)):
                 curses.resizeterm(h, w)
                 assert dashboard._draw()
                 assert dashboard.cursor == 24 and not dashboard._enabled('execute')
