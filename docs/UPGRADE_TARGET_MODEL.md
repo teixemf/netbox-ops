@@ -68,7 +68,8 @@ result. Missing optional metadata is not a conflict; malformed metadata and
 failed retrieval remain uncertain. If neither declares Python and exact NetBox
 support is established, use the reviewed NetBox minimum. Preliminary search
 checks numeric specifier boundary witnesses within the supported minor range;
-it does not select or install a Python runtime. Only the actual interpreter
+it establishes numeric range feasibility, not availability of a particular
+Python patch release, and does not select or install a runtime. Only the actual interpreter
 is accepted by the full planner and resolver. Unreviewed ranges remain unknown.
 
 The same plugin compatibility rules supply preliminary status: supported,

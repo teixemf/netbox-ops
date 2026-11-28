@@ -326,6 +326,10 @@ def _python_compatibility(requirement, files, netbox_version, python_version, *,
         return value if isinstance(value, str) and len(value) <= 1024 else '?'
 
     requirement = normalized(requirement)
+    # Preserve an explicit release-level rejection even if file metadata is
+    # absent, malformed or beyond the bounded preliminary work limit.
+    if not potential and _check_specifiers(requirement, python_version) is False:
+        return CompatibilityEvidence(source, f'Python {python_version} violates release requirement {requirement}', 'blocks')
     file_specs = (tuple(dict.fromkeys(normalized(f.get('requires_python'))
                                      for f in files if isinstance(f, dict) and not f.get('yanked')))
                   if files is not None else None)
@@ -361,7 +365,7 @@ def _python_compatibility(requirement, files, netbox_version, python_version, *,
     if not potential:
         actual = check(python_version)
         if actual is False:
-            return CompatibilityEvidence(source, f'Python {python_version} violates the release or all eligible file constraints', 'blocks')
+            return CompatibilityEvidence(source, f'Python {python_version} is rejected by all eligible distribution files', 'blocks')
         if actual is True and not malformed:
             detail = (f'Python {python_version} meets the NetBox minimum (no plugin Python declaration)'
                       if fallback else f'Python {python_version} satisfies the combined release/file requirements')

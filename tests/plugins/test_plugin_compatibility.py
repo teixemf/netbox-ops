@@ -96,6 +96,9 @@ class CompatibilityTests(unittest.TestCase):
                 evidence = [item for item in result.evidence if item.source == 'PyPI Requires-Python']
                 self.assertEqual(len(evidence), 1)
                 self.assertEqual(evidence[0].status, expected)
+        rejected = self.assess(metadata={'info': {**META['info'], 'requires_python': '>=3.13'}},
+                               published_files=[])
+        self.assertEqual(rejected.status, 'blocked')
         missing = self.assess(metadata=None, published_files=[{'requires_python': None}])
         self.assertEqual(next(e.status for e in missing.evidence if e.source == 'PyPI Requires-Python'), 'unknown')
         unknown = self.assess(metadata={'info': {**META['info'], 'requires_python': None, 'requires_dist': None}})
