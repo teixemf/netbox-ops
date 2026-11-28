@@ -237,12 +237,18 @@ sys.path.insert(0, '/opt/netbox-ops')
 from netbox_ops.config import load_config
 from netbox_ops.plugin_inventory import inventory_plugins
 from netbox_ops.upgrade_ui import discover_context, make_plan
+from netbox_ops.upgrade_targets import TargetModel
 
 target, plugin, version = sys.argv[1:]
 cfg = load_config()
 context = discover_context(cfg)
 requirements = context.installation.root / 'local_requirements.txt'
 original = requirements.read_bytes()
+model = TargetModel(context)
+model.select(None, target)
+preliminary = model.evaluate(model.request('assess'))
+assert preliminary.rows[0].assessment.ltree.status == 'available', preliminary.rows[0].assessment.evidence
+print('PASS: discovery observes native ltree creation requirement before migration')
 bad = make_plan(context, 'plugins', None, {plugin: version})
 assert not bad.can_execute
 check = next(c for stage in bad.stages for c in stage.plugin_checks if c.package == plugin)
@@ -405,6 +411,8 @@ assert pins == ({} if scenario == 'netbox' else {plugin: plugin_target})
 result = model.evaluate(model.request('assess'))
 assert model.accept(result)
 dashboard.snapshot = result
+assert result.rows[0].assessment.ltree.status == 'installed', result.rows[0].assessment.evidence
+print('PASS: actual discovery observes installed and usable ltree')
 dashboard._validate()
 assert dashboard._enabled('execute'), 'Fixture plan is not executable'
 plan = dashboard.plan

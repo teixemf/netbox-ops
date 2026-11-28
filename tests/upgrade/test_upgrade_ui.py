@@ -928,6 +928,25 @@ class UpgradeTuiTests(InterfaceFixture):
             self.assertTrue(dashboard._revalidate_after_pins)
         self.assertFalse(dashboard._enabled('execute'))
 
+    def test_preliminary_ltree_status_is_visible_but_does_not_enable_admin_action(self):
+        from netbox_ops.upgrade_discovery import LTREE_PREREQUISITE, Prerequisite
+        from netbox_ops.upgrade_runtime import LtreeEvidence
+        from netbox_ops.upgrade_targets import TargetAssessment
+
+        for language in LANGUAGES:
+            dashboard, menu = self._dashboard(language=language)
+            row = dashboard._rows()[0]
+            for status, check, marker in (('installed', 'ok', 'ok'), ('available', 'unknown', 'required'),
+                                          ('permission', 'blocked', 'blocked'), ('unknown', 'unknown', 'unknown')):
+                item = Prerequisite(LTREE_PREREQUISITE, 'installed and usable', status, check, 'observed reason')
+                assessment = TargetAssessment('warning', 'verified', prerequisites=((row.target, item),),
+                                              ltree=LtreeEvidence(status, admin_port=5432))
+                lines = dashboard._compact_component_lines(replace(row, assessment=assessment), 80)
+                self.assertTrue(any(menu.t('upgrade_ltree_' + status) in line and style == 'check_' + marker
+                                    for line, style in lines))
+                self.assertFalse(dashboard._enabled('ltree'))
+                self.assertFalse(dashboard._enabled('execute'))
+
     def test_ltree_contextual_action_requires_verified_admin_and_explicit_confirmation(self):
         from netbox_ops.plugin_compatibility import DependencyPreflight
         from netbox_ops.upgrade_ltree import LtreeInstallReview

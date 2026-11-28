@@ -17,9 +17,10 @@ from .plugin_compatibility import (
     CompatibilityError, CompatibilityEvidence, ReleaseCatalog, _release_key,
     discover_stable_releases, fetch_pypi_json, fetch_release_declaration, review_plugin_upgrade,
 )
-from .upgrade_discovery import Prerequisite, check_prerequisites
+from .upgrade_discovery import LTREE_PREREQUISITE, Prerequisite, check_prerequisites
 from .upgrade_execution import UpgradeExecutionError
 from .upgrade_plan import UpgradePlanError, _number, required_netbox_path
+from .upgrade_runtime import LtreeEvidence, probe_ltree
 from .upgrade_ui import UpgradeContext, discover_context, official_tags
 
 # One evaluation is bounded; the caller can continue with another request.
@@ -82,6 +83,7 @@ class TargetAssessment:
     evidence: tuple[CompatibilityEvidence, ...] = ()
     pending: bool = False
     prerequisites: tuple[tuple[str, Prerequisite], ...] = ()
+    ltree: LtreeEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -188,7 +190,8 @@ class TargetModel:
     def __init__(self, context: UpgradeContext, *, fetcher: Callable = fetch_pypi_json,
                  docs_fetcher: Callable = fetch_release_declaration,
                  max_remote_lookups: int = MAX_REMOTE_LOOKUPS,
-                 previous: TargetSelection | None = None):
+                 previous: TargetSelection | None = None,
+                 ltree_probe: Callable = probe_ltree):
         if not 2 <= max_remote_lookups <= MAX_REMOTE_LOOKUPS:
             raise ValueError('Invalid metadata lookup budget')
         self.context = context
@@ -218,6 +221,8 @@ class TargetModel:
                 self._refresh_warnings.append('Previously selected plugins are no longer eligible')
             self.selection = TargetSelection(target, tuple(plugins))
         self._fetcher, self._docs_fetcher = fetcher, docs_fetcher
+        self._ltree_probe = ltree_probe
+        self._ltree_evidence: LtreeEvidence | None = None
         self._limit = max_remote_lookups
         self._session = object()
         self._revision = 0
@@ -231,7 +236,8 @@ class TargetModel:
 
     def refreshed(self, context: UpgradeContext) -> TargetModel:
         return TargetModel(context, fetcher=self._fetcher, docs_fetcher=self._docs_fetcher,
-                           max_remote_lookups=self._limit, previous=self.selection)
+                           max_remote_lookups=self._limit, previous=self.selection,
+                           ltree_probe=self._ltree_probe)
 
     def _invalidate(self) -> None:
         self._revision += 1
@@ -389,6 +395,37 @@ class TargetModel:
             self._cache_put(self._assessments, key, result, 128)
         return result
 
+    def _observed_ltree(self, budget) -> LtreeEvidence:
+        # One read-only probe per discovered inventory; refresh creates a new
+        # model. Never reuse this preliminary observation to authorize DDL.
+        if self._ltree_evidence is None:
+            budget.take(0)
+            try:
+                self._ltree_evidence = (self._ltree_probe(self.context.cfg, self.context.installation)
+                                        if self.context.cfg is not None else LtreeEvidence('unknown', ('Database configuration unavailable',)))
+            except (UpgradeExecutionError, OSError, ValueError):
+                self._ltree_evidence = LtreeEvidence('unknown', ('Read-only database/runtime probe failed',))
+            budget.take(0)
+        return self._ltree_evidence
+
+    def _ltree_prerequisite(self, budget, *, native_creation):
+        observed = self._observed_ltree(budget)
+        status = observed.status
+        detail = {
+            'installed': 'Extension installed and usable by the service and migration roles',
+            'available': ('Extension not installed; native NetBox migration can create it' if native_creation else
+                          'Extension not installed; plugin-only operations cannot create core extensions'),
+            'missing': 'Extension files unavailable; ask the DBA to install the matching PostgreSQL extension package',
+            'permission': ('Migration role lacks creation privileges; local administrative path available after validation'
+                           if observed.admin_port is not None else 'Migration role lacks creation privileges; ask the DBA'),
+            'unusable': 'Extension type or schema/search path unusable; ask the DBA',
+            'mismatch': 'Database or runtime does not match the backup target',
+            'unknown': 'Extension prerequisites unverified; inspect database connection and permissions',
+        }.get(status, 'Extension prerequisites unverified')
+        check = ('ok' if status == 'installed' else 'unknown' if status == 'unknown' or
+                 status == 'available' and native_creation else 'blocked')
+        return Prerequisite(LTREE_PREREQUISITE, 'installed and usable', status, check, detail)
+
     def _netbox(self, selection, plugin_rows, budget) -> TargetAssessment:
         target = selection.netbox
         availability = ('installed' if target == self.installed.netbox else
@@ -397,6 +434,7 @@ class TargetModel:
         evidence = []
         statuses = []
         prerequisites = []
+        ltree = None
         if not self.context.tags:
             statuses.append('warning')
             evidence.append(_evidence('Release discovery', 'Official NetBox releases unavailable', 'unknown'))
@@ -416,11 +454,18 @@ class TargetModel:
                 stage, self.context.installation.python_version,
                 postgres_version=self.context.postgres, redis_version=self.context.redis,
             ):
+                if item.name == LTREE_PREREQUISITE:
+                    item = self._ltree_prerequisite(budget, native_creation=target != self.installed.netbox)
+                    ltree = self._ltree_evidence
                 prerequisites.append((stage, item))
                 statuses.append({'ok': 'supported', 'blocked': 'conflict', 'unknown': 'warning'}[item.status])
                 evidence.append(_evidence(f'{stage}: {item.name}',
                                           f'{item.detail} ({item.installed or "?"}; {item.required})',
                                           {'ok': 'supports', 'blocked': 'blocks', 'unknown': 'unknown'}[item.status]))
+        if ltree is not None:
+            for detail in ltree.details:
+                evidence.append(_evidence('PostgreSQL ltree', detail,
+                                          'supports' if ltree.status == 'installed' else 'unknown'))
         # Earlier stages still run installed plugin versions, not final pins.
         earlier = [TargetRow(name, version, version, self._plugin(name, version, stage, budget))
                    for stage in path[:-1] for name, version in self.installed.plugins]
@@ -441,7 +486,7 @@ class TargetModel:
             evidence.append(_evidence('Inventory', 'Some configured plugins could not be reliably mapped', 'unknown'))
         return TargetAssessment(_status(statuses), availability, tuple(evidence),
                                 any(row.assessment.pending for row in (*plugin_rows, *earlier)),
-                                tuple(prerequisites))
+                                tuple(prerequisites), ltree)
 
     def _rows(self, selection, budget):
         current = dict(self.installed.plugins)

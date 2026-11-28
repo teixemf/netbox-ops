@@ -15,7 +15,7 @@ from .upgrade_targets import (
     MAX_PICKER_ROWS, TargetAssessment, TargetCatalogue, TargetModel, TargetRow, TargetSnapshot,
     discover_target_context,
 )
-from .upgrade_discovery import UpgradeDiscoveryError
+from .upgrade_discovery import LTREE_PREREQUISITE, UpgradeDiscoveryError
 from .upgrade_plan import UpgradePlanError
 from .upgrade_ui import make_plan, summary_lines
 
@@ -326,12 +326,14 @@ class UpgradeDashboard:
                             status=t('upgrade_dependency_' + status)),
                           {'passed': 'success', 'blocked': 'failure', 'unknown': 'warning'}.get(status, 'muted')))
             for item in stage.prerequisites:
+                if item.name == LTREE_PREREQUISITE and review and review.ltree != 'not-required':
+                    continue  # Actual extension evidence below replaces the placeholder.
                 lines.append((f'{stage.netbox_version}: {item.name}: {item.installed or "?"} / {item.required} '
                               f'[{t("ut_check_" + item.status)}]',
                               {'ok': 'success', 'blocked': 'failure', 'unknown': 'warning'}[item.status]))
             if review and review.ltree != 'not-required':
                 lines.append((t('upgrade_ltree_status', status=t('upgrade_ltree_' + review.ltree)),
-                              'success' if review.ltree in ('installed', 'available') else 'warning'))
+                              'success' if review.ltree == 'installed' else 'warning'))
         return lines
 
     def _overview_lines(self):
@@ -414,26 +416,37 @@ class UpgradeDashboard:
             result.append(reason)
         checks = row.assessment.prerequisites
         # Exact validated prerequisites replace preliminary runtime checks only
-        # for a matching plan. ltree is not known until an actual check exists.
+        # for a matching plan. Preliminary ltree evidence is read-only and
+        # cannot authorize a contextual action.
         if row.component is None and self._plan_matches():
             checks = tuple((stage.netbox_version, item) for stage in self.plan.stages
                            for item in stage.prerequisites) or checks
-        if checks or (row.component is None and self._plan_matches() and
-                      any(review.ltree != 'not-required' for review in self.plan.dependency_reviews)):
+        validated_ltree = ({review.version: review.ltree for review in self.plan.dependency_reviews
+                            if review.ltree != 'not-required'}
+                           if row.component is None and self._plan_matches() else {})
+        if checks or validated_ltree:
             result.extend([('', ''), (t('ut_prerequisites_short'), 'section')])
             multiple = len({stage for stage, _ in checks}) > 1
-            entries = [(f'{stage}: {item.name}' if multiple else item.name,
-                        f'{item.installed or "?"} / {item.required}', item.status)
-                       for stage, item in checks]
-            if row.component is None and self._plan_matches():
-                for review in self.plan.dependency_reviews:
-                    if review.ltree != 'not-required':
-                        label = f'{review.version}: ltree' if multiple else 'ltree'
-                        status = ('ok' if review.ltree in ('installed', 'available') else
-                                  'unknown' if review.ltree == 'unknown' else 'blocked')
-                        entries.append((label, t('upgrade_ltree_' + review.ltree), status))
+            entries = []
+            for stage, item in checks:
+                if item.name == LTREE_PREREQUISITE:
+                    if stage in validated_ltree:
+                        continue  # Render actual validation evidence, not the placeholder.
+                    observed = row.assessment.ltree
+                    value = t('upgrade_ltree_' + (observed.status if observed else 'unknown'))
+                    check = ('required' if observed and observed.status == 'available' and item.status != 'blocked'
+                             else item.status)
+                    name = 'ltree'
+                else:
+                    name, value, check = item.name, f'{item.installed or "?"} / {item.required}', item.status
+                entries.append((f'{stage}: {name}' if multiple else name, value, check))
+            for stage, observed in validated_ltree.items():
+                label = f'{stage}: ltree' if multiple else 'ltree'
+                status = ('ok' if observed == 'installed' else 'unknown' if observed == 'unknown' else
+                          'required' if observed == 'available' and stage != self.plan.current_netbox else 'blocked')
+                entries.append((label, t('upgrade_ltree_' + observed), status))
             name_width = min(max((len(name) for name, _, _ in entries), default=0), max(8, width // 3))
-            status_width = max(len(t('ut_check_' + state)) for state in ('ok', 'blocked', 'unknown'))
+            status_width = max(len(t('ut_check_' + state)) for state in ('ok', 'blocked', 'unknown', 'required'))
             for label, value, check in entries:
                 # Render the status separately from neutral names/values.
                 prefix = f'● {t("ut_check_" + check):<{status_width}}  '
@@ -525,7 +538,7 @@ class UpgradeDashboard:
                 status = style.removeprefix('check_')
                 self.menu._put(y + index, x, line)
                 self.menu._put(y + index, x, '● ' + self.t('ut_check_' + status),
-                               {'ok': 'success', 'blocked': 'failure', 'unknown': 'warning'}[status])
+                               {'ok': 'success', 'blocked': 'failure', 'unknown': 'warning', 'required': 'warning'}[status])
             else:
                 self.menu._put(y + index, x, line, style)
 

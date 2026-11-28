@@ -222,6 +222,9 @@ def _parse_version(value: str | None) -> tuple[int, ...] | None:
     return tuple(int(i) for i in match.groups() if i is not None) if match else None
 
 
+LTREE_PREREQUISITE = 'PostgreSQL ltree/CREATE privilege'
+
+
 def check_prerequisites(target_version: str, python_version: str | None,
                         *, postgres_version: str | None = None,
                         redis_version: str | None = None) -> tuple[Prerequisite, ...]:
@@ -259,6 +262,6 @@ def check_prerequisites(target_version: str, python_version: str | None,
         results.append(Prerequisite(name, required, observed, 'ok' if okay else 'blocked',
                                     'Meets official version range' if okay else 'Incompatible version'))
     if key >= (4, 7):
-        results.append(Prerequisite('PostgreSQL ltree/CREATE privilege', 'ltree available and CREATE privilege',
+        results.append(Prerequisite(LTREE_PREREQUISITE, 'ltree available and CREATE privilege',
                                     None, 'unknown', 'Check extension and database permissions before upgrade'))
     return tuple(results)

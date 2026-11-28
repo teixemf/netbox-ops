@@ -282,17 +282,17 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
     try:
         expected = sql(_IDENTITY_SQL, database=cfg.database, cfg=cfg)
         if not expected.startswith(cfg.database + '|'):
-            return LtreeEvidence('mismatch')
+            return LtreeEvidence('mismatch', ('Backup database identity does not match the configured database',))
         identity = hashlib.sha256(expected.encode()).hexdigest()
         for name in ('netbox', 'netbox-rq'):
             service_cfg = replace(cfg, units={**cfg.units, 'netbox': cfg.units[name]})
             runtime = discover(service_cfg, runner=runner)
             if runtime.python != live.python or runtime.working_directory != live.root / 'netbox':
-                return LtreeEvidence('mismatch', tuple(details), identity)
+                return LtreeEvidence('mismatch', (*details, f'{name}: service runtime differs from the inspected installation'), identity)
             account = (pwd.getpwuid(int(runtime.username)) if runtime.username.isdigit()
                        else pwd.getpwnam(runtime.username))
             if account.pw_uid == 0:
-                return LtreeEvidence('unknown', tuple(details), identity)
+                return LtreeEvidence('unknown', (*details, f'{name}: service runs as root; probe refused'), identity)
             for migration, environment in ((False, runtime.environment),
                                            (True, upgrade_environment(live.python))):
                 env = dict(environment)
@@ -304,27 +304,32 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
                     extra_groups=os.getgrouplist(account.pw_name, account.pw_gid),
                     capture_output=True, text=True, timeout=30, check=False,
                 )
-                values = json.loads(result.stdout) if not result.returncode else None
+                context = 'migration' if migration else 'service'
+                prefix = f'{name} / {context}: '
+                if result.returncode:
+                    return LtreeEvidence('unknown', (*details, prefix + 'read-only database probe failed'), identity)
+                values = json.loads(result.stdout)
                 if isinstance(values, dict) and values.get('status') in ('unknown', 'mismatch'):
-                    return LtreeEvidence(values['status'], tuple(details), identity)
+                    return LtreeEvidence(values['status'], (*details, prefix + 'database settings or role could not be verified'), identity)
                 if (not isinstance(values, list) or len(values) != 13
                         or any(type(x) is not str for x in (*values[:7], values[12]))
                         or any(type(x) is not bool for x in values[7:12])):
-                    return LtreeEvidence('unknown', tuple(details), identity)
+                    return LtreeEvidence('unknown', (*details, prefix + 'invalid database probe response'), identity)
                 actual, version, role, session, schema, search, extension, installed, usable, available, permitted, usage, address = values
                 if actual != expected:
-                    return LtreeEvidence('mismatch', tuple(details), identity)
+                    return LtreeEvidence('mismatch', (*details, prefix + 'database identity differs from backup target'), identity)
                 # Only catalogue fields; never subprocess errors or connection strings.
                 fields = tuple(''.join(c if c.isprintable() else '?' for c in x)[:160]
                                for x in (version, role, session, schema, search, extension))
-                context = 'migration' if migration else 'service'
                 details.append(f'{name} / {context}: PostgreSQL={fields[0]}, role={fields[1]}, '
                                f'session={fields[2]}, schema={fields[3]}, search_path={fields[4]}, '
                                f'extension_schema={fields[5]}, installed={installed}, '
                                f'usable={usable}, available={available}, install_allowed={permitted}')
                 rows.append((migration, schema, installed, usable, available, permitted, usage, address))
+    except subprocess.TimeoutExpired:
+        return LtreeEvidence('unknown', (*details, 'Read-only database/runtime probe timed out'), identity)
     except Exception:
-        return LtreeEvidence('unknown', tuple(details), identity)
+        return LtreeEvidence('unknown', (*details, 'Cannot complete database/runtime probe; check service and database access'), identity)
     if not rows:
         status = 'unknown'
     elif all(row[2] for row in rows):
