@@ -240,7 +240,8 @@ class TargetModel:
         return TargetModel(context, fetcher=self._fetcher, docs_fetcher=self._docs_fetcher,
                            max_remote_lookups=self._limit, previous=self.selection,
                            ltree_probe=self._ltree_probe,
-                           runtime_changed=(context.installation.python_version != self.context.installation.python_version
+                           runtime_changed=(self.runtime_changed or
+                                            context.installation.python_version != self.context.installation.python_version
                                             or context.installation.python != self.context.installation.python))
 
     def _invalidate(self) -> None:
