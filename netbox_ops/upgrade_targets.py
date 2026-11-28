@@ -10,7 +10,7 @@ from collections import OrderedDict
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, replace
 from typing import Callable
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 from .config import Configuration
 from .plugin_compatibility import (
@@ -36,8 +36,9 @@ class _Budget:
     def __init__(self, limit: int, cancelled: Callable[[], bool] | None = None):
         self.cancelled = cancelled
         self.remaining = limit
-        self.failed = set()
+        self.failed = {}
         self.failed_attempts = 0
+        self.diagnostics = []
 
     def take(self, cost: int) -> None:
         if self.cancelled is not None and self.cancelled():
@@ -110,6 +111,7 @@ class TargetSnapshot:
     status: str
     warnings: tuple[str, ...]
     partial: bool
+    retrieval_diagnostics: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -292,29 +294,43 @@ class TargetModel:
             cache.popitem(last=False)
         return value
 
-    def _lookup(self, cache, key, loader, budget, *, limit, cost=1):
+    def _lookup(self, cache, key, loader, budget, *, source, limit, cost=1):
         if key in cache:
             cache.move_to_end(key)
             return cache[key]
         identity = (id(cache), key)
         if identity in budget.failed:
-            budget.failed_attempts += 1
+            budget.failed_attempts += budget.failed[identity]
             raise CompatibilityError('Metadata retrieval failed in this request')
         budget.take(cost)
         try:
             value = loader()
-        except (CompatibilityError, OSError, URLError, TimeoutError, ValueError):
-            budget.failed.add(identity)
-            budget.failed_attempts += 1
+        except (CompatibilityError, OSError, URLError, TimeoutError, ValueError) as exc:
+            # Report only known categories, never arbitrary exception text or URLs.
+            retryable = not (isinstance(exc, HTTPError) and exc.code in (404, 410))
+            budget.failed[identity] = retryable
+            budget.failed_attempts += retryable
+            if isinstance(exc, HTTPError):
+                reason = f'HTTP {exc.code}'
+            elif isinstance(exc, TimeoutError) or (isinstance(exc, URLError)
+                                                   and isinstance(exc.reason, TimeoutError)):
+                reason = 'request timed out'
+            elif isinstance(exc, (CompatibilityError, ValueError)):
+                reason = 'metadata retrieval or validation failed'
+            else:
+                reason = 'connection or retrieval failed'
+            component = ' '.join(key) if isinstance(key, tuple) else key
+            budget.diagnostics.append(f'{component}: {source}: {reason}')
             raise
         return self._cache_put(cache, key, value, limit)
 
     def _fetch(self, package, version, budget):
         if version is None:
             return self._lookup(self._projects, package, lambda: self._fetcher(package),
-                                budget, limit=6)
+                                budget, source='PyPI release listing', limit=6)
         return self._lookup(self._releases, (package, version),
-                            lambda: self._fetcher(package, version), budget, limit=12)
+                            lambda: self._fetcher(package, version), budget,
+                            source='PyPI release metadata', limit=12)
 
     def _catalogue(self, package, budget) -> ReleaseCatalog:
         if package not in self._catalogues:
@@ -343,7 +359,7 @@ class TargetModel:
         def docs(metadata, selected):
             return self._lookup(self._documents, (package, selected),
                                 lambda: self._docs_fetcher(metadata, selected),
-                                budget, limit=32, cost=2)
+                                budget, source='Release documentation', limit=32, cost=2)
         try:
             review = review_plugin_upgrade(
                 package, [netbox], [python], version=version,
@@ -529,7 +545,7 @@ class TargetModel:
             notes.extend(warnings)
             if progress is not None:
                 progress('suggestions', 'partial' if partial or budget.failed_attempts else
-                         'review' if warnings else 'done', None)
+                         'review' if warnings or budget.diagnostics else 'done', None)
         budget.take(0)
         if progress is not None:
             progress('assessment', 'running', None)
@@ -541,16 +557,17 @@ class TargetModel:
             # Missing compatibility declarations are findings, not unfinished work.
             # Keep actual failed retrievals and exhausted lookup budgets distinct.
             incomplete = pending or budget.failed_attempts > failures_before
-            findings = any(row.assessment.status != 'supported' for row in rows)
+            findings = any(row.assessment.status != 'supported' for row in rows) or bool(budget.diagnostics)
             progress('assessment', 'partial' if incomplete else 'review' if findings else 'done', None)
         if request.action == 'suggest' and not partial:
             # A subsequent explicit suggestion can retry uncertain evidence;
             # only continuations reuse the completed search decisions.
             for name, _ in self.installed.plugins:
                 self._suggestions.pop((name, selection.netbox), None)
+        notes.extend(budget.diagnostics)
         return TargetSnapshot(request, selection, rows,
                               _status(row.assessment.status for row in rows),
-                              tuple(dict.fromkeys(notes)), partial)
+                              tuple(dict.fromkeys(notes)), partial, tuple(dict.fromkeys(budget.diagnostics)))
 
     def _picker(self, request, budget, notes):
         name = request.component

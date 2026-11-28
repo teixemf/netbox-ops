@@ -221,6 +221,7 @@ class UpgradeDashboard:
             except CancelledError:
                 self._discovery_action = None
                 self.error = self.t('upgrade_discovery_error')
+                self._discovery_error_detail = self.t('ut_discovery_interrupted')
                 for task, state in self._discovery_states.items():
                     if state in ('running', 'pending'):
                         self._discovery_states[task] = 'not_run'
@@ -714,7 +715,10 @@ class UpgradeDashboard:
         if self.future is not None:
             return [('—', 'muted')]
         if self.error:
-            return [(self._discovery_error_detail or self.error, 'failure')]
+            lines = [(self._discovery_error_detail or self.error, 'failure')]
+            if not self._discovery_error_detail:
+                lines.append((self.t('ut_discovery_reason_unavailable'), 'warning'))
+            return lines
         t = self.t
         snapshot = self.snapshot
         lines = []
@@ -736,7 +740,6 @@ class UpgradeDashboard:
                     lines.extend(self._component_lines(row))
                     continue
                 if not evidence and row.assessment.status in ('warning', 'conflict', 'unchecked'):
-                    evidence = []
                     if row.component is not None or not duplicates:
                         groups.append((1, [(f'{self._name(row.component)} {row.target}: '
                                             + t('ut_discovery_reason_unavailable'), 'warning')]))
@@ -749,8 +752,17 @@ class UpgradeDashboard:
             if full:
                 lines.insert(0, (f'NetBox {t("ut_col_target")}: {snapshot.selection.netbox}', 'section'))
             else:
-                for _, group in sorted(groups, key=lambda group: group[0]):
-                    lines.extend(group)
+                # Start with conflicts or an observed retrieval failure; do not
+                # bury them under generic warnings on short terminals.
+                for priority, group in groups:
+                    if priority == 0:
+                        lines.extend(group)
+                lines.extend((diagnostic, 'warning') for diagnostic in snapshot.retrieval_diagnostics)
+                if self._discovery_incomplete():
+                    lines.extend((warning, 'warning') for warning in snapshot.warnings)
+                for priority, group in sorted(groups, key=lambda group: group[0]):
+                    if priority != 0:
+                        lines.extend(group)
             lines.extend((warning, 'warning') for warning in snapshot.warnings)
         if not lines:
             lines.append((t('ut_discovery_reason_unavailable'), 'warning'))
@@ -845,7 +857,9 @@ class UpgradeDashboard:
             continue_assessment = (self._discovery_can_continue()
                                    and all(self._discovery_states.get(task) == 'done'
                                            for task in ('inventory', 'releases')))
-            if self._discovery_screen == 'full' and not continue_assessment:
+            context_failed = any(self._discovery_states.get(task) in ('partial', 'failed', 'not_run')
+                                 for task in ('inventory', 'releases'))
+            if context_failed or self._discovery_screen == 'full' and not continue_assessment:
                 self._discover(pool, self._discovery_request)
             else:
                 self._start(pool, self._discovery_request)

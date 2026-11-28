@@ -490,6 +490,7 @@
   "ut_discovery_complete_review": "Descoberta concluída — rever resultados",
   "ut_discovery_review_hint": "Enter Continuar | D Ver | Esc Voltar",
   "ut_discovery_reason_unavailable": "Não foi registado um diagnóstico específico",
+  "ut_discovery_interrupted": "Descoberta interrompida antes de concluir todos os testes",
   "ut_discovery_title": "Descoberta do NetBox",
   "ut_discovery_busy_hint": "Esc Voltar | Q Sair",
   "ut_discovery_continue_hint": "Enter Continuar | F5 Repetir | D | Esc Voltar",

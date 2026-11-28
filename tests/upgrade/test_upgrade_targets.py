@@ -115,11 +115,26 @@ class TargetModelTests(unittest.TestCase):
         self.assertTrue(model.accept(result))
         progress.assert_any_call('assessment', 'partial', None)
         self.assertNotIn('secret not for display', str(result))
+        self.assertIn('demo-plugin 1.0.0: PyPI release metadata: request timed out',
+                      result.retrieval_diagnostics)
         self.exact.clear()
         progress.reset_mock()
         result = model.evaluate(model.request('assess'), progress=progress)
         self.assertTrue(model.accept(result))
         progress.assert_any_call('assessment', 'review', None)
+
+    def test_definitively_absent_metadata_is_completed_finding(self):
+        from urllib.error import HTTPError
+
+        model = self.model()
+        self.exact['demo-plugin', '1.0.0'] = HTTPError('https://example.invalid/secret', 404, 'missing', None, None)
+        progress = Mock()
+        result = model.evaluate(model.request('assess'), progress=progress)
+        self.assertTrue(model.accept(result))
+        progress.assert_any_call('assessment', 'review', None)
+        self.assertFalse(result.partial)
+        self.assertIn('demo-plugin 1.0.0: PyPI release metadata: HTTP 404', result.retrieval_diagnostics)
+        self.assertNotIn('example.invalid', str(result))
 
     def test_uncertain_newer_candidate_does_not_claim_latest_compatible(self):
         self.versions['demo-plugin']['3.0.0'] = ('', published())

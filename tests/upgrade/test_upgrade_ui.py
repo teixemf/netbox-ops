@@ -1105,7 +1105,7 @@ class UpgradeTuiTests(InterfaceFixture):
                     self.assertEqual([(f['height'], f['width']) for f in frames],
                                      [(45, 160), (30, 120), (24, 80), (16, 50), (45, 160),
                                       (30, 120), (16, 50), (30, 120), (16, 50), (30, 120),
-                                      (30, 120), (30, 120)])
+                                      (16, 50), (30, 120), (30, 120), (30, 120)])
                     low, peak = frames[-2:]
                     self.assertEqual((low['scenario'], peak['scenario']), ('pulse', 'pulse'))
                     self.assertEqual(low['lines'], peak['lines'])
@@ -1132,6 +1132,14 @@ class UpgradeTuiTests(InterfaceFixture):
                     for frame in frames[:-2]:
                         self.assertEqual(frame['color'], not monochrome)
                         lines = frame['lines']
+                        if frame['scenario'] == 'findings':
+                            self.assertTrue(any('4/4' in line for line in lines))
+                            self.assertTrue(any(t('ut_discovery_review') in line for line in lines))
+                            self.assertTrue(any('PyPI' in line for line in lines))
+                            self.assertFalse(any(t('ut_operations') in line for line in lines))
+                            print(f"Actual discovery findings: {language} {frame['width']}x{frame['height']}\\n"
+                                  + '\\n'.join(lines))
+                            continue
                         if frame['scenario'] == 'discovery':
                             for key in ('nbo_progress_heading', 'nbo_task_header', 'nbo_result_heading'):
                                 self.assertTrue(any(t(key) in line for line in lines))
