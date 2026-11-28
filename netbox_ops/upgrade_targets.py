@@ -241,7 +241,8 @@ class TargetModel:
                            max_remote_lookups=self._limit, previous=self.selection,
                            ltree_probe=self._ltree_probe,
                            runtime_changed=(self.runtime_changed or
-                                            context.installation.python_version != self.context.installation.python_version
+                                            context.installation.version != self.context.installation.version
+                                            or context.installation.python_version != self.context.installation.python_version
                                             or context.installation.python != self.context.installation.python))
 
     def _invalidate(self) -> None:
@@ -380,7 +381,10 @@ class TargetModel:
             review = review_plugin_upgrade(
                 package, [netbox], [python], version=version,
                 fetcher=lambda name, selected=None: self._fetch(name, selected, budget),
-                docs_fetcher=docs, potential_python=True,
+                # Check the actual interpreter of an observed changed running
+                # combination. Alternative targets retain range feasibility.
+                docs_fetcher=docs, potential_python=not (
+                    self.runtime_changed and version == installed and netbox == self.installed.netbox),
             )
         except _BudgetExhausted:
             return _unchecked()

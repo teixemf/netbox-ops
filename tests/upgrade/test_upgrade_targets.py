@@ -244,6 +244,38 @@ class TargetModelTests(unittest.TestCase):
         self.assertEqual(result.rows[1].assessment.status, 'conflict')
         self.assertIn(('demo-plugin', '1.0.0'), [call.args for call in self.fetcher.call_args_list])
 
+    def test_observed_python_change_checks_actual_installed_combination(self):
+        self.context = replace(self.context, installation=replace(self.context.installation, version='4.6.2'),
+                               tags=('v4.6.2',))
+        self.versions['demo-plugin']['1.0.0'] = ('netbox>=4.6', published(requires_python='<3.13'))
+        model = self.model()
+        self.run_request(model)
+        self.fetcher.assert_not_called()
+        refreshed = model.refreshed(replace(self.context, installation=replace(
+            self.context.installation, python_version='3.13.1')))
+        result = self.run_request(refreshed)
+        self.assertEqual(result.rows[1].assessment.status, 'conflict')
+        self.assertTrue(any(e.status == 'blocks' and e.source == 'PyPI Requires-Python'
+                            for e in result.rows[1].assessment.evidence))
+        again = refreshed.refreshed(refreshed.context)
+        self.assertTrue(again.runtime_changed)
+        self.assertEqual(self.run_request(again).rows[1].assessment.status, 'conflict')
+
+    def test_intermediate_stages_assess_installed_plugin_even_when_final_target_changes(self):
+        model = self.model()
+        self.run_request(model, 'listing', 'demo-plugin')
+        model.select('demo-plugin', '2.0.0')
+        # Exercise the intermediate-stage contract without changing the
+        # production policy that currently disallows major transitions.
+        with patch('netbox_ops.upgrade_targets.required_netbox_path', return_value=('4.5.0', '4.6.2')):
+            self.versions['demo-plugin']['1.0.0'] = ('netbox<4.5', published())
+            result = self.run_request(model)
+        self.assertEqual(result.rows[1].assessment.status, 'supported')
+        self.assertEqual(result.rows[0].assessment.status, 'conflict')
+        self.assertIn(('demo-plugin', '1.0.0'), [call.args for call in self.fetcher.call_args_list])
+        self.assertTrue(any(e.status == 'blocks' and '1.0.0' in e.detail
+                            for e in result.rows[0].assessment.evidence))
+
     def test_baseline_keeps_local_inventory_and_runtime_findings(self):
         context = replace(self.context, tags=('v4.4.0',), postgres='12.0',
                           inventory=replace(self.context.inventory, warnings=('Installed pin differs',)))

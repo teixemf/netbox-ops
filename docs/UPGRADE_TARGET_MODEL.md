@@ -65,8 +65,10 @@ verified artifact evidence when exact runtime gates are absent.
 The installed NetBox/Python/plugin combination is a baseline, not a new
 certification. Do not retrieve plugin compatibility metadata solely to
 recertify it. Changed plugins are assessed individually; a changed NetBox
-target or observed interpreter change on refresh reassesses all affected
-plugins, including earlier stages. Local runtime/inventory findings remain
+target or observed NetBox/interpreter change on refresh reassesses all
+affected plugins, including earlier stages. For an observed change to the
+running combination, assess its actual interpreter rather than hypothetical
+Python alternatives. Local runtime/inventory findings remain
 visible. Suggestions still discover new releases independently; a failed
 listing reports discovery uncertainty without changing baseline compatibility.
 Release availability is separate from compatibility. Missing discovery,
