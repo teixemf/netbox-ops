@@ -19,7 +19,9 @@ NetBox 4.0 through 4.7; newer releases require additional manual review.
   linked-worktree and custom-path installations are not supported by this
   executor. The NetBox Python version must satisfy each target's requirements;
   the netbox-ops interpreter is separate. Python runtime changes are not part
-  of an upgrade plan.
+  of an upgrade plan. Preliminary plugin discovery may identify compatibility
+  with another Python version within the target NetBox range; validation still
+  requires the actual selected runtime and all active plugin constraints.
 - Configured NetBox web and RQ services, local PostgreSQL, and a media directory
   matching the running installation. Both services must be active before the
   upgrade.
