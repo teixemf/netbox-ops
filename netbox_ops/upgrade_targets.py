@@ -402,9 +402,9 @@ class TargetModel:
             budget.take(0)
             try:
                 self._ltree_evidence = (self._ltree_probe(self.context.cfg, self.context.installation)
-                                        if self.context.cfg is not None else LtreeEvidence('unknown'))
+                                        if self.context.cfg is not None else LtreeEvidence('unknown', ('Database configuration unavailable',)))
             except (UpgradeExecutionError, OSError, ValueError):
-                self._ltree_evidence = LtreeEvidence('unknown')
+                self._ltree_evidence = LtreeEvidence('unknown', ('Read-only database/runtime probe failed',))
             budget.take(0)
         return self._ltree_evidence
 

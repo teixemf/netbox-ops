@@ -393,6 +393,7 @@ class TargetModelTests(unittest.TestCase):
         result = self.run_request(self.model(ltree_probe=probe))
         self.assertEqual(result.rows[0].assessment.ltree.status, 'unknown')
         self.assertNotIn('secret failure', str(result))
+        self.assertIn('Read-only database/runtime probe failed', result.rows[0].assessment.ltree.details)
 
     def test_ltree_available_does_not_authorize_plugin_only_creation(self):
         from netbox_ops.upgrade_runtime import LtreeEvidence

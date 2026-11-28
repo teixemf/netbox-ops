@@ -326,12 +326,14 @@ class UpgradeDashboard:
                             status=t('upgrade_dependency_' + status)),
                           {'passed': 'success', 'blocked': 'failure', 'unknown': 'warning'}.get(status, 'muted')))
             for item in stage.prerequisites:
+                if item.name == LTREE_PREREQUISITE and review and review.ltree != 'not-required':
+                    continue  # Actual extension evidence below replaces the placeholder.
                 lines.append((f'{stage.netbox_version}: {item.name}: {item.installed or "?"} / {item.required} '
                               f'[{t("ut_check_" + item.status)}]',
                               {'ok': 'success', 'blocked': 'failure', 'unknown': 'warning'}[item.status]))
             if review and review.ltree != 'not-required':
                 lines.append((t('upgrade_ltree_status', status=t('upgrade_ltree_' + review.ltree)),
-                              'success' if review.ltree in ('installed', 'available') else 'warning'))
+                              'success' if review.ltree == 'installed' else 'warning'))
         return lines
 
     def _overview_lines(self):
