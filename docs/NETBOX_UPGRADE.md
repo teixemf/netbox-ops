@@ -1,8 +1,8 @@
 # NetBox and plugin upgrades
 
 The CLI and TUI share an editable upgrade plan and a guarded executor for
-NetBox-only, plugin-only and combined upgrades. This guide includes the
-changes prepared for v0.6.1; these upgrade workflows are not available in v0.5.0.
+NetBox-only, plugin-only and combined upgrades. This guide describes v0.6.1;
+these upgrade workflows were introduced in v0.6.0 and are not available in v0.5.0.
 
 ## Supported setup
 
