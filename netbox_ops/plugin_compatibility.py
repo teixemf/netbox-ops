@@ -609,14 +609,21 @@ def _legacy_github_repo(metadata: dict, opener: Callable) -> tuple[str, str] | N
     """Resolve a legacy PyPI homepage through a narrowly bounded GitHub transfer."""
     info = metadata.get('info', {})
     links = info.get('project_urls')
-    if isinstance(links, dict) and any(
-        isinstance(key, str) and key.lower() in (
-            'source', 'repository', 'source code', 'code', 'homepage', 'home page')
-        for key in links
-    ):
-        return None  # Do not override ambiguous or invalid explicit source links.
-    repo = _github_repo_url(info.get('home_page'))
+    # PyPI can duplicate the legacy home_page as a project_urls Homepage.
+    # Accept matching duplicates, never override a conflicting explicit source.
+    home = _github_repo_url(info.get('home_page'))
+    explicit = _github_source_repo(metadata)
+    homepage = _github_source_repo({'info': {'project_urls': {
+        key: value for key, value in links.items()
+        if isinstance(key, str) and key.lower() in ('homepage', 'home page')
+    }}}) if isinstance(links, dict) else None
+    repo = home or homepage
     if repo is None or normalize_name(repo[1]) != normalize_name(info['name']):
+        return None
+    if isinstance(links, dict) and any(
+        isinstance(key, str) and key.lower() in ('source', 'repository', 'source code', 'code', 'homepage', 'home page')
+        for key in links
+    ) and explicit != repo:
         return None
     url = f'https://api.github.com/repos/{repo[0]}/{repo[1]}'
     expected_id = None
@@ -844,8 +851,11 @@ def fetch_release_declaration(metadata: dict, version: str, *,
     # Evaluate its actual target later; never skip an accessible exact runtime gate.
     declared, _ = _netbox_requirements(info.get('requires_dist'), '4.0.0')
     explicit_range = bool(declared) and all(item.status in ('supports', 'blocks') for item in declared)
-    if repo is None:
-        repo = _legacy_github_repo(metadata, opener)
+    # Resolve legacy Home-page metadata even when PyPI duplicated it in
+    # project_urls; the normal explicit source path remains the fallback.
+    canonical = _legacy_github_repo(metadata, opener)
+    if canonical is not None:
+        repo = canonical
     if repo is None:
         return None if preliminary and explicit_range else _distribution_gate(metadata, version, opener)
     owner, name = repo

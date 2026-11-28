@@ -531,6 +531,13 @@ class OrchestrationTests(unittest.TestCase):
                 self.assertEqual(result.min_netbox, '4.3.0')
                 self.assertEqual(result.max_netbox, '4.5.x')
                 self.assertIn('/netbox-community/netbox-reorder-rack/HEAD/', result.source)
+                # The PyPI API may also publish the same homepage in project_urls.
+                duplicated = {'info': {**metadata['info'], 'project_urls': {
+                    **metadata['info']['project_urls'], 'Homepage': metadata['info']['home_page']}}}
+                calls.clear()
+                self.assertEqual(fetch_release_declaration(duplicated, '1.1.4', opener=opener,
+                                                           preliminary=True), result)
+                self.assertEqual(calls[:2], [original, transferred])
             else:
                 self.assertIsNone(result)
                 self.assertEqual(calls, [original, transferred] if destination == transferred else [original])
