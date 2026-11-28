@@ -53,9 +53,12 @@ report unresolved NetBox support once rather than warning about absent optional
 metadata. Prefer exact-tag COMPATIBILITY.md, then an unambiguous exact-version
 row from the default-branch COMPATIBILITY.md. Check accessible exact-release
 PluginConfig runtime bounds even when the matrix or PyPI supplies support.
-Legacy PyPI homepages may be resolved through the fixed GitHub API when no
-explicit source link exists. Allow at most one verified same-host numeric
+Legacy PyPI homepages (including matching duplicated Homepage links) may be
+resolved through the fixed GitHub API. Conflicting explicit sources are rejected. Allow at most one verified same-host numeric
 repository transfer, and require a matching public repository name/identity.
+For a stale public fork with no exact matrix or runtime gate, use its GitHub
+API-verified same-name upstream only when parent and source identities agree.
+Full validation still checks the matching published artifact independently.
 README is a fallback, and preliminary assessment avoids artifact downloads
 when the existing range or matrix is sufficient. Full validation still checks
 verified artifact evidence when exact runtime gates are absent.

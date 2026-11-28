@@ -689,18 +689,25 @@ def _github_source_repo(metadata: dict) -> tuple[str, str] | None:
     return next(iter(repos)) if len(repos) == 1 else None
 
 
-def _legacy_github_repo(metadata: dict, opener: Callable) -> tuple[str, str] | None:
-    """Resolve a legacy PyPI homepage through a narrowly bounded GitHub transfer."""
+def _legacy_github_repo(metadata: dict, opener: Callable) -> tuple[tuple[str, str], tuple[str, str] | None] | None:
+    """Resolve legacy homepages and a verified, same-name public fork source."""
     info = metadata.get('info', {})
     links = info.get('project_urls')
-    if isinstance(links, dict) and any(
-        isinstance(key, str) and key.lower() in (
-            'source', 'repository', 'source code', 'code', 'homepage', 'home page')
-        for key in links
-    ):
-        return None  # Do not override ambiguous or invalid explicit source links.
-    repo = _github_repo_url(info.get('home_page'))
+    # PyPI can duplicate the legacy home_page as a project_urls Homepage.
+    # Accept matching duplicates, never override a conflicting explicit source.
+    home = _github_repo_url(info.get('home_page'))
+    explicit = _github_source_repo(metadata)
+    homepage = _github_source_repo({'info': {'project_urls': {
+        key: value for key, value in links.items()
+        if isinstance(key, str) and key.lower() in ('homepage', 'home page')
+    }}}) if isinstance(links, dict) else None
+    repo = home or homepage
     if repo is None or normalize_name(repo[1]) != normalize_name(info['name']):
+        return None
+    if isinstance(links, dict) and any(
+        isinstance(key, str) and key.lower() in ('source', 'repository', 'source code', 'code', 'homepage', 'home page')
+        for key in links
+    ) and explicit != repo:
         return None
     url = f'https://api.github.com/repos/{repo[0]}/{repo[1]}'
     expected_id = None
@@ -723,7 +730,25 @@ def _legacy_github_repo(metadata: dict, opener: Callable) -> tuple[str, str] | N
             if (canonical is None or result.get('full_name') != '/'.join(canonical)
                     or normalize_name(canonical[1]) != normalize_name(repo[1])):
                 return None
-            return canonical
+            upstream = None
+            # Some old release metadata names a stale fork rather than a
+            # transferred repository. Only use the API's own verified fork
+            # relationship, never search for a similar repository name.
+            if result.get('fork') is True:
+                parent, source = result.get('parent'), result.get('source')
+                if isinstance(parent, dict) and isinstance(source, dict):
+                    candidate = _github_repo_url(source.get('html_url'))
+                    if (candidate is not None and candidate != canonical
+                            and normalize_name(candidate[1]) == normalize_name(repo[1])
+                            and source.get('full_name') == '/'.join(candidate)
+                            and parent.get('full_name') == source.get('full_name')
+                            and _github_repo_url(parent.get('html_url')) == candidate
+                            and source.get('private') is False and parent.get('private') is False
+                            and source.get('fork') is False
+                            and type(source.get('id')) is int and source['id'] > 0
+                            and source['id'] == parent.get('id') != result.get('id')):
+                        upstream = candidate
+            return canonical, upstream
         except HTTPError as exc:
             location = exc.headers.get('Location', '') if exc.headers else ''
             match = re.fullmatch(r'https://api\.github\.com/repositories/([1-9][0-9]{0,19})', location)
@@ -928,13 +953,15 @@ def fetch_release_declaration(metadata: dict, version: str, *,
     # Evaluate its actual target later; never skip an accessible exact runtime gate.
     declared, _ = _netbox_requirements(info.get('requires_dist'), '4.0.0')
     explicit_range = bool(declared) and all(item.status in ('supports', 'blocks') for item in declared)
-    if repo is None:
-        repo = _legacy_github_repo(metadata, opener)
+    # Resolve legacy Home-page metadata even when PyPI duplicated it in
+    # project_urls; the normal explicit source path remains the fallback.
+    legacy = _legacy_github_repo(metadata, opener)
+    upstream = None
+    if legacy is not None:
+        repo, upstream = legacy
     if repo is None:
         return None if preliminary and explicit_range else _distribution_gate(metadata, version, opener)
-    owner, name = repo
     module = normalize_name(package).replace('-', '_')
-    mapped = normalize_name(name) == normalize_name(package) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', module)
 
     def read(url):
         request = Request(url, headers={'User-Agent': 'netbox-ops-upgrade-check'})
@@ -947,35 +974,44 @@ def fetch_release_declaration(metadata: dict, version: str, *,
         except (HTTPError, URLError, OSError, TimeoutError, UnicodeDecodeError):
             return None
 
-    root = f'https://raw.githubusercontent.com/{owner}/{name}/'
-    bases = [root + tag + '/' for tag in ('v' + version, version)]
-
     def document(base, filename):
         url = base + filename
         text = read(url)
         return parse_compatibility_document(text, version, url) if text is not None else None
 
-    declaration = None
-    preferred = bases
-    for index, base in enumerate(bases):
-        declaration = document(base, 'COMPATIBILITY.md')
-        if declaration is not None:
-            preferred = [base, *bases[:index], *bases[index + 1:]]
-            break
-    if declaration is None:
-        # GitHub's HEAD ref resolves the publisher's default branch. Only an
-        # exact, unique release row is accepted; never read mutable README/config.
-        declaration = document(root + 'HEAD/', 'COMPATIBILITY.md')
+    def exact_sources(repository):
+        owner, name = repository
+        root = f'https://raw.githubusercontent.com/{owner}/{name}/'
+        bases = [root + tag + '/' for tag in ('v' + version, version)]
+        declaration = None
+        preferred = bases
+        for index, base in enumerate(bases):
+            declaration = document(base, 'COMPATIBILITY.md')
+            if declaration is not None:
+                preferred = [base, *bases[:index], *bases[index + 1:]]
+                break
+        if declaration is None:
+            # Only an exact release row, never mutable README/config.
+            declaration = document(root + 'HEAD/', 'COMPATIBILITY.md')
+        gate = None
+        if normalize_name(name) == normalize_name(package) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', module):
+            for base in preferred:
+                url = base + module + '/__init__.py'
+                source_text = read(url)
+                if source_text is not None:
+                    gate = parse_plugin_config(source_text, module, version, url)
+                    if gate is not None:
+                        break
+        return declaration, gate, preferred
 
-    gate = None
-    if mapped:
-        for base in preferred:
-            url = base + module + '/__init__.py'
-            source_text = read(url)
-            if source_text is not None:
-                gate = parse_plugin_config(source_text, module, version, url)
-                if gate is not None:
-                    break
+    declaration, gate, preferred = exact_sources(repo)
+    # The named fork's own exact evidence takes precedence. A stale fork
+    # without such evidence may use its API-verified upstream release matrix.
+    upstream_used = upstream is not None and declaration is None and gate is None
+    if upstream_used:
+        upstream_declaration, upstream_gate, upstream_bases = exact_sources(upstream)
+        declaration, gate = upstream_declaration, upstream_gate
+        preferred = [*preferred, *upstream_bases]
     if declaration is None and (not preliminary or (gate is None and not explicit_range)):
         for base in preferred:
             declaration = document(base, 'README.md')
@@ -984,8 +1020,12 @@ def fetch_release_declaration(metadata: dict, version: str, *,
     # Full planning still checks the verified artifact fallback whenever the
     # exact runtime gate is absent. Preliminary browsing avoids downloading
     # distributions just to repeat an already sufficient matrix/range.
-    if gate is None and (not preliminary or (declaration is None and not explicit_range)):
-        gate = _distribution_gate(metadata, version, opener)
+    if (not preliminary and upstream_used) or (gate is None and (not preliminary or (declaration is None and not explicit_range))):
+        # A matching published artifact is stronger evidence than a related
+        # repository's source. Keep the full validation fallback independent.
+        artifact_gate = _distribution_gate(metadata, version, opener)
+        if artifact_gate is not None:
+            gate = artifact_gate
     if declaration is not None:
         return replace(declaration, runtime_gate=gate)
     return gate
