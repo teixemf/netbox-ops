@@ -192,10 +192,11 @@ class TargetModel:
                  docs_fetcher: Callable = partial(fetch_release_declaration, preliminary=True),
                  max_remote_lookups: int = MAX_REMOTE_LOOKUPS,
                  previous: TargetSelection | None = None,
-                 ltree_probe: Callable = probe_ltree):
+                 ltree_probe: Callable = probe_ltree, runtime_changed: bool = False):
         if not 2 <= max_remote_lookups <= MAX_REMOTE_LOOKUPS:
             raise ValueError('Invalid metadata lookup budget')
         self.context = context
+        self.runtime_changed = runtime_changed
         self.installed = TargetSelection(context.installation.version, tuple(sorted(
             (name, version) for name, version in context.plugins if isinstance(version, str))))
         self.netbox_versions = tuple(sorted(set(context.targets), key=_number, reverse=True))
@@ -238,7 +239,11 @@ class TargetModel:
     def refreshed(self, context: UpgradeContext) -> TargetModel:
         return TargetModel(context, fetcher=self._fetcher, docs_fetcher=self._docs_fetcher,
                            max_remote_lookups=self._limit, previous=self.selection,
-                           ltree_probe=self._ltree_probe)
+                           ltree_probe=self._ltree_probe,
+                           runtime_changed=(self.runtime_changed or
+                                            context.installation.version != self.context.installation.version
+                                            or context.installation.python_version != self.context.installation.python_version
+                                            or context.installation.python != self.context.installation.python))
 
     def _invalidate(self) -> None:
         self._revision += 1
@@ -360,6 +365,11 @@ class TargetModel:
         if key in self._assessments:
             self._assessments.move_to_end(key)
             return self._assessments[key]
+        if version == installed and netbox == self.installed.netbox and not self.runtime_changed:
+            # The observed installed combination is a baseline, not a fresh
+            # compatibility certification. Do not spend remote requests on it.
+            return TargetAssessment('supported', 'installed', (
+                _evidence('Installed combination', 'Unchanged installed combination; not revalidated', 'supports'),))
         if _release_key(version) is None:
             return TargetAssessment('warning', 'installed' if version == installed else 'unknown',
                                     (_evidence('Release', 'Installed version cannot be compared safely', 'unknown'),))
@@ -371,7 +381,10 @@ class TargetModel:
             review = review_plugin_upgrade(
                 package, [netbox], [python], version=version,
                 fetcher=lambda name, selected=None: self._fetch(name, selected, budget),
-                docs_fetcher=docs, potential_python=True,
+                # Check the actual interpreter of an observed changed running
+                # combination. Alternative targets retain range feasibility.
+                docs_fetcher=docs, potential_python=not (
+                    self.runtime_changed and version == installed and netbox == self.installed.netbox),
             )
         except _BudgetExhausted:
             return _unchecked()
@@ -436,9 +449,6 @@ class TargetModel:
         statuses = []
         prerequisites = []
         ltree = None
-        if not self.context.tags:
-            statuses.append('warning')
-            evidence.append(_evidence('Release discovery', 'Official NetBox releases unavailable', 'unknown'))
         if availability not in ('installed', 'verified'):
             statuses.append('warning')
             evidence.append(_evidence('Release', 'Target release availability is unverified', 'unknown'))
@@ -482,6 +492,9 @@ class TargetModel:
                     evidence.append(_evidence(row.component or 'NetBox',
                                               f'{row.target}: {row.assessment.status}',
                                               'blocks' if row.assessment.status == 'conflict' else 'warns'))
+        for finding in (*self.context.installation.warnings, *self.context.inventory.warnings):
+            statuses.append('warning')
+            evidence.append(_evidence('Local inventory', finding, 'warns'))
         if self.context.plugin_selection_incomplete:
             statuses.append('warning')
             evidence.append(_evidence('Inventory', 'Some configured plugins could not be reliably mapped', 'unknown'))
@@ -596,6 +609,7 @@ class TargetModel:
         if progress is not None:
             progress('assessment', 'running', None)
         failures_before = budget.failed_attempts
+        diagnostics_before = len(budget.diagnostics)
         rows = self._rows(selection, budget)
         pending = any(row.assessment.pending for row in rows)
         partial = partial or pending
@@ -603,7 +617,8 @@ class TargetModel:
             # Missing compatibility declarations are findings, not unfinished work.
             # Keep actual failed retrievals and exhausted lookup budgets distinct.
             incomplete = pending or budget.failed_attempts > failures_before
-            findings = any(row.assessment.status != 'supported' for row in rows) or bool(budget.diagnostics)
+            findings = (any(row.assessment.status != 'supported' for row in rows)
+                        or len(budget.diagnostics) > diagnostics_before)
             progress('assessment', 'partial' if incomplete else 'review' if findings else 'done', None)
         if request.action == 'suggest' and not partial:
             # A subsequent explicit suggestion can retry uncertain evidence;

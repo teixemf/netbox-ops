@@ -189,10 +189,102 @@ class TargetModelTests(unittest.TestCase):
         result = self.run_request(model, 'suggest')
         self.assertEqual(model.selection, model.installed)
         self.assertEqual(model.selection.plan_arguments(model.installed), (None, None, {}))
-        self.assertEqual(result.rows[1].assessment.status, 'warning')
+        self.assertEqual(result.rows[1].assessment.status, 'supported')
         self.assertEqual(result.rows[1].assessment.availability, 'installed')
+        self.assertNotIn(('demo-plugin', '1.0.0'), [call.args for call in self.fetcher.call_args_list])
         picker = self.run_request(model, 'catalogue', 'demo-plugin')
         self.assertEqual([row.target for row in picker.rows], ['1.0.0'])
+
+    def test_unchanged_baseline_requires_no_remote_compatibility_lookup(self):
+        model = self.model()
+        model.reset()
+        result = self.run_request(model)
+        self.assertEqual(result.rows[1].assessment.status, 'supported')
+        self.assertIn('not revalidated', result.rows[1].assessment.evidence[0].detail)
+        self.fetcher.assert_not_called()
+        self.docs.assert_not_called()
+        self.fetcher.side_effect = OSError('private failure')
+        progress = Mock()
+        result = model.evaluate(model.request('suggest'), progress=progress)
+        self.assertEqual(result.status, 'supported')
+        self.assertTrue(result.retrieval_diagnostics)
+        progress.assert_any_call('suggestions', 'partial', None)
+        progress.assert_any_call('assessment', 'done', None)
+        self.fetcher.assert_called_once_with('demo-plugin')
+        self.docs.assert_not_called()
+
+    def test_only_changed_plugin_is_checked_when_core_and_python_are_unchanged(self):
+        self.context = replace(self.context, inventory=replace(
+            self.context.inventory, enabled=('demo_plugin', 'other_plugin'),
+            packages=self.context.inventory.packages + (InstalledPackage('other-plugin', '1.0.0', ('other_plugin',)),)))
+        self.versions['other-plugin'] = {'1.0.0': ('netbox>=4.6', published())}
+        model = self.model()
+        model.reset()
+        self.run_request(model, 'listing', 'demo-plugin')
+        model.select('demo-plugin', '3.0.0')
+        self.fetcher.reset_mock()
+        result = self.run_request(model)
+        self.assertEqual(result.rows[1].assessment.status, 'supported')
+        self.assertEqual(result.rows[2].assessment.status, 'supported')
+        self.assertEqual([call.args for call in self.fetcher.call_args_list], [('demo-plugin', '3.0.0')])
+        model.select(None, '4.6.2')
+        result = self.run_request(model)
+        self.assertIn(('other-plugin', '1.0.0'), [call.args for call in self.fetcher.call_args_list])
+
+    def test_refresh_runtime_change_reassesses_all_active_plugins(self):
+        self.context = replace(self.context, installation=replace(self.context.installation, version='4.6.2'),
+                               tags=('v4.6.2',))
+        model = self.model()
+        self.run_request(model)
+        self.fetcher.assert_not_called()
+        refreshed = model.refreshed(replace(self.context, installation=replace(self.context.installation,
+                                                                               python_version='3.13.1')))
+        result = self.run_request(refreshed)
+        self.assertTrue(refreshed.runtime_changed)
+        self.assertEqual(result.rows[1].assessment.status, 'conflict')
+        self.assertIn(('demo-plugin', '1.0.0'), [call.args for call in self.fetcher.call_args_list])
+
+    def test_observed_python_change_checks_actual_installed_combination(self):
+        self.context = replace(self.context, installation=replace(self.context.installation, version='4.6.2'),
+                               tags=('v4.6.2',))
+        self.versions['demo-plugin']['1.0.0'] = ('netbox>=4.6', published(requires_python='<3.13'))
+        model = self.model()
+        self.run_request(model)
+        self.fetcher.assert_not_called()
+        refreshed = model.refreshed(replace(self.context, installation=replace(
+            self.context.installation, python_version='3.13.1')))
+        result = self.run_request(refreshed)
+        self.assertEqual(result.rows[1].assessment.status, 'conflict')
+        self.assertTrue(any(e.status == 'blocks' and e.source == 'PyPI Requires-Python'
+                            for e in result.rows[1].assessment.evidence))
+        again = refreshed.refreshed(refreshed.context)
+        self.assertTrue(again.runtime_changed)
+        self.assertEqual(self.run_request(again).rows[1].assessment.status, 'conflict')
+
+    def test_intermediate_stages_assess_installed_plugin_even_when_final_target_changes(self):
+        model = self.model()
+        self.run_request(model, 'listing', 'demo-plugin')
+        model.select('demo-plugin', '2.0.0')
+        # Exercise the intermediate-stage contract without changing the
+        # production policy that currently disallows major transitions.
+        with patch('netbox_ops.upgrade_targets.required_netbox_path', return_value=('4.5.0', '4.6.2')):
+            self.versions['demo-plugin']['1.0.0'] = ('netbox<4.5', published())
+            result = self.run_request(model)
+        self.assertEqual(result.rows[1].assessment.status, 'supported')
+        self.assertEqual(result.rows[0].assessment.status, 'conflict')
+        self.assertIn(('demo-plugin', '1.0.0'), [call.args for call in self.fetcher.call_args_list])
+        self.assertTrue(any(e.status == 'blocks' and '1.0.0' in e.detail
+                            for e in result.rows[0].assessment.evidence))
+
+    def test_baseline_keeps_local_inventory_and_runtime_findings(self):
+        context = replace(self.context, tags=('v4.4.0',), postgres='12.0',
+                          inventory=replace(self.context.inventory, warnings=('Installed pin differs',)))
+        model = TargetModel(context, fetcher=self.fetcher, docs_fetcher=self.docs)
+        result = self.run_request(model)
+        self.assertEqual(result.rows[0].assessment.status, 'conflict')
+        self.assertTrue(any('Installed pin differs' in e.detail for e in result.rows[0].assessment.evidence))
+        self.assertEqual(result.rows[1].assessment.status, 'supported')
+        self.fetcher.assert_not_called()
 
     def test_exact_release_yanked_not_suggested_and_not_mislabeled_conflict(self):
         self.exact['demo-plugin', '2.0.0'] = {
