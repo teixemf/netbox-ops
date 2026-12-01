@@ -9,30 +9,39 @@ import textwrap
 import time
 import datetime as dt
 import queue
-import shutil
 import concurrent.futures
 from pathlib import Path
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
 from . import __version__
+from .backup_progress import (BackupProgress, BackupTask, BackupTaskEvent, batch_tasks,
+                              create_tasks, restore_tasks)
 from .config import CONFIG_PATH, SERVICE_NAMES, ConfigError, load_config
 from .i18n import Translator
 from .journal import JournalPanel, JournalViewport
-from .menu import MENU_ACTIONS
+from .menu import TUI_MENU_ACTIONS
 from .services import (ServiceError, ServiceState, SystemdServices, ServiceVersionCache,
                        challenge, order_services, perform_service_batch)
 
+if TYPE_CHECKING:
+    from .backups import BackupSummary
+
 SECTIONS = {0: 'menu_services', 1: 'menu_backups', 2: 'menu_updates',
-            6: 'menu_maintenance'}
+            3: 'menu_maintenance'}
 LOG_COUNTS = (10, 20, 50, 100, 200, 500)
 ACTIONS = ('start', 'stop', 'restart', 'enable', 'disable')
+
+
+def task_marker(state: str) -> str:
+    """Use the same single-cell marker for planned and observed task states."""
+    return '○' if state == 'pending' else '●'
 
 
 def make_main_items(t: Translator) -> list[tuple[str, str, tuple[str, ...]]]:
     """One source of truth for the menu labels and CLI commands."""
     items = [(f'{number}  {t(key)}', 'action', (group, action))
-             for number, group, action, key in MENU_ACTIONS]
-    items.append((f'L   {t("tui_language")}', 'language', ()))
+             for number, group, action, key in TUI_MENU_ACTIONS]
+    items.append((f'L  {t("tui_language")}', 'language', ()))
     items.append((f'Q  {t("tui_exit")}', 'exit', ()))
     return items
 
@@ -118,6 +127,11 @@ class CursesMenu:
         self.cpu_display: dict[str, str] = {}
         self._service_steps: list[tuple[str, str, str]] = []
         self._backup_steps: list[tuple[str, str, str]] = []
+        self._backup_step_indexes: dict[tuple[str, str], int] = {}
+        self._backup_task_offset: int | None = None
+        self._backup_result_offset = 0
+        self._backup_result_focus = False
+        self._backup_scroll_limits = (0, 0)
 
     def _init_screen(self) -> None:
         self.stdscr.keypad(True)
@@ -170,6 +184,11 @@ class CursesMenu:
                                  'warning', 'muted', 'disk_backup', 'disk_other',
                                  'disk_free'):
                         palette[role + '_panel'] = (palette[role][0], 234)
+                # Only add local colour pairs when the terminal has room.
+                if curses.COLORS >= 256 and getattr(curses, 'COLOR_PAIRS', 256) > len(palette) + 6:
+                    for role, foreground in (('pulse_low', 37), ('pulse_high', 44), ('pulse_peak', 80)):
+                        palette[role] = (foreground, 233)
+                        palette[role + '_panel'] = (foreground, 234)
                 for number, (name, pair) in enumerate(palette.items(), 1):
                     curses.init_pair(number, *pair)
                     self.colors[name] = curses.color_pair(number)
@@ -192,17 +211,28 @@ class CursesMenu:
             return
         text = safe_text(msg)
         limit = w - x - 1
-        role = style or 'text'
+        bold = style == 'title_bold'
+        role = 'title' if bold else style or 'text'
         if role != 'selected' and any(x0 <= x < x1 and y0 <= y < y1
                                            for x0, y0, x1, y1 in self._panels):
             role = role + '_panel' if role + '_panel' in self.colors else role
         attr = self.colors.get(role, self.colors.get('text', 0))
         if style == 'selected':
             attr = attr or curses.A_REVERSE
+        if bold:
+            attr |= curses.A_BOLD
         try:
             self.stdscr.addnstr(y, x, text, limit, attr)
         except curses.error:
             pass
+
+    def _pulse_task_marker(self, y: int, x: int) -> None:
+        """Overlay only a live marker, using the caller's existing refresh cycle."""
+        if not all(role in self.colors for role in ('pulse_low', 'pulse_high', 'pulse_peak')):
+            return
+        # Six 400 ms steps; monotonic time is independent of keypress frequency.
+        roles = ('pulse_low', 'title', 'pulse_high', 'pulse_peak', 'pulse_high', 'title')
+        self._put(y, x, '●', roles[int(time.monotonic() * 2.5) % len(roles)])
 
     def _frame(self, title: str, hint: str) -> tuple[int, int] | None:
         self.stdscr.erase()
@@ -269,46 +299,131 @@ class CursesMenu:
 
     def _choose(self, title: str, entries: Sequence[tuple[str, str]],
                 hint: str, index: int = 0, headings: dict[int, str] | None = None,
-                allow_language_key: bool = False, main_menu: bool = False) -> int | None | str:
+                allow_language_key: bool = False, main_menu: bool = False,
+                numeric_shortcuts: bool = False, escape_clears_selection: bool = True,
+                overview: Sequence[tuple[str, str]] = (),
+                section: str = '', subtitles: Sequence[str] = (),
+                details: Sequence[Sequence[tuple[str, str]]] = (),
+                detail_heading: str = '') -> int | None | str:
         """No initial highlight; Esc disarms selection before leaving submenu."""
         headings = headings or {}
         if not entries:
             return None
+        numeric_shortcuts = numeric_shortcuts and len(entries) <= 9
         lines: list[tuple[int | None, str, str]] = []
         select_to_row = []
+        if ((subtitles and len(subtitles) != len(entries))
+                or (details and len(details) != len(entries))):
+            raise ValueError('Selector descriptions must match entries')
         for i, (label, kind) in enumerate(entries):
             if i in headings:
                 lines.append((None, self.t(headings[i]).strip(), 'section'))
             select_to_row.append(len(lines))
-            lines.append((i, label, kind))
+            lines.append((i, f'{i + 1}  {label}' if numeric_shortcuts else label, kind))
         index = max(0, min(index, len(entries) - 1))
         armed = False
         scroll = 0
         movement = (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_HOME, curses.KEY_END,
                     curses.KEY_NPAGE, curses.KEY_PPAGE, ord('j'), ord('k'))
         while True:
-            frame = self._frame(title, self._quit_hint(hint))
+            actual_hint = self.t('tui_selector_hint') if hint == self.t('tui_back_hint') else hint
+            if hint == self.t('nbo_restore_scope_hint'):
+                actual_hint = self.t('tui_selector_cancel_hint')
+            shortcut = (self.t('tui_selector_numeric_hint', keys='1' if len(entries) == 1
+                               else f'1–{len(entries)}') + ' | ' if numeric_shortcuts else '')
+            actual_hint = shortcut + actual_hint
+            if len(self._quit_hint(actual_hint)) > self.stdscr.getmaxyx()[1] - 3:
+                actual_hint = shortcut + self.t('tui_selector_short_hint')
+            if numeric_shortcuts and len(self._quit_hint(actual_hint)) > self.stdscr.getmaxyx()[1] - 3:
+                actual_hint = shortcut + '↑↓ | Enter | Esc'
+            frame = self._frame(title, self._quit_hint(actual_hint))
             if frame:
-                h, _ = frame
-                rows_visible = h - 6
+                h, w = frame
+                start = 3
+                if overview:
+                    limit = min(10, max(5, (h - 7) // 2))
+                    shown = list(overview[:limit])
+                    if len(overview) > limit:
+                        shown[-1] = (self.t('upgrade_overview_more'), 'muted')
+                    for y, (label, style) in enumerate(shown, start):
+                        self._put(y, 3, safe_text(label)[:w - 6], style)
+                    start += len(shown)
+                    self._put(start, 3, '─' * (w - 7), 'muted')
+                    start += 1
+                # Content-sized selector, with one aligned highlight for every
+                # option. Reserve the optional detail panel before list scrolling.
+                heading = section or self.t('tui_selector_options')
+                labels = [safe_text(label) for _, label, _ in lines]
+                names_width = max(len(label) for item, label, _ in lines if item is not None)
+                if subtitles:
+                    names_width = min(names_width, max(8, (w - 10) // 2))
+                    def option_text(item, label):
+                        name = safe_text(label)
+                        if len(name) > names_width:
+                            name = name[:names_width - 1] + '…'
+                        return name.ljust(names_width) + '  ' + safe_text(subtitles[item])
+                    labels = [option_text(item, label) if item is not None else safe_text(label)
+                              for item, label, _ in lines]
+                heading_width = len(heading) + (len(f' {len(entries)}/{len(entries)}') if details else 0)
+                panel_width = min(w - 6, max(heading_width, *(len(label) for label in labels)) + 4)
+                detail_width = w - 6
+                side_by_side = bool(details and w >= 76)
+                if side_by_side:
+                    panel_width = min(w - 31, max(panel_width, (w - 6) * 35 // 100))
+                    detail_width -= panel_width + 1
+                detail_lines = []
+                detail_height = 0
+                if details:
+                    def wrapped(items):
+                        return [(part, style) for text, style in items for part in
+                                textwrap.wrap(safe_text(text), width=detail_width - 4)]
+                    prompt = wrapped(((self.t('tui_selector_focus'), 'muted'),))
+                    options = [wrapped(items) for items in details]
+                    detail_lines = options[index] if armed else prompt
+                    # Reserve the same detail space while focus changes. Keep
+                    # at least one option, one heading, and the panel gap.
+                    detail_height = min(max(map(len, [prompt, *options])) + 1,
+                                        max(0, h - start - 5))
+                rows_visible = max(1, h - start - 4)
+                if detail_height and not side_by_side:
+                    rows_visible = max(1, h - start - 4 - detail_height)
+                scroll = min(scroll, max(0, len(lines) - rows_visible))
                 target = select_to_row[index] if armed else 0
                 if target < scroll:
                     scroll = target
                 elif target >= scroll + rows_visible:
                     scroll = target - rows_visible + 1
-                for y, (item_idx, label, style) in enumerate(lines[scroll:scroll + rows_visible], 3):
+                visible = lines[scroll:scroll + rows_visible]
+                menu_height = len(visible) + 1
+                if side_by_side:
+                    menu_height = max(menu_height, detail_height)
+                self._paint(start, 3, panel_width, menu_height)
+                if detail_height and len(lines) > rows_visible and armed:
+                    counter = f' {index + 1}/{len(entries)}'
+                    heading = heading[:max(0, panel_width - 4 - len(counter))] + counter
+                self._put(start, 5, heading[:panel_width - 4], 'section')
+                for y, (item_idx, label, style) in enumerate(visible, start + 1):
+                    label = labels[scroll + y - start - 1][:panel_width - 4]
                     if armed and item_idx == index:
-                        self._put(y, 3, '  ' + label + '  ', 'selected')
+                        self._put(y, 4, (' ' + label).ljust(panel_width - 2), 'selected')
                     elif item_idx is None:
-                        self._put(y, 3, label, 'section')
+                        self._put(y, 5, label, 'section')
                     else:
-                        self._put(y, 3, '  ' + label, style)
-                if len(lines) > rows_visible and armed:
+                        self._put(y, 5, label, style)
+                detail_y = start if side_by_side else start + len(visible) + 2
+                detail_x = 4 + panel_width if side_by_side else 3
+                if detail_height:
+                    self._paint(detail_y, detail_x, detail_width,
+                                menu_height if side_by_side else detail_height)
+                    self._put(detail_y, detail_x + 2, detail_heading[:detail_width - 4], 'section')
+                    for y, (text, style) in enumerate(detail_lines[:detail_height - 1], detail_y + 1):
+                        self._put(y, detail_x + 2, text, style)
+                if not detail_height and len(lines) > rows_visible and armed:
                     self._put(h - 3, 3, f'{index + 1}/{len(entries)}', 'muted')
                 self.stdscr.refresh()
             key = self.stdscr.getch()
             if key == 27:
-                if armed:
+                if armed and escape_clears_selection:
                     armed = False
                     continue
                 if not main_menu:
@@ -324,6 +439,10 @@ class CursesMenu:
                 return 'language'
             if not frame:
                 continue
+            if numeric_shortcuts and ord('1') <= key <= ord('9'):
+                choice = key - ord('1')
+                if choice < len(entries):
+                    return choice
             if key in (10, 13, curses.KEY_ENTER):
                 if armed:
                     return index
@@ -336,8 +455,8 @@ class CursesMenu:
                     index = move_selection(index, key, len(entries))
 
     def _show_lines(self, title: str, lines: Sequence[tuple[str, str]],
-                    hint: str | None = None, *, allow_quit: bool = False) -> None:
-        """Results require acknowledgement; explicitly read-only views may quit."""
+                    hint: str | None = None, *, allow_quit: bool = False) -> bool:
+        """Return True on Enter, False on cancellation; read-only views may quit."""
         hint = hint or self.t('tui_ack_hint')
         if allow_quit:
             hint = self._quit_hint(hint)
@@ -368,7 +487,7 @@ class CursesMenu:
             if key in (27, 10, 13, curses.KEY_ENTER, 3):
                 if not allow_quit:
                     self._flush_input()
-                return
+                return key in (10, 13, curses.KEY_ENTER) and bool(frame)
             if not frame:
                 continue
             if key in (curses.KEY_DOWN, ord('j')):
@@ -578,42 +697,110 @@ class CursesMenu:
         finally:
             self.stdscr.timeout(-1)
 
+    @staticmethod
+    def _confirmation_wrap(text: str, width: int) -> list[str]:
+        return textwrap.wrap(safe_text(text), width=width, drop_whitespace=False,
+                             break_on_hyphens=False) or ['']
+
+    def _confirmation_panel(self, h: int, w: int, summary: Sequence[tuple[str, str]],
+                            typed: str, *, token: str | None = None, invalid: bool = False,
+                            target_names: Sequence[str] = (), offset: int = 0) -> tuple[int, int]:
+        """Keep the exact instruction and field adjacent; scroll the review, not the input."""
+        width = w - 7
+        heading = self.t('tui_confirm_panel' if token is not None else 'tui_input_panel')
+        instruction = self.t('tui_confirm_token', token=token) if token is not None else ''
+        instructions = self._confirmation_wrap(instruction, width) if instruction else []
+        errors = []
+        if invalid:
+            for key in ('nbo_confirm_failed_title', 'nbo_confirm_failed_message'):
+                errors.extend(textwrap.wrap(self.t(key), width=width))
+        # Reserve the literal instruction, input and complete inline error first.
+        available = h - 2 - 4 - len(instructions) - 1 - len(errors)
+        lines = [(part, style) for text, style in summary
+                 for part in self._confirmation_wrap(text, width)]
+        # Keep a concise warning visible while scrolling lengthy targets. If
+        # it cannot fit completely, leave the complete wording in the review.
+        pinned = []
+        if summary and summary[0][1] == 'warning':
+            warning = self._confirmation_wrap(summary[0][0], width)
+            if len(warning) < available:
+                pinned = [(part, 'warning') for part in warning]
+                lines = lines[len(warning):]
+                available -= len(pinned)
+            elif available >= 2:
+                pinned = [(self.t('tui_confirm_review_warning'), 'warning')]
+                available -= 1
+        targets = []
+        for index, name in enumerate(target_names, 1):
+            targets.extend((part, 'muted') for part in
+                           self._confirmation_wrap(f'{index}. {name}', width))
+        if target_names:
+            lines.append((f'{self.t("nbo_operation_targets")} ({len(target_names)}):', 'section'))
+            lines.extend(targets)
+        visible = min(len(lines), max(1, available))
+        scroll = len(lines) > visible
+        if scroll and visible > 1:
+            visible -= 1
+        limit = max(0, len(lines) - visible)
+        offset = min(max(0, offset), limit)
+        gap = 1 if available > len(lines) and lines else 0
+        height = (1 + len(pinned) + visible + int(scroll and available > 1)
+                  + gap + len(instructions) + 1 + len(errors))
+        self._paint(3, 2, w - 4, height)
+        self._put(3, 3, heading, 'section')
+        y = 4
+        for line, style in pinned + lines[offset:offset + visible]:
+            self._put(y, 3, line, style)
+            y += 1
+        if scroll and available > 1:
+            self._put(y, 3, f'↑↓ {offset + 1}-{min(offset + visible, len(lines))}/{len(lines)}', 'section')
+            y += 1
+        y += gap
+
+        # Split the translated instruction into styled spans without changing
+        # token spelling, even when a long token wraps onto multiple lines.
+        token_start = instruction.find(token) if token else -1
+        position = 0
+        for line in instructions:
+            if token_start < 0:
+                self._put(y, 3, line)
+            else:
+                left = max(0, min(len(line), token_start - position))
+                right = max(left, min(len(line), token_start + len(token) - position))
+                if left:
+                    self._put(y, 3, line[:left])
+                if right > left:
+                    self._put(y, 3 + left, line[left:right], 'title_bold')
+                if right < len(line):
+                    self._put(y, 3 + right, line[right:])
+            position += len(line)
+            y += 1
+        prefix = self.t('tui_confirm_prompt') if token is not None else '> '
+        value = prefix + typed[-max(1, width - len(prefix) - 1):]
+        self._put(y, 3, value)
+        self._put(y, 3 + len(value), '▏', 'title')
+        for row, line in enumerate(errors, y + 1):
+            self._put(row, 3, line, 'failure')
+        return offset, visible
+
+    @staticmethod
+    def _confirmation_scroll(key: int, offset: int, visible: int) -> int:
+        if key in (curses.KEY_UP, curses.KEY_PPAGE):
+            return max(0, offset - (visible if key == curses.KEY_PPAGE else 1))
+        return offset + (visible if key == curses.KEY_NPAGE else 1)
+
     def _confirm_action(self, action: str, names: Sequence[str],
                         skipped: Sequence[str] = ()) -> bool:
-        """Use exact, strong challenge for PostgreSQL and Redis changes."""
+        """Use the shared exact challenge, with service-specific review information."""
         token = challenge(action, names)
-        typed = ''
-        while True:
-            frame = self._frame(self.t('tui_confirm_title'), self.t('tui_confirm_hint'))
-            if frame:
-                h, w = frame
-                width = max(12, w - 8)
-                lines = [self.t('action_target', action=self.t('action_' + action),
-                                names=', '.join(names))]
-                if skipped:
-                    lines.append(self.t('nbo_skipped', names=', '.join(skipped)))
-                lines.extend([self.t('tui_startup_only') if action in ('enable', 'disable')
-                         else self.t('tui_action_warning'),
-                         self.t('tui_confirm_token', token=token)])
-                y = 3
-                for line in lines:
-                    for part in textwrap.wrap(safe_text(line), width=width):
-                        if y >= h - 5:
-                            break
-                        self._put(y, 3, part, 'section' if token in part else '')
-                        y += 1
-                self._put(min(y + 1, h - 3), 3,
-                          f'{self.t("tui_confirm_prompt")}{typed}', 'title')
-                self.stdscr.refresh()
-            key = self.stdscr.getch()
-            if key in (27, 3):
-                return False
-            if key in (10, 13, curses.KEY_ENTER):
-                return typed == token
-            if key in (curses.KEY_BACKSPACE, 8, 127):
-                typed = typed[:-1]
-            elif 32 <= key <= 126 and len(typed) < 48:
-                typed += chr(key)
+        warning = (self.t('tui_startup_only') if action in ('enable', 'disable')
+                   else self.t('tui_action_warning'))
+        summary = [(warning, 'muted' if action in ('enable', 'disable') else 'warning'),
+                   (self.t('action_target', action=self.t('action_' + action),
+                           names=', '.join(names)), '')]
+        if skipped:
+            summary.append((self.t('nbo_skipped', names=', '.join(skipped)), 'muted'))
+        return self._confirm_token(self.t('tui_confirm_title'), '', token, summary=summary)
 
     def _confirm(self, names: Sequence[str]) -> bool:
         return self._confirm_action('restart', names)
@@ -628,22 +815,19 @@ class CursesMenu:
         if not frame:
             return
         h, w = frame
-        self._put(4, 3, self.t('action_target', action=self.t('action_' + action), names=name))
-        self._put(6, 3, self.t('tui_progress_count', done=completed, total=total),
+        self._put(3, 3, self.t('action_target', action=self.t('action_' + action), names=name))
+        self._put(4, 3, self.t('tui_progress_count', done=completed, total=total),
                   'failure' if stage == 'error' or failed else 'title')
         length = max(10, min(60, w - 12))
         filled = int(length * completed / total) if total else 0
-        self._put(8, 3, '[' + '█' * filled + '░' * (length-filled) + '] %3d%%' %
+        self._put(5, 3, '[' + '█' * filled + '░' * (length-filled) + '] %3d%%' %
                   (100 * completed // total if total else 0),
                   'failure' if stage == 'error' or failed else 'success')
-        status = 'tui_progress_running' if stage == 'running' else (
-            'tui_progress_failed' if stage == 'error' else 'tui_progress_done')
-        self._put(10, 3, self.t(status, name=name),
-                  'failure' if stage == 'error' else 'section')
-        if detail:
-            self._put(11, 3, detail[:max(10, w-8)], 'failure' if stage == 'error' else 'muted')
-        # Keep a live task list below the progress bar, including completed
-        # services, current command and failures. No prediction of elapsed time.
+        if stage != 'pending':
+            status = {'running': 'tui_progress_running', 'error': 'tui_progress_failed',
+                      'done': 'tui_progress_done'}[stage]
+            self._put(6, 3, self.t(status, name=name),
+                      'failure' if stage == 'error' else 'section')
         if not hasattr(self, '_service_steps'):
             self._service_steps = []
         item = (name, stage, detail)
@@ -652,23 +836,30 @@ class CursesMenu:
             self._service_steps.append(item)
         else:
             self._service_steps[old] = item
-        self._put(13, 3, self.t('nbo_task_header'), 'section')
-        visible = self._service_steps[-max(0, h - 19):] if h >= 19 else []
-        for i, (service, state, info) in enumerate(visible):
-            mark = 'OK' if state == 'done' else ('!!' if state == 'error' else '..')
-            self._put(14+i, 4, f'{mark} {self.t("action_"+action)} {service}: {info}'[:max(8,w-9)],
-                      'success' if state == 'done' else ('failure' if state == 'error' else 'muted'))
+        labels = {state: self.t('nbo_task_state_' + key) for state, key in
+                  (('done', 'done'), ('error', 'failed'), ('running', 'running'),
+                   ('not_run', 'not_run'))}
+        labels['pending'] = ''
+        status_width = max(map(len, labels.values()))
+        self._put(7, 3, self.t('nbo_task_header'), 'section')
+        capacity = max(1, h - 11)
+        offset = max(0, min(len(self._service_steps) - capacity, (old or 0) - capacity + 1))
+        for i, (service, state, info) in enumerate(self._service_steps[offset:offset + capacity]):
+            displayed = 'not_run' if finished and state == 'pending' else state
+            style = {'done': 'success', 'error': 'failure', 'running': 'title'}.get(state, 'muted')
+            self._put(8 + i, 3, task_marker(displayed) + ' ' + labels[displayed].ljust(status_width), style)
+            task = f'{self.t("action_" + action)} {service}' + (f': {info}' if info else '')
+            self._put(8 + i, 6 + status_width, task[:max(1, w - status_width - 8)])
         if finished:
-            y = min(h - 4, 15 + len(visible))
-            self._put(y, 3, summary[:max(10, w - 8)],
+            self._put(h - 3, 3, summary[:max(10, w - 8)],
                       'failure' if failed else 'success')
         self.stdscr.refresh()
 
     def _execute_batch(self, systemd: SystemdServices,
                        action: str, names: Sequence[str]) -> None:
         ordered = order_services(action, names)
-        self._service_steps = []
-        self._draw_progress(action, 0, len(ordered), ordered[0], 'running', '')
+        self._service_steps = [(name, 'pending', '') for name in ordered]
+        self._draw_progress(action, 0, len(ordered), ordered[0], 'pending', '')
         completed: list[tuple[str, str]] = []
         failure: str | None = None
         try:
@@ -678,19 +869,20 @@ class CursesMenu:
                 self._draw_progress(action, done, total, name, stage, info))
         except (ServiceError, OSError) as exc:
             failure = safe_text(exc)
-            name = self._service_steps[-1][0] if self._service_steps else ordered[0]
-            self._draw_progress(action, len(completed), len(ordered), name,
-                                'error', failure)
+            active = next((name for name, state, _ in self._service_steps if state == 'running'), None)
+            if active is not None:
+                self._draw_progress(action, len(completed), len(ordered), active, 'error', failure)
         # Do not replace this screen with a second, redundant results page.
         done = len(completed)
-        status = self._service_steps[-1][1] if self._service_steps else 'running'
-        last = self._service_steps[-1][0] if self._service_steps else ordered[0]
+        last, status, _ = next((row for row in reversed(self._service_steps) if row[1] != 'pending'),
+                               (ordered[0], 'pending', ''))
         if failure:
             summary = self.t('tui_batch_failed', error=failure)
         else:
             summary = self.t('tui_batch_complete', count=done)
+        detail = next((info for name, _, info in self._service_steps if name == last), '')
         self._draw_progress(action, done, len(ordered), last, status,
-                            failure or '', finished=True, summary=summary,
+                            detail, finished=True, summary=summary,
                             failed=bool(failure))
         self._wait_result_ack()
 
@@ -760,15 +952,225 @@ class CursesMenu:
                     self._put(y + row, x + col, glyph, style)
         self._put(y + 4, x + 6, f'{100 * backups / total:.1f}%'[:7], 'title')
 
+    def _draw_platform_status(self, x: int, y: int, width: int,
+                              states: Sequence[ServiceState], metrics: dict[str, str],
+                              error: str) -> int:
+        """Render a content-sized table; return the first row below the table."""
+        headers = (self.t('tui_col_service'), self.t('tui_col_state'),
+                   self.t('nbo_service_version').upper(), 'CPU', 'RAM')
+        indexed = {state.name: state for state in states}
+        rows = []
+        for name in SERVICE_NAMES:
+            state = indexed.get(name)
+            label, style, mark = '—', 'muted', '?'
+            version, cpu, ram = '—', '—', '—'
+            if state is not None and not error:
+                if state.healthy:
+                    label, style, mark = self.t('tui_active'), 'success', '●'
+                elif state.loaded != 'loaded':
+                    label, style, mark = '—', 'warning', '?'
+                elif state.active == 'failed':
+                    label, style, mark = self.t('nbo_dashboard_failed'), 'failure', '○'
+                elif state.active == 'inactive':
+                    label, style, mark = self.t('tui_inactive'), 'failure', '○'
+                elif state.active in ('activating', 'deactivating', 'reloading', 'refreshing'):
+                    label, style, mark = self.t('nbo_dashboard_transition'), 'warning', '○'
+                cached = self.versions.get(name)
+                version = cached if cached is not None else '…'
+                cpu = metrics.get(name, '—')
+                ram = self._human_size(state.memory_current)
+            rows.append(((f'{mark} {name}', label, safe_text(version), cpu, ram), style))
+
+        def fit(value: str, size: int) -> str:
+            return value if len(value) <= size else value[:size - 1] + '…'
+
+        widths = [max(len(header), *(len(values[i]) for values, _ in rows))
+                  for i, header in enumerate(headers)]
+        widths[2] = min(widths[2], 16)
+        # Prefer all five columns. Drop version before live metrics and never
+        # squeeze numeric values into unreadable fragments.
+        candidates = ((0, 1, 2, 3, 4), (0, 1, 3, 4), (0, 1, 3), (0, 1))
+        columns, gap = candidates[-1], 1
+        for candidate in candidates:
+            total = sum(widths[i] for i in candidate)
+            if total + 3 * (len(candidate) - 1) <= width:
+                columns, gap = candidate, 3
+                break
+            if total + len(candidate) - 1 <= width:
+                columns, gap = candidate, 1
+                break
+        positions = []
+        offset = x
+        for i in columns:
+            size = min(widths[i], max(0, x + width - offset))
+            if size < 1:
+                break
+            positions.append((i, offset, size))
+            heading = fit(headers[i], size)
+            self._put(y, offset, heading.rjust(size) if i in (3, 4) else heading, 'muted')
+            offset += size + gap
+        if error:
+            self._put(y + 1, x, fit(error, width), 'failure')
+        else:
+            for row, (values, style) in enumerate(rows, y + 1):
+                for i, col, size in positions:
+                    value = fit(values[i], size)
+                    if i in (3, 4):
+                        value = value.rjust(size)
+                    self._put(row, col, value, style if i in (0, 1) else 'muted')
+        return y + 1 + len(rows)
+
+    def _dashboard_storage_legend(self, storage, disk) -> list[tuple[str, str]]:
+        occupied, free, count = storage
+        return [
+            (f'{self.t("nbo_storage_used")}: {self._human_size(occupied)}', 'disk_backup'),
+            (f'{self.t("nbo_storage_other")}: {self._human_size(disk[1])}', 'disk_other'),
+            (f'{self.t("nbo_storage_free")}: {self._human_size(free)}', 'disk_free'),
+            (f'{self.t("nbo_storage_count")}: {count}', 'muted'),
+        ]
+
+    _DASHBOARD_LEGEND_OFFSET = 20
+
+    def _dashboard_storage_height(self, width, available, storage, disk, error) -> int:
+        if available <= 0:
+            return 0
+        if error:
+            return min(2, available)
+        legend = self._dashboard_storage_legend(storage, disk)
+        if (disk[3] and available >= 10 and
+                width >= self._DASHBOARD_LEGEND_OFFSET + max(len(label) + 2 for label, _ in legend)):
+            return 10
+        return min(4, available)
+
+    def _draw_dashboard_storage(self, x: int, y: int, width: int, bottom: int,
+                                storage: tuple[int, int, int],
+                                disk: tuple[int, int, int, int, int],
+                                error: str) -> int:
+        """Keep storage within its panel and return the next available row."""
+        height = self._dashboard_storage_height(width, bottom - y + 1, storage, disk, error)
+        if not height:
+            return y
+        self._put(y, x, self.t('nbo_storage_label')[:width], 'section')
+        if height == 1:
+            return y + 1
+        if error:
+            self._put(y + 1, x, error[:width], 'failure')
+            return y + 2
+        legend = self._dashboard_storage_legend(storage, disk)
+        if height == 10:
+            self._draw_storage_ring(x, y + 1, disk)
+            for row, (label, style) in enumerate(legend, y + 1):
+                self._put(row, x + self._DASHBOARD_LEGEND_OFFSET,
+                          f'● {label}' if style != 'muted' else label, style)
+        elif height == 4:
+            for row, index in enumerate((0, 2, 3), y + 1):
+                self._put(row, x, legend[index][0][:width], 'muted')
+        else:
+            summary = f'{legend[3][0]} / {self._human_size(storage[0])}'
+            self._put(y + 1, x, summary[:width], 'muted')
+            if height == 3:
+                self._put(y + 2, x, legend[2][0][:width], 'muted')
+        return y + height
+
+    def _latest_backup_lines(self, latest: BackupSummary | None, width: int) -> list[tuple[str, str]]:
+        """Unambiguous UTC provenance and complete, sanitized filename."""
+        rows = [(self.t('nbo_latest_heading'), 'section')]
+        if latest is None:
+            return rows + [(self.t('nbo_latest_none'), 'muted')]
+        stamp = latest.timestamp.astimezone(dt.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+        provenance = self.t('nbo_latest_source_' + latest.source)
+        tag = self.t({'manual': 'nbo_manual_short', 'pre_restore': 'nbo_latest_pre_restore',
+                      'unknown': 'nbo_latest_unknown_tag'}[latest.purpose])
+        labels = [self.t('nbo_latest_' + field) for field in ('date', 'name', 'type', 'tag')]
+        size = max(map(len, labels))
+        values = [f'{stamp} ({provenance})', latest.path.name.encode('unicode_escape').decode('ascii'),
+                  self.t('nbo_kind_' + latest.kind), tag]
+        for label, value in zip(labels, values):
+            prefix = f'{label:<{size}} : '
+            # Keep labels aligned and never lose characters of long filenames.
+            available = max(1, width - len(prefix))
+            chunks = [value[i:i + available] for i in range(0, len(value), available)] or ['']
+            rows.extend((f'{prefix if i == 0 else " " * len(prefix)}{chunk}', 'muted')
+                        for i, chunk in enumerate(chunks))
+        return rows
+
+    def _draw_main_dashboard(self, h, w, items, cursor, states, metrics, service_error,
+                             storage, disk, latest, storage_error) -> None:
+        """Three content-height panels; compact terminals expose full details via B."""
+        split = max(22, w * 35 // 100)
+        x = split + 2
+        width = w - split - 5
+        available = h - 5
+        platform_height = 7  # heading + table header + five service rows
+        gap = 1 if available >= 14 else 0
+        full = self._latest_backup_lines(latest, width)
+        compact = [(self.t('nbo_latest_heading'), 'section'),
+                   (self.t('nbo_latest_details_hint'), 'muted')]
+        latest_rows = [] if storage_error else full
+        if len(latest_rows) + 2 > available - platform_height - gap:
+            latest_rows = compact
+        # Make room for the platform note only when all chosen storage rows fit.
+        note = textwrap.wrap(self.t('nbo_live_note'), width=width)
+        note_height = len(note) + 2
+        if available - platform_height - gap - len(latest_rows) - 2 >= note_height:
+            platform_height += note_height
+        else:
+            note = []
+        storage_y = 3 + platform_height + gap
+        storage_space = h - 2 - storage_y
+        usage_space = storage_space - len(latest_rows)
+        latest_gap = 1 if latest_rows and usage_space >= 5 else 0
+        usage_height = self._dashboard_storage_height(
+            width, usage_space - latest_gap, storage, disk, storage_error)
+        storage_height = usage_height + latest_gap + len(latest_rows)
+        latest_x, latest_width = x, width
+        latest_y = storage_y + usage_height + latest_gap
+        # The donut is ten rows including its heading; the four legend rows
+        # finish at y+4. Reserve one empty row before the adjacent details.
+        legend_width = width - self._DASHBOARD_LEGEND_OFFSET
+        if (not storage_error and legend_width >= 40 and
+                self._dashboard_storage_height(width, storage_space, storage, disk, '') == 10):
+            adjacent = self._latest_backup_lines(latest, legend_width)
+            adjacent_height = max(10, 6 + len(adjacent))
+            if adjacent_height <= storage_space:
+                latest_rows = adjacent
+                latest_x = x + self._DASHBOARD_LEGEND_OFFSET
+                latest_width = legend_width
+                latest_y = storage_y + 6
+                usage_height = 10
+                storage_height = adjacent_height
+        # Paint all three panels before rendering their content.
+        menu_height = max(1 + len(items) + (1 if available >= 10 else 0),
+                          platform_height + gap + storage_height)
+        self._paint(3, 2, split - 3, menu_height)
+        self._paint(3, split + 1, w - split - 3, platform_height)
+        self._paint(storage_y, split + 1, w - split - 3, storage_height)
+        self._put(3, 3, self.t('nbo_menu_label'), 'section')
+        for idx, (label, _, _) in enumerate(items):
+            row = 4 + idx + (1 if available >= 10 and idx >= 3 else 0)
+            if cursor == idx:
+                self._put(row, 3, ' ' * (split - 5), 'selected')
+            self._put(row, 4, label[:split - 7], 'selected' if cursor == idx else '')
+        self._put(3, x, self.t('nbo_dashboard_label')[:width], 'section')
+        table_end = self._draw_platform_status(x, 4, width, states, metrics, service_error)
+        for row, line in enumerate(note, table_end + 1):
+            self._put(row, x, line, 'muted')
+        self._draw_dashboard_storage(
+            x, storage_y, width, storage_y + usage_height - 1, storage, disk, storage_error)
+        for row, (line, style) in enumerate(latest_rows, latest_y):
+            if row < h - 2:
+                self._put(row, latest_x, line[:latest_width], style)
+
     def _main(self) -> int:
         """Main screen: compact menu and live service/storage dashboard."""
-        from .backups import BackupManager
+        from .backups import BackupError, BackupManager
         names = list(SERVICE_NAMES)
         states: list[ServiceState] = []
         metrics: dict[str, str] = {}
         service_error = ''
         storage = (0, 0, 0)
         disk = (0, 0, 0, 0, 0)
+        latest: BackupSummary | None = None
         storage_error = ''
         last_updated = 0.0
         last_storage = 0.0
@@ -800,77 +1202,21 @@ class CursesMenu:
                 if now - last_storage >= 15 or not last_storage:
                     last_storage = now
                     try:
-                        storage = manager.storage_stats()
-                        # disk_usage does not walk backup contents.
-                        usage = shutil.disk_usage(manager.directory if manager.directory.exists() else manager.directory.parent)
-                        occupied, _, count = storage
-                        disk = (occupied, max(0,usage.used-occupied),usage.free,usage.total,count)
+                        disk, latest = manager.dashboard_storage()
+                        storage = (disk[0], disk[2], disk[4])
                         storage_error = ''
-                    except (OSError, ValueError) as exc:
-                        storage_error = safe_text(exc)[:90]
+                    except (BackupError, OSError, ValueError, OverflowError) as exc:
+                        disk = (0, 0, 0, 0, 0)
+                        storage = (0, 0, 0)
+                        latest = None
+                        storage_error = safe_text(exc)[:90] or self.t('nbo_latest_unavailable')
                 items = make_main_items(self.t)
-                frame = self._frame(self.t('tui_main_title'), self.t('nbo_main_hint'))
+                hint = self.t('nbo_main_hint' if self.stdscr.getmaxyx()[1] >= 85 else 'nbo_main_hint_compact')
+                frame = self._frame(self.t('tui_main_title'), hint)
                 if frame:
                     h, w = frame
-                    split = max(22, w * 35 // 100)
-                    panel_height = min(h - 5, 23)
-                    self._paint(3, 2, split - 3, panel_height)
-                    self._paint(3, split + 1, w - split - 4, panel_height)
-                    self._put(3, 3, self.t('nbo_menu_label'), 'section')
-                    self._put(3, split + 2, self.t('nbo_dashboard_label'), 'section')
-                    for bar_y in range(4, 3 + panel_height):
-                        self._put(bar_y, split, '│', 'muted')
-                    for idx, (text, _, _) in enumerate(items):
-                        row = 4 + idx
-                        if h >= 20:
-                            row += 1 + (1 if idx >= 2 else 0) + (2 if idx >= 6 else 0)
-                        if cursor == idx:
-                            self._put(row, 3, ' ' * (split - 5), 'selected')
-                        self._put(row, 4, text[:split-7], 'selected' if cursor == idx else '')
-                    dashboard_width = w - split - 4
-                    if dashboard_width >= 64:
-                        self._put(5, split+2, self.t('nbo_columns_v032'), 'muted')
-                    elif dashboard_width >= 48:
-                        self._put(5, split+2, self.t('nbo_columns_v031'), 'muted')
-                    if service_error:
-                        self._put(7, split+2, service_error[:w-split-5], 'failure')
-                    else:
-                        for i, state in enumerate(states):
-                            y = 6+i
-                            mark = '●' if state.healthy else '○'
-                            name = f'{mark} {state.name:<11}'
-                            self._put(y, split+2, name, 'success' if state.healthy else 'failure')
-                            self._put(y, split+16, (self.t('tui_active') if state.healthy else self.t('tui_inactive'))[:9],
-                                      'success' if state.healthy else 'failure')
-                            if dashboard_width >= 64:
-                                version = self.versions.get(state.name)
-                                self._put(y, split+27, f'{(version if version is not None else "…")[:12]:<12}', 'muted')
-                                self._put(y, split+41, f'{metrics.get(state.name, "—"):>6}', 'muted')
-                                self._put(y, split+51, self._human_size(state.memory_current), 'muted')
-                            elif dashboard_width >= 48:
-                                self._put(y, split+28, f'{metrics.get(state.name, "—"):>6}', 'muted')
-                                self._put(y, split+38, self._human_size(state.memory_current), 'muted')
-                    line = 12
-                    self._put(line, split+2, self.t('nbo_storage_label'), 'section')
-                    if h < 19:
-                        pass  # Keep the footer clear on short terminals.
-                    elif storage_error:
-                        self._put(line+2, split+2, storage_error, 'failure')
-                    else:
-                        occupied, free, count = storage
-                        if disk[3] and w-split >= 65 and h >= 25:
-                            self._draw_storage_ring(split+3, line+2, disk)
-                            bx = split + 23
-                            self._put(line+2,bx, f'● {self.t("nbo_storage_used")}: {self._human_size(occupied)}','disk_backup')
-                            self._put(line+3,bx, f'● {self.t("nbo_storage_other")}: {self._human_size(disk[1])}','disk_other')
-                            self._put(line+4,bx, f'● {self.t("nbo_storage_free")}: {self._human_size(free)}','disk_free')
-                            self._put(line+5,bx, f'{self.t("nbo_storage_count")}: {count}', 'muted')
-                        else:
-                            self._put(line+2, split+2, f'{self.t("nbo_storage_used")}: {self._human_size(occupied)}', 'muted')
-                            self._put(line+3, split+2, f'{self.t("nbo_storage_free")}: {self._human_size(free)}', 'muted')
-                            self._put(line+4, split+2, f'{self.t("nbo_storage_count")}: {count}', 'muted')
-                    if h > 31:
-                        self._put(24, split+2, self.t('nbo_live_note'), 'muted')
+                    self._draw_main_dashboard(h, w, items, cursor, states, metrics, service_error,
+                                              storage, disk, latest, storage_error)
                     self.stdscr.refresh()
                 key = self.stdscr.getch()
                 if key == -1:
@@ -884,6 +1230,16 @@ class CursesMenu:
                     self._language()
                     cursor = None
                     continue
+                if key in (ord('b'), ord('B')):
+                    self.stdscr.timeout(-1)
+                    try:
+                        lines = ([(storage_error, 'failure')] if storage_error
+                                 else self._latest_backup_lines(latest, 4096))
+                        self._show_lines(self.t('nbo_latest_heading'), lines, allow_quit=True)
+                    finally:
+                        self.stdscr.timeout(250)
+                    last_storage = 0.0
+                    continue
                 if key in (curses.KEY_F5, ord('r'), ord('R')):
                     last_updated = 0.0
                     last_storage = 0.0
@@ -894,9 +1250,9 @@ class CursesMenu:
                         cursor = len(items)-1 if key in (curses.KEY_UP, ord('k')) else 0
                     else:
                         cursor = move_selection(cursor, key, len(items))
-                elif (ord('1') <= key <= ord('7') or
+                elif (ord('1') <= key < ord('1') + len(TUI_MENU_ACTIONS) or
                       (key in (10, 13, curses.KEY_ENTER) and cursor is not None)):
-                    if ord('1') <= key <= ord('7'):
+                    if ord('1') <= key < ord('1') + len(TUI_MENU_ACTIONS):
                         cursor = key - ord('1')
                     _, kind, data = items[cursor]
                     if kind == 'exit':
@@ -911,9 +1267,9 @@ class CursesMenu:
                         result = self._self_upgrade()
                         if result is not None:
                             return result
-                    elif data[0] == 'upgrade':
+                    elif data == ('upgrade', 'menu'):
                         self.stdscr.timeout(-1)
-                        self._upgrade(data[1])
+                        self._upgrade_menu()
                     elif data == ('backup', 'manage'):
                         self.stdscr.timeout(-1)
                         self._backups()
@@ -928,159 +1284,78 @@ class CursesMenu:
         finally:
             self.stdscr.timeout(-1)
 
+    def _upgrade_menu(self) -> None:
+        """Open the unified version-target management screen."""
+        from .upgrade_dashboard import UpgradeDashboard
+
+        UpgradeDashboard(self).run()
+
     def _upgrade_input(self, title: str, prompt: str, *, initial: str = '',
                        secret: bool = False) -> str | None:
         typed = initial
+        offset = 0
+        visible = 1
         while True:
             frame = self._frame(title, self.t('tui_confirm_hint'))
             if frame:
-                _, width = frame
-                for y, line in enumerate(textwrap.wrap(prompt, width=max(10, width - 8))[:3], 3):
-                    self._put(y, 3, line)
-                visible = '*' * len(typed) if secret else typed
-                self._put(7, 3, '> ' + visible[-max(1, width - 9):], 'title')
+                value = '*' * len(typed) if secret else typed
+                offset, visible = self._confirmation_panel(
+                    *frame, [(prompt, '')], value, offset=offset)
                 self.stdscr.refresh()
             key = self.stdscr.getch()
             if key in (27, 3):
                 return None
             if not frame:
                 continue
-            if key in (10, 13, curses.KEY_ENTER):
+            if key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE):
+                offset = self._confirmation_scroll(key, offset, visible)
+            elif key in (10, 13, curses.KEY_ENTER):
                 return typed
-            if key in (8, 127, curses.KEY_BACKSPACE):
+            elif key in (8, 127, curses.KEY_BACKSPACE):
                 typed = typed[:-1]
             elif 32 <= key <= 126 and len(typed) < 2048:
                 typed += chr(key)
 
-    def _upgrade(self, operation: str) -> None:
-        """Edit a shared plan and require explicit confirmation before execution."""
-        from .upgrade_ui import discover_context, make_plan, summary_lines, execute_plan, alternative_release_choices
-        from .upgrade_execution import UpgradeExecutionError
+    def _execute_reviewed_upgrade(self, title, cfg, operation, plan) -> bool:
+        """Use only the exact reviewed plan; return True after an execution attempt."""
+        from .upgrade_ui import execute_plan, summary_lines
 
-        title = self.t({'netbox': 'menu_10', 'plugins': 'menu_11', 'stack': 'menu_12'}[operation])
-        hint = self.t('tui_back_hint')
-        try:
-            cfg = load_config(self.config_path)
-            context = self._upgrade_job(title, lambda _: discover_context(cfg, releases=operation != 'plugins'))
-            if context is None:
-                return
-            target = context.targets[0] if operation != 'plugins' and context.targets else None
-            selected = {}
-            plan = None
-            while True:
-                entries = []
-                actions = []
-                if operation != 'plugins':
-                    entries.append((self.t('upgrade_target', target=target or '?'), ''))
-                    actions.append('target')
-                if operation != 'netbox':
-                    entries.append((self.t('upgrade_select_plugins', count=len(selected)), ''))
-                    actions.append('plugins')
-                entries.append((self.t('upgrade_preview'), ''))
-                actions.append('preview')
-                if plan is not None:
-                    entries.extend(((self.t('upgrade_details'), ''), (self.t('upgrade_execute'), '')))
-                    actions.extend(('details', 'execute'))
-                entries.append((self.t('upgrade_pins'), ''))
-                actions.append('pins')
-                choice = self._choose(title, entries, hint)
-                if not isinstance(choice, int):
-                    return
-                action = actions[choice]
-                if action == 'target':
-                    choice = self._choose(title, [(v, '') for v in context.targets], hint)
-                    if isinstance(choice, int):
-                        target = context.targets[choice]
-                        plan = None
-                elif action == 'pins':
-                    if self._review_plugin_pins(title, context.inventory):
-                        plan = None
-                        context = self._upgrade_job(title, lambda _: discover_context(cfg, releases=operation != 'plugins'))
-                        if context is None:
-                            return
-                        selected = {name: version for name, version in selected.items() if name in dict(context.plugins)}
-                    continue
-                elif action == 'plugins':
-                    while True:
-                        packages = context.plugins
-                        items = [(self.t('upgrade_select_all'), ''), (self.t('upgrade_clear_all'), '')]
-                        items.extend((f'[{"x" if name in selected else " "}] {name}: {version}'
-                                      + (f' -> {selected[name] or self.t("upgrade_latest")}'
-                                         if name in selected else ''), '') for name, version in packages)
-                        choice = self._choose(title, items, hint)
-                        if not isinstance(choice, int):
-                            break
-                        if choice == 0:
-                            selected = dict.fromkeys(name for name, _ in packages)
-                        elif choice == 1:
-                            selected = {}
-                        else:
-                            name, _ = packages[choice - 2]
-                            mode = self._choose(name, [(self.t('upgrade_latest'), ''),
-                                                (self.t('upgrade_explicit'), ''),
-                                                (self.t('upgrade_remove'), ''),
-                                                (self.t('upgrade_alternatives'), '')], hint)
-                            if mode == 0:
-                                selected[name] = None
-                            elif mode == 1:
-                                value = self._upgrade_input(name, self.t('upgrade_version_prompt'))
-                                if value:
-                                    selected[name] = value.strip()
-                            elif mode == 2:
-                                selected.pop(name, None)
-                            elif mode == 3:
-                                choices = self._upgrade_job(name, lambda _: alternative_release_choices(context, name))
-                                if choices:
-                                    candidates = self._choose(name, [
-                                        (f'{item.version} — {self.t("upgrade_python_" + item.status)}', '')
-                                        for item in choices
-                                    ], self.t('upgrade_alternative_hint'))
-                                    if isinstance(candidates, int):
-                                        selected[name] = choices[candidates].version
-                        plan = None
-                elif action == 'preview':
-                    plan = self._upgrade_job(title, lambda _: make_plan(context, operation, target, selected))
-                    if plan is not None:
-                        self._show_lines(title, [(line, '') for line in summary_lines(plan, self.t)], allow_quit=True)
-                elif action == 'details':
-                    self._show_lines(title, [(line, '') for line in summary_lines(plan, self.t, details=True)], allow_quit=True)
-                elif action == 'execute':
-                    if not plan.can_execute:
-                        self._show_lines(title, [(self.t('upgrade_blocked'), 'failure')])
-                        continue
-                    # Display the exact plan again immediately before approval.
-                    self._show_lines(title, [(line, '') for line in summary_lines(plan, self.t)], allow_quit=True)
-                    url = self._upgrade_input(title, self.t('upgrade_url_prompt'))
-                    if not url:
-                        continue
-                    auth = self._upgrade_input(title, self.t('upgrade_auth_prompt'), secret=True)
-                    if auth is None:
-                        continue
-                    if not self._confirm_token(title, self.t('upgrade_confirm'), 'UPGRADE'):
-                        continue
-                    unknowns = plan.requires_strong_confirmation
-                    if unknowns and not self._confirm_token(title, self.t('upgrade_confirm_unknowns'), 'UNCERTAIN'):
-                        continue
-                    approved = plan
-                    result = self._upgrade_job(title, lambda report: execute_plan(
-                        cfg, operation, approved, fingerprint=approved.fingerprint,
-                        acknowledge_unknowns=unknowns, health_url=url, authorization=auth or None,
-                        progress=report,
-                    ))
-                    if result is not None:
-                        self._show_lines(title, [(self.t('upgrade_success', recovery=result.directory), 'success')])
-                    return
-        except UpgradeExecutionError as exc:
-            self._show_lines(title, [(self.t('upgrade_error', message=str(exc)), 'failure')])
-        except Exception:
-            self._show_lines(title, [(self.t('upgrade_discovery_error'), 'failure')])
+        if not plan.can_execute:
+            self._show_lines(title, [(self.t('upgrade_blocked'), 'failure')])
+            return False
+        if not self._show_lines(title, [(line, '') for line in summary_lines(plan, self.t, details=True)],
+                                self.t('upgrade_review_hint'), allow_quit=True):
+            return False
+        url = self._upgrade_input(title, self.t('upgrade_url_prompt'))
+        if not url:
+            return False
+        auth = self._upgrade_input(title, self.t('upgrade_auth_prompt'), secret=True)
+        if auth is None:
+            return False
+        prompt = self.t('upgrade_confirm')
+        if not self._confirm_token(title, prompt, 'UPGRADE', summary=[(prompt, 'warning')]):
+            return False
+        unknowns = plan.requires_strong_confirmation
+        prompt = self.t('upgrade_confirm_unknowns')
+        if unknowns and not self._confirm_token(title, prompt, 'UNCERTAIN', summary=[(prompt, 'warning')]):
+            return False
+        result = self._upgrade_job(title, lambda report: execute_plan(
+            cfg, operation, plan, fingerprint=plan.fingerprint,
+            acknowledge_unknowns=unknowns, health_url=url, authorization=auth or None,
+            progress=report,
+        ))
+        if result is not None:
+            self._show_lines(title, [(self.t('upgrade_success', recovery=result.directory), 'success')])
+        return True
 
-    def _review_plugin_pins(self, title, inventory) -> bool:
+    def _review_plugin_pins(self, title, inventory, *, eligible=None) -> bool:
         """Select, display and explicitly approve exact pin corrections."""
         from .plugin_pin_ui import build_pin_review, pin_review_lines, apply_pin_review
         from .plugin_inventory import PluginInventoryError, normalize_name
 
-        available = tuple(normalize_name(p.package) for p in inventory.proposals)
+        proposals = tuple(p for p in inventory.proposals
+                          if eligible is None or normalize_name(p.package) in eligible)
+        available = tuple(normalize_name(p.package) for p in proposals)
         if not available:
             review = build_pin_review(inventory, ())
             self._show_lines(title, [(line, '') for line in pin_review_lines(review, self.t)],
@@ -1091,7 +1366,7 @@ class CursesMenu:
             entries = [(self.t('upgrade_select_all'), ''), (self.t('upgrade_clear_all'), ''),
                        (self.t('upgrade_pin_review', count=len(selected)), '')]
             entries.extend((f'[{"x" if name in selected else " "}] {name}=={proposal.version}', '')
-                           for name, proposal in zip(available, inventory.proposals))
+                           for name, proposal in zip(available, proposals))
             choice = self._choose(title, entries, self.t('tui_back_hint'))
             if not isinstance(choice, int):
                 return False
@@ -1103,8 +1378,9 @@ class CursesMenu:
                 if not selected:
                     continue
                 review = build_pin_review(inventory, tuple(name for name in available if name in selected))
-                self._show_lines(title, [(line, '') for line in pin_review_lines(review, self.t)],
-                                 allow_quit=True)
+                if self._show_lines(title, [(line, '') for line in pin_review_lines(review, self.t)],
+                                    self.t('upgrade_review_hint'), allow_quit=True) is False:
+                    continue
                 if not self._confirm_token(title, self.t('upgrade_pin_confirm'), 'PIN',
                                            target_names=review.selected):
                     return False
@@ -1122,7 +1398,7 @@ class CursesMenu:
                 else:
                     selected.add(name)
 
-    def _upgrade_job(self, title: str, worker):
+    def _upgrade_job(self, title: str, worker, *, error_key: str = 'upgrade_discovery_error'):
         """Keep curses in the UI thread and show actual backend stage progress."""
         from contextvars import copy_context
         from .upgrade_execution import UpgradeExecutionError
@@ -1152,7 +1428,7 @@ class CursesMenu:
         except UpgradeExecutionError as exc:
             error = self.t('upgrade_error', message=str(exc))
         except Exception:
-            error = self.t('upgrade_discovery_error')
+            error = self.t(error_key)
         finally:
             self.stdscr.timeout(-1)
             self._flush_input()
@@ -1160,77 +1436,149 @@ class CursesMenu:
         return None
 
     def _self_upgrade(self) -> int | None:
-        """Browse releases, review the next step and leave on handoff."""
-        from .self_upgrade_releases import ReleaseDiscoveryError, Version, discover_releases
+        """Keep selection, compatibility, review and recovery status together."""
+        from .self_upgrade_releases import Version, discover_releases
         from .self_upgrade_ui import (
             HANDOFF_EXIT, catalogue_lines, changelog_lines, compatibility_catalogue,
-            execute_review, review_lines, review_upgrade, status_lines,
+            decision_lines, execute_review, release_status, review_lines, review_upgrade,
+            tui_recovery_state,
         )
-        from .self_upgrade_archive import ReleaseArchiveError
 
         title = self.t('menu_13')
+        hint = self.t('upgrade_overview_hint')
         try:
             installed = Version.parse(f'v{__version__}')
-            releases = sorted(discover_releases(), key=lambda item: item.version, reverse=True)
         except ValueError:
             self._show_lines(title, [(self.t('self_upgrade_invalid_version'), 'failure')])
             return None
-        except (ReleaseDiscoveryError, OSError):
-            self._show_lines(title, [(self.t('self_upgrade_discovery_failed'), 'failure')])
-            releases = []
-        catalogue = compatibility_catalogue(releases, installed)
-        lines = catalogue_lines(releases, self.t, installed, catalogue=catalogue)
-        if not releases:
-            self._show_lines(title, [(line, 'muted') for line in lines])
-        title = f"{title} — {lines[0]}"
-        entries = [(line, '') for line in lines[1:-1]] if releases else []
-        entries.append((self.t('self_upgrade_status_menu'), ''))
+
+        def discover():
+            releases = sorted(discover_releases(), key=lambda item: item.version, reverse=True)
+            catalogue = compatibility_catalogue(releases, installed)
+            # Resolve catalogue decisions in the worker, not during curses redraw.
+            lines = catalogue_lines(releases, self.t, installed, catalogue=catalogue)
+            return releases, catalogue, lines
+
+        snapshot = self._upgrade_job(title, lambda _: discover(), error_key='self_upgrade_discovery_failed')
+        selected = None
+        review = None
         while True:
-            selected = self._choose(title, entries, self.t('tui_back_hint'))
-            if not isinstance(selected, int):
+            recovery_clear, recovery = tui_recovery_state(self.t)
+            if not recovery_clear:
+                review = None
+            releases, catalogue, lines = snapshot if snapshot is not None else ([], None, [])
+            overview = [
+                (self.t('self_upgrade_installed', version=str(installed)), 'section'),
+                (self.t('self_upgrade_target', version=selected.tag if selected else '?'), 'title'),
+                (recovery[0], 'muted' if recovery_clear else 'failure'),
+            ]
+            actions = []
+            entries = []
+
+            def add(action, label, style=''):
+                actions.append(action)
+                entries.append((self.t(label), style))
+
+            decision = (review.decision if review is not None else
+                        catalogue.decision_for(selected.version) if selected and catalogue is not None else None)
+            if decision is not None:
+                status = release_status(selected, installed, decision)
+                eligible = (selected.version > installed and decision.status == 'compatible')
+                overview.insert(2, (self.t(status), 'success' if eligible else 'warning'))
+                overview.extend((line, 'muted') for line in decision_lines(decision, self.t))
+            else:
+                eligible = False
+                overview.insert(2, (self.t('upgrade_status_not_checked'), 'muted'))
+            if review is not None:
+                overview.insert(4, (self.t('self_upgrade_reviewed'), 'section'))
+            if releases:
+                add('target', 'self_upgrade_select_target')
+            else:
+                overview.append((self.t('self_upgrade_empty' if snapshot is not None else
+                                        'self_upgrade_discovery_failed'), 'warning'))
+            if selected is not None:
+                add('notes', 'self_upgrade_notes_menu')
+            if eligible:
+                add('review', 'self_upgrade_review_menu')
+                if review is not None:
+                    add('review_details', 'upgrade_overview_details')
+                    if recovery_clear:
+                        add('install', 'self_upgrade_install_reviewed', 'warning')
+            add('status', 'self_upgrade_status_menu')
+            add('refresh', 'upgrade_refresh')
+            choice = self._choose(title, entries, hint, overview=overview,
+                                  escape_clears_selection=False)
+            if not isinstance(choice, int):
                 return None
-            if selected == len(releases):
-                _, status = status_lines(self.t)
-                self._show_lines(title, [(line, '') for line in status], allow_quit=True)
-                continue
-            release = releases[selected]
-            details = changelog_lines(release, self.t, installed, catalogue=catalogue)
-            self._show_lines(self.t('menu_13'), [(line, '') for line in details], allow_quit=True)
-            if catalogue.decision_for(release.version).status != 'compatible':
-                continue
-            action = self._choose(title, [(self.t('self_upgrade_install_menu'), 'warning')],
-                                  self.t('tui_back_hint'))
-            if action != 0:
-                continue
-            try:
-                review = review_upgrade(release.version)
-            except (ReleaseArchiveError, ReleaseDiscoveryError, OSError, ValueError):
-                self._show_lines(title, [(self.t('self_upgrade_review_failed'), 'failure')])
-                continue
-            self._show_lines(title, [(line, '') for line in review_lines(review, self.t)], allow_quit=True)
-            if review.decision.status != 'compatible':
-                continue
-            if not self._confirm_token(title, self.t('self_upgrade_install_warning'), review.token,
-                                       target_names=[f'v{step}' for step in review.decision.steps]):
-                continue
+            action = actions[choice]
+            if action == 'target':
+                index = self._choose(title, [(line, '') for line in lines[1:-1]], hint,
+                                     overview=[overview[0]], escape_clears_selection=False)
+                if isinstance(index, int):
+                    selected = releases[index]
+                    review = None
+            elif action == 'notes':
+                self._show_lines(title, [(line, '') for line in changelog_lines(
+                    selected, self.t, installed, catalogue=catalogue)], allow_quit=True)
+            elif action == 'status':
+                self._show_lines(title, [(line, '') for line in recovery], allow_quit=True)
+            elif action == 'refresh':
+                selected = None
+                review = None
+                snapshot = self._upgrade_job(title, lambda _: discover(),
+                                             error_key='self_upgrade_discovery_failed')
+            elif action == 'review':
+                review = None
+                candidate = self._upgrade_job(title, lambda _: review_upgrade(selected.version),
+                                              error_key='self_upgrade_review_failed')
+                if candidate is not None:
+                    accepted = self._show_lines(title, [(line, '') for line in review_lines(candidate, self.t)],
+                                                self.t('upgrade_review_hint'), allow_quit=True)
+                    if (accepted is not False and candidate.decision.status == 'compatible'
+                            and candidate.decision.steps and candidate.target == selected.version
+                            and candidate.installed.version == installed):
+                        review = candidate
+            elif action == 'review_details':
+                self._show_lines(title, [(line, '') for line in review_lines(review, self.t)],
+                                 allow_quit=True)
+            elif action == 'install':
+                # Read live recovery state again; the backend independently
+                # rechecks the reviewed path, installation and locked state.
+                clear, status = tui_recovery_state(self.t)
+                if not clear or review is None or review.target != selected.version:
+                    review = None
+                    self._show_lines(title, [(line, 'failure') for line in status])
+                    continue
+                if self._show_lines(title, [(line, '') for line in review_lines(review, self.t)],
+                                    self.t('upgrade_review_hint'), allow_quit=True) is False:
+                    continue
+                prompt = self.t('self_upgrade_install_warning')
+                if not self._confirm_token(title, prompt, review.token,
+                                           target_names=[f'v{step}' for step in review.decision.steps],
+                                           summary=[(prompt, 'warning')]):
+                    continue
+                clear, status = tui_recovery_state(self.t)
+                if not clear:
+                    review = None
+                    self._show_lines(title, [(line, 'failure') for line in status])
+                    continue
+                messages = []
 
-            messages = []
+                def progress(message: str) -> None:
+                    messages.append(message)
+                    frame = self._frame(title, self.t('tui_quit_blocked'))
+                    if frame:
+                        h, w = frame
+                        for i, line in enumerate(messages[-max(1, h - 6):], 3):
+                            self._put(i, 3, safe_text(line)[:max(1, w - 6)], 'muted')
+                        self.stdscr.refresh()
 
-            def progress(message: str) -> None:
-                messages.append(message)
-                frame = self._frame(title, self.t('tui_quit_blocked'))
-                if frame:
-                    h, w = frame
-                    for i, line in enumerate(messages[-max(1, h - 6):], 3):
-                        self._put(i, 3, safe_text(line)[:max(1, w - 6)], 'muted')
-                    self.stdscr.refresh()
-
-            result = execute_review(review, review.token, self.t, progress)
-            self._flush_input()
-            if result == HANDOFF_EXIT:
-                return result
-            self._show_lines(title, [(line, '') for line in messages])
-
+                result = execute_review(review, review.token, self.t, progress)
+                self._flush_input()
+                if result == HANDOFF_EXIT:
+                    return result
+                review = None
+                self._show_lines(title, [(line, '') for line in messages])
 
     def _render_journal(self, panel: JournalPanel, y: int, rows: int,
                          x: int, width: int, *, viewport: JournalViewport) -> None:
@@ -1301,7 +1649,7 @@ class CursesMenu:
                     h, w = frame
                     split = max(31, min(44, w // 3))
                     labels = [self.t('action_' + action) for action in operations]
-                    positions = self._backup_action_positions(labels, w - 10)
+                    positions = self._backup_action_positions(labels, w - 10, separator_before=3)
                     action_rows = max(row for _, row in positions) + 1
                     # Reserve the service list and operation bar first. On
                     # short terminals the journal preview disappears entirely.
@@ -1354,6 +1702,9 @@ class CursesMenu:
                         self._put(actions_y - 1, 3, '─' * (w - 7), 'muted')
                         self._put(actions_y, 3, self.t('nbo_actions_label'), 'section')
                         targets = [s for s in states if s.name in chosen]
+                        startup_x, startup_row = positions[3]
+                        if startup_row == positions[2][1]:
+                            self._put(actions_y + 1 + startup_row, 2 + startup_x, '│', 'muted')
                         for i, action in enumerate(operations):
                             ax, row = positions[i]
                             enabled = any(action_enabled(action, state) for state in targets)
@@ -1485,155 +1836,250 @@ class CursesMenu:
             self.stdscr.timeout(-1)
 
     def _confirm_token(self, title: str, prompt: str, token: str,
-                       *, target_names: Sequence[str] = ()) -> bool:
+                       *, target_names: Sequence[str] = (),
+                       summary: Sequence[tuple[str, str]] = ()) -> bool:
         typed = ''
-        target_scroll = 0
-        visible = 0
+        invalid = False
+        offset = 0
+        visible = 1
+        lines = list(summary) or [(prompt, '')]
         while True:
             frame = self._frame(title, self.t('tui_confirm_hint'))
             if frame:
-                h, w = frame
-                prompt_lines = 2 if target_names else 5
-                for i, line in enumerate(textwrap.wrap(safe_text(prompt), width=max(15, w - 10))[:prompt_lines]):
-                    self._put(4 + i, 3, line, 'section')
-                if target_names:
-                    visible = max(1, min(7, h - 13))
-                    self._put(6, 3, f'{self.t("nbo_operation_targets")} ({len(target_names)}):',
-                              'section')
-                    for i in range(target_scroll, min(len(target_names), target_scroll + visible)):
-                        self._put(7 + i - target_scroll, 4,
-                                  f'{i + 1}. {safe_text(target_names[i])}'[:max(10, w - 10)],
-                                  'muted')
-                    if len(target_names) > visible:
-                        self._put(7 + visible, 3,
-                                  f'↑↓ {target_scroll + 1}-{min(len(target_names), target_scroll + visible)}'
-                                  f'/{len(target_names)}', 'section')
-                token_y = min(11, h - 4) if not target_names else min(h - 4, 8 + visible)
-                self._put(token_y, 3, f'{self.t("nbo_type_token")} {token}: {typed}', 'title')
+                offset, visible = self._confirmation_panel(
+                    *frame, lines, typed, token=token, invalid=invalid,
+                    target_names=target_names, offset=offset)
                 self.stdscr.refresh()
             key = self.stdscr.getch()
             if key in (27, 3):
                 return False
-            if target_names and key in (curses.KEY_UP, curses.KEY_DOWN,
-                                        curses.KEY_PPAGE, curses.KEY_NPAGE):
-                step = -1 if key in (curses.KEY_UP, curses.KEY_PPAGE) else 1
-                if key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
-                    step *= max(1, visible)
-                target_scroll = max(0, min(max(0, len(target_names) - visible),
-                                           target_scroll + step))
+            if not frame:
                 continue
-            if key in (10, 13, curses.KEY_ENTER):
+            if key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE):
+                offset = self._confirmation_scroll(key, offset, visible)
+            elif key in (10, 13, curses.KEY_ENTER):
                 if typed == token:
                     return True
-                self._show_lines(self.t('nbo_confirm_failed_title'),
-                                 [(self.t('nbo_confirm_failed_message'), 'failure')],
-                                 self.t('nbo_confirm_failed_hint'))
-                return False
-            if key in (8, 127, curses.KEY_BACKSPACE):
+                typed = ''
+                invalid = True
+            elif key in (8, 127, curses.KEY_BACKSPACE):
                 typed = typed[:-1]
+                invalid = False
             elif 32 <= key <= 126 and len(typed) < 48:
                 typed += chr(key)
+                invalid = False
 
-    def _run_backup_job(self, title: str, worker) -> bool:
-        """Draw progress and keep the final tasks/results in that same panel.
-
-        The bar counts completed stages or files; it does not estimate bytes.
-        All curses access remains in the UI thread.
-        """
-        events: queue.SimpleQueue[tuple[str,int,int,str]] = queue.SimpleQueue()
-        progress: tuple[str, int, int, str] = ('prepare', 0, 1, '')
+    def _run_backup_job(self, title: str, worker, *, tasks: Sequence[BackupTask] = ()) -> bool:
+        """Report explicit task events; only the worker's result establishes success."""
+        events: queue.SimpleQueue[BackupTaskEvent] = queue.SimpleQueue()
+        progress = ('prepare', 0, sum(task.applicable for task in tasks), '')
         tick = 0
         self._backup_steps = []
-        self._backup_started_counts = {}
+        self._backup_step_indexes = {}
+        self._backup_task_offset = None
+        self._backup_result_offset = 0
+        self._backup_result_focus = False
+        for task in tasks:
+            self._record_backup_step(BackupTaskEvent(
+                task, 'pending' if task.applicable else 'not_applicable', 0, progress[2]))
         self.stdscr.timeout(150)
         result = None
         error = ''
+
+        def drain():
+            nonlocal progress
+            while not events.empty():
+                event = events.get_nowait()
+                self._record_backup_step(event)
+                phase, _, _, detail = progress
+                if event.state == 'running':
+                    phase, detail = event.task.phase, event.task.detail
+                progress = phase, event.done, event.total, detail
+
         try:
+            # Display the plan before starting the worker.
+            self._draw_backup_progress(title, progress, tick)
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(worker, lambda name, done, total, detail='':
-                                     events.put((name, done, total, detail)))
+                future = pool.submit(worker, events.put)
                 while not future.done():
-                    while not events.empty():
-                        progress = events.get_nowait()
-                        self._record_backup_step(progress)
+                    drain()
                     self._draw_backup_progress(title, progress, tick)
                     tick += 1
-                    self.stdscr.getch()  # No cancellation while a transaction runs.
-                while not events.empty():
-                    progress = events.get_nowait()
-                    self._record_backup_step(progress)
-                try:
-                    result = future.result()
-                except Exception as exc:
-                    error = safe_text(exc)
-                    if self._backup_steps:
-                        name, _, info = self._backup_steps[-1]
-                        self._backup_steps[-1] = (name, 'error', info)
+                    self._scroll_backup_progress(self.stdscr.getch())  # Read-only navigation.
+                drain()
+                result = future.result()
+                progress = ('complete', progress[1], progress[2], '')
         except Exception as exc:
-            error = safe_text(exc)
-            if self._backup_steps:
-                name, _, info = self._backup_steps[-1]
-                self._backup_steps[-1] = (name, 'error', info)
+            error = str(exc) or type(exc).__name__
+            drain()
         finally:
             self.stdscr.timeout(-1)
-        self._draw_backup_progress(title, progress, tick,
-                                   finished=True, error=error, result=result)
-        self._wait_result_ack()
+        self._backup_result_focus = False
+        self._flush_input()
+        while True:
+            self._draw_backup_progress(title, progress, tick,
+                                       finished=True, error=error, result=result)
+            key = self.stdscr.getch()
+            if key in (10, 13, curses.KEY_ENTER, 27, 32):
+                self._flush_input()
+                break
+            self._scroll_backup_progress(key, finished=True)
         return not bool(error)
 
-    def _record_backup_step(self, progress: tuple) -> None:
-        """Keep an inspectable task timeline, including individual batch files."""
-        phase, done, total, detail = progress
-        file_step = phase in ('verify', 'delete') and bool(detail)
-        key = f'{phase}:{detail}' if file_step else phase
-        if not hasattr(self, '_backup_started_counts'):
-            self._backup_started_counts = {}
-        if not self._backup_steps or self._backup_steps[-1][0] != key:
-            if self._backup_steps and self._backup_steps[-1][1] == 'running':
-                old = self._backup_steps[-1]
-                self._backup_steps[-1] = (old[0], 'done', old[2])
-            self._backup_steps.append((key, 'running', detail))
-            self._backup_started_counts[key] = done
-        completed = (phase == 'complete' or
-                     (file_step and done > self._backup_started_counts[key]))
-        if completed:
-            self._backup_steps[-1] = (key, 'done', detail)
+    def _record_backup_step(self, event: BackupTaskEvent) -> None:
+        """Update the exact task; never infer success from another task's arrival."""
+        key = event.task.key
+        row = (event.task.phase, event.state, safe_text(event.task.detail))
+        if key in self._backup_step_indexes:
+            self._backup_steps[self._backup_step_indexes[key]] = row
+        else:
+            self._backup_step_indexes[key] = len(self._backup_steps)
+            self._backup_steps.append(row)
+
+    def _scroll_backup_progress(self, key: int, *, finished: bool = False) -> None:
+        """Scroll read-only task/result content; never cancel a running transaction."""
+        if key in (9, curses.KEY_BTAB) and finished:
+            self._backup_result_focus = not self._backup_result_focus
+            return
+        if key not in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE,
+                       curses.KEY_HOME, curses.KEY_END, ord('j'), ord('k')):
+            return
+        result_focus = finished and self._backup_result_focus
+        limit = self._backup_scroll_limits[1 if result_focus else 0]
+        offset = self._backup_result_offset if result_focus else self._backup_task_offset
+        offset = offset if offset is not None else getattr(self, '_backup_auto_offset', 0)
+        if key == curses.KEY_HOME:
+            offset = 0
+        elif key == curses.KEY_END:
+            offset = limit
+        else:
+            delta = {curses.KEY_UP: -1, ord('k'): -1, curses.KEY_DOWN: 1, ord('j'): 1,
+                     curses.KEY_PPAGE: -5, curses.KEY_NPAGE: 5}[key]
+            offset += delta
+        offset = max(0, min(offset, limit))
+        if result_focus:
+            self._backup_result_offset = offset
+        else:
+            self._backup_task_offset = offset
+
+    @staticmethod
+    def _backup_wrap(text, width):
+        """Preserve every character, including long paths; sanitize per line."""
+        lines = []
+        for line in str(text).splitlines() or ['']:
+            lines.extend(textwrap.wrap(safe_text(line), width=max(1, width),
+                                       replace_whitespace=False, drop_whitespace=False,
+                                       break_long_words=True, break_on_hyphens=False) or [''])
+        return lines
 
     def _draw_backup_progress(self, title: str, progress: tuple, tick: int,
                               *, finished: bool = False, error: str = '',
                               result=None) -> None:
-        frame = self._frame(title, self.t('nbo_progress_result_hint') if finished
-                            else self.t('tui_quit_blocked'))
+        hint = self.t('nbo_backup_result_scroll_hint' if finished else 'nbo_backup_running_scroll_hint')
+        frame = self._frame(title, hint)
         if not frame:
             return
         h, w = frame
+        width = w - 6
         phase, done, total, detail = progress
-        self._put(4, 3, self.t('nbo_stage_'+phase), 'section')
-        length = max(10, min(50, w-20))
-        if finished and not error:
-            done = total
-        filled = round(length * done / total) if total else 0
-        self._put(7, 3, '['+'█'*filled+'░'*(length-filled)+'] '+f'{done}/{total}',
+        gap = 1 if h >= 22 else 0
+
+        # The progress panel always occupies three rows. All other space is
+        # allocated to the actual task list and result, not a fixed-height history.
+        self._paint(3, 2, w - 4, 3)
+        self._put(3, 3, self.t('nbo_progress_heading'), 'section')
+        current = self.t('nbo_stage_' + phase)
+        if detail and not finished:
+            current += ' — ' + safe_text(detail)
+        self._put(4, 3, current[:width], 'title')
+        count = f'{done}/{total}' if total else '—'
+        length = max(1, min(50, width - len(count) - 3))
+        filled = round(length * min(done, total) / total) if total else 0
+        self._put(5, 3, '[' + '█' * filled + '░' * (length - filled) + '] ' + count,
                   'failure' if error else 'title')
-        status = (self.t('nbo_job_failed') if error else self.t('nbo_job_success')) if finished \
-                 else self.t('nbo_working') + '.'*(1+(tick % 4))
-        self._put(9, 3, status, 'failure' if error else ('success' if finished else 'muted'))
-        if error:
-            self._put(10, 3, error[:max(8,w-9)], 'failure')
-        elif finished and result is not None:
-            self._put(10, 3, safe_text(getattr(result,'path',result))[:max(8,w-9)], 'title')
-            if getattr(result, 'detail', ''):
-                self._put(11, 3, result.detail[:max(8,w-9)], 'muted')
-        elif detail:
-            self._put(10, 3, detail[:max(8,w-9)], 'muted')
-        self._put(12, 3, self.t('nbo_task_header'), 'section')
-        for i, (name, step_status, info) in enumerate(self._backup_steps[-max(1,h-17):]):
-            marker = 'OK' if step_status=='done' else ('!!' if step_status=='error' else '..')
-            step_phase = name.split(':',1)[0]
-            self._put(13+i, 4, f'{marker} {self.t("nbo_stage_"+step_phase)}'+
-                      (f' — {info}' if info else '')[:max(0,w-35)],
-                      'success' if step_status=='done' else
-                      ('failure' if step_status=='error' else 'muted'))
+
+        states = ('running', 'done', 'failed', 'skipped', 'not_run')
+        labels = {state: self.t('nbo_task_state_' + state) for state in states}
+        labels['pending'] = ''
+        status_width = max(map(len, labels.values()))
+        task_lines = []
+        active_line = 0
+        active_found = False
+        for name, state, info in self._backup_steps:
+            if state == 'not_applicable':
+                continue
+            # A failure before backend events still leaves planned work unrun.
+            displayed = 'not_run' if finished and state == 'pending' else state
+            label = labels[displayed]
+            style = {'done': 'success', 'failed': 'failure', 'running': 'title'}.get(state, 'muted')
+            name_text = self.t('nbo_stage_' + name) + (' — ' + info if info else '')
+            if not active_found and state == ('failed' if error else 'running'):
+                active_line = len(task_lines)
+                active_found = True
+            for index, line in enumerate(self._backup_wrap(name_text, width - status_width - 4)):
+                marker = task_marker(displayed) if index == 0 else ' '
+                task_lines.append((marker, label if index == 0 else '', style, line, state == 'running'))
+
+        result_lines = []
+        def add_result(text, style):
+            result_lines.extend((line, style) for line in self._backup_wrap(text, width))
+        if finished:
+            add_result(self.t('nbo_job_failed' if error else 'nbo_job_success'),
+                       'failure' if error else 'success')
+            if error:
+                add_result(error, 'failure')
+            elif result is not None:
+                add_result(getattr(result, 'path', result), 'title')
+                for line in str(getattr(result, 'detail', '')).splitlines():
+                    if line:
+                        # These are the existing backend post-restore notices.
+                        style = 'warning' if line.startswith(('Redis cache', 'NetBox upgrade recovery')) else 'muted'
+                        add_result(line, style)
+        else:
+            add_result('—', 'muted')
+
+        task_y = 6 + gap
+        space = h - 2 - task_y - gap
+        # One heading + at least two task rows; keep result and its first
+        # messages visible even at 50x16. Both lists can scroll independently.
+        result_height = min(len(result_lines) + 1, max(2, space - 3), max(4, space // 2))
+        task_height = min(max(2, len(task_lines) + 1), space - result_height)
+        result_y = task_y + task_height + gap
+        result_height = min(len(result_lines) + 1, h - 2 - result_y)
+        task_visible = max(1, task_height - 1)
+        result_visible = max(1, result_height - 1)
+        task_limit = max(0, len(task_lines) - task_visible)
+        result_limit = max(0, len(result_lines) - result_visible)
+        self._backup_scroll_limits = (task_limit, result_limit)
+        auto = max(0, min(task_limit, active_line - task_visible + 1))
+        self._backup_auto_offset = auto
+        task_offset = auto if self._backup_task_offset is None else min(self._backup_task_offset, task_limit)
+        if self._backup_task_offset is not None:
+            self._backup_task_offset = task_offset
+        self._backup_result_offset = min(self._backup_result_offset, result_limit)
+
+        def heading(y, key, offset, visible, count, focused):
+            text = ('> ' if focused and finished else '') + self.t(key)
+            if count > visible:
+                text += f'  {offset + 1}-{min(offset + visible, count)}/{count}'
+            self._put(y, 3, text[:width], 'title' if focused else 'section')
+
+        self._paint(task_y, 2, w - 4, task_height)
+        heading(task_y, 'nbo_task_header', task_offset, task_visible, len(task_lines),
+                not self._backup_result_focus)
+        for y, (marker, label, style, line, active) in enumerate(
+                task_lines[task_offset:task_offset + task_visible], task_y + 1):
+            self._put(y, 3, marker + ' ' + label.ljust(status_width), style)
+            if active and marker == '●' and not finished:
+                self._pulse_task_marker(y, 3)
+            self._put(y, 3 + status_width + 4, line, 'title' if active else '')
+        self._paint(result_y, 2, w - 4, result_height)
+        heading(result_y, 'nbo_result_heading', self._backup_result_offset,
+                result_visible, len(result_lines), self._backup_result_focus)
+        for y, (line, style) in enumerate(
+                result_lines[self._backup_result_offset:self._backup_result_offset + result_visible],
+                result_y + 1):
+            self._put(y, 3, line, style)
         self.stdscr.refresh()
 
     def _targets_summary(self, names: Sequence[str], width: int) -> str:
@@ -1650,12 +2096,22 @@ class CursesMenu:
         return (prefix + summary)[:width]
 
     @staticmethod
-    def _backup_action_positions(labels: Sequence[str], width: int) -> list[tuple[int, int]]:
-        """Lay out one horizontal operation bar, wrapping for narrow SSH terminals."""
+    def _backup_action_positions(labels: Sequence[str], width: int, *,
+                                 separator_before: int | None = None) -> list[tuple[int, int]]:
+        """Lay out actions, reserving a non-selectable gap between groups."""
         positions: list[tuple[int, int]] = []
         x = row = 0
-        for label in labels:
+        for i, label in enumerate(labels):
             length = len(label) + 2
+            if i == separator_before and x > 0:
+                group_width = sum(len(item) + 4 for item in labels[i:]) - 2
+                if x + 2 + length > width or (
+                    group_width <= width and x + 2 + group_width > width
+                ):
+                    row += 1
+                    x = 0
+                else:
+                    x += 2
             if x > 0 and x + length > width:
                 row += 1
                 x = 0
@@ -1680,48 +2136,44 @@ class CursesMenu:
             return marked > 0
         return False
 
+    def _choose_backup_type(self) -> int | None | str:
+        kinds = ('db', 'media', 'combined')
+        entries = [(self.t('nbo_create_name_' + kind), '') for kind in kinds]
+        details = [((self.t('nbo_create_detail_' + kind), ''),
+                    (self.t('nbo_create_downtime_' + ('combined' if kind == 'combined' else 'live')),
+                     'warning' if kind == 'combined' else 'muted')) for kind in kinds]
+        details[1] += ((self.t('nbo_create_consistency_media'), 'warning'),)
+        details[2] += ((self.t('nbo_create_consistency_combined'), 'muted'),)
+        return self._choose(self.t('nbo_create_title'), entries, self.t('tui_back_hint'),
+                            section=self.t('nbo_create_type_heading'), numeric_shortcuts=True,
+                            details=details, detail_heading=self.t('nbo_create_details_heading'))
+
     def _choose_restore_scope(self, entry) -> str | None:
-        """Explicit, arrow-controlled restore scope; no accidental Enter default."""
+        """Explicit restore scope; no accidental Enter default."""
         kinds = ('db', 'media', 'all')
-        names = (self.t('nbo_restore_db'), self.t('nbo_restore_media'),
-                 self.t('nbo_restore_all'))
-        descriptions = (self.t('nbo_restore_db_desc'), self.t('nbo_restore_media_desc'),
-                        self.t('nbo_restore_all_desc'))
-        selected: int | None = None
-        while True:
-            frame = self._frame(self.t('nbo_restore_choose'), self._quit_hint(self.t('nbo_restore_scope_hint')))
-            if frame:
-                h, w = frame
-                width = min(w-8, max(55, min(92, w-8)))
-                self._paint(3, 3, width, min(18, h-7))
-                self._put(4, 5, self.t('nbo_restore_source'), 'section')
-                self._put(5, 5, safe_text(entry.path.name)[:max(10,width-7)], 'title')
-                compact = h < 25
-                for i, (name, description) in enumerate(zip(names, descriptions)):
-                    y = (7 + i*2) if compact else (8 + i*3)
-                    if y >= h-3:
-                        break
-                    highlighted = i == selected
-                    if highlighted:
-                        self._put(y, 5, ' ' * (width-4), 'selected')
-                    marker = '●' if highlighted else '○'
-                    self._put(y, 6, f'{marker} {name}', 'selected' if highlighted else 'title')
-                    if y+1 < h-3:
-                        self._put(y+1, 9, description[:max(10,width-12)], 'muted')
-                if h > 25:
-                    self._put(19, 5, self.t('nbo_restore_scope_warning')[:max(10,width-7)], 'warning')
-                self.stdscr.refresh()
-            key = self.stdscr.getch()
-            self._check_quit(key)
-            if key in (27,3):
-                return None
-            if key in (curses.KEY_UP, curses.KEY_DOWN, ord('j'), ord('k')):
-                if selected is None:
-                    selected = 2 if key in (curses.KEY_UP, ord('k')) else 0
-                else:
-                    selected = (selected + (-1 if key in (curses.KEY_UP,ord('k')) else 1)) % len(kinds)
-            elif key in (10,13,curses.KEY_ENTER) and selected is not None:
-                return kinds[selected]
+        entries = [(self.t('nbo_restore_' + kind), '') for kind in kinds]
+        details = [((self.t('nbo_restore_' + kind + '_desc'), ''),
+                    (self.t('nbo_restore_downtime_short'), 'warning'),
+                    (self.t('nbo_restore_safety_short'), 'warning')) for kind in kinds]
+        result = self._choose(self.t('nbo_restore_choose'), entries, self.t('nbo_restore_scope_hint'),
+                              escape_clears_selection=False, numeric_shortcuts=True,
+                              overview=[(self.t('nbo_restore_source'), 'section'),
+                                        (safe_text(entry.path.name), 'title')],
+                              section=self.t('nbo_restore_scope_heading'), details=details,
+                              detail_heading=self.t('nbo_create_details_heading'))
+        return kinds[result] if isinstance(result, int) else None
+
+    def _backup_inventory_counts(self, entries):
+        """Count each displayed inventory entry once, without filesystem I/O."""
+        counts = dict.fromkeys(('db', 'media', 'combined', 'legacy', 'unknown'), 0)
+        for entry in entries:
+            kind = 'combined' if entry.kind == 'full' else entry.kind
+            counts[kind if kind in counts else 'unknown'] += 1
+        rows = [(self.t('nbo_inventory_' + kind), count)
+                for kind, count in counts.items()
+                if kind in ('db', 'media', 'combined') or count]
+        rows.append((self.t('nbo_inventory_total'), len(entries)))
+        return rows
 
     def _backups(self) -> None:
         """Responsive inventory; manifests loaded only for selection and cached.
@@ -1749,6 +2201,7 @@ class CursesMenu:
         task_key = None
         disk_info: tuple[int,int,int,int,int] | None = None
         disk_error = ''
+        inventory_error = ''
 
         def refresh_storage():
             nonlocal disk_info, disk_error
@@ -1762,6 +2215,25 @@ class CursesMenu:
 
         refresh_storage()
         refreshed = time.monotonic()
+        labels = [self.t('nbo_act_' + action) for action in backup_actions]
+        headers = [self.t('nbo_' + key) for key in ('type', 'date', 'size', 'tag_header', 'name')]
+
+        def table_values(item):
+            tag = self.t('nbo_pre_restore_short' if item.purpose == 'pre_restore'
+                         else 'nbo_manual_short')
+            return ('combined' if item.kind == 'full' else item.kind,
+                    self._pretty_date(item.created), self._human_size(item.size),
+                    tag, item.path.name)
+
+        def measure_columns():
+            # Stable widths while scrolling; recalculate only on inventory refresh.
+            widths = [len(label) for label in headers[:-1]]
+            for item in entries:
+                widths = [max(width, len(value)) for width, value in
+                          zip(widths, table_values(item))]
+            return [min(width, limit) for width, limit in zip(widths, (8, 16, 12, 12))]
+
+        column_widths = measure_columns()
 
         def fingerprint(entry):
             # A replaced file or modified sidecar must not inherit stale detail.
@@ -1775,10 +2247,28 @@ class CursesMenu:
                 return (str(entry.path), 'missing')
 
         def reload_inventory():
-            nonlocal entries, cursor, scroll, refreshed
+            nonlocal entries, cursor, scroll, refreshed, column_widths, inventory_error
+            nonlocal disk_info, disk_error, task_key
             selected = entries[cursor].path if cursor is not None and cursor < len(entries) else None
             marked_fingerprints = {e.path: fingerprint(e) for e in entries if e.path in chosen}
-            entries = manager.quick_list()
+            try:
+                entries = manager.quick_list()
+            except (BackupError, OSError) as exc:
+                inventory_error = safe_text(exc) or self.t('nbo_inventory_unavailable')
+                # A failed inventory cannot authorize operations on old marks.
+                entries = []
+                chosen.clear()
+                cursor, scroll = None, 0
+                details.clear()
+                verified.clear()
+                task_key = None  # discard a late metadata result
+                disk_info = None
+                disk_error = self.t('nbo_inventory_unavailable')
+                column_widths = measure_columns()
+                refreshed = time.monotonic()
+                return False
+            inventory_error = ''
+            column_widths = measure_columns()
             refresh_storage()
             cursor = next((i for i, e in enumerate(entries) if e.path == selected), None)
             chosen.intersection_update(e.path for e in entries)
@@ -1793,20 +2283,20 @@ class CursesMenu:
                 if key not in fresh:
                     details.pop(key)
                     verified.discard(key)
+            return True
 
         self.stdscr.timeout(120)
         try:
             while True:
                 if time.monotonic() - refreshed >= 10:
-                    try:
-                        reload_inventory()
-                    except (BackupError, OSError):
-                        refreshed = time.monotonic()
+                    reload_inventory()
                 if task is not None and task.done():
                     try:
-                        details[task_key] = task.result()
+                        result = task.result()
                     except Exception:
-                        details[task_key] = None
+                        result = None
+                    if task_key is not None:
+                        details[task_key] = result
                     task = None
                     task_key = None
                 entry = entries[cursor] if cursor is not None and cursor < len(entries) else None
@@ -1843,93 +2333,101 @@ class CursesMenu:
                                not incompatible)
                 # Legacy archives may be verified read-only, but never restored.
                 can_verify = bool(action_targets)
+                props = []
+                if preview is not None:
+                    purpose = (self.t('nbo_pre_restore') if detail.purpose == 'pre_restore'
+                               else self.t('nbo_manual'))
+                    props = [
+                        (self.t('nbo_name') + ': ' + preview.path.name, 'title'),
+                        (self.t('nbo_type') + ': ' + self.t('nbo_kind_' + preview.kind) + '   ' +
+                         self.t('nbo_purpose') + ': ' + purpose, 'muted'),
+                        (self.t('nbo_date') + ': ' + self._pretty_date(detail.created) + ' UTC', 'muted'),
+                        (self.t('nbo_size') + ': ' + self._human_size(preview.size), 'muted'),
+                        (self.t('nbo_version') + ': ' + (detail.version or '—')
+                         if ready else self.t('nbo_metadata_loading'), 'muted'),
+                        (self.t('nbo_legacy_blocked') if ready and detail.legacy else
+                         (self.t('nbo_integrity_ok') if entry_key in verified else
+                          self.t('nbo_integrity_not_checked')),
+                         'failure' if ready and detail.legacy else 'muted'),
+                        (self.t('nbo_contents') + ': ' + self.t('nbo_kind_contents_' + preview.kind), 'muted'),
+                    ]
+
                 hint_key = 'nbo_backup_actions_hint' if focus == 'actions' else 'nbo_backup_hint_034'
-                frame = self._frame(self.t('nbo_backup_title'), self._quit_hint(self.t(hint_key)))
+                positions = self._backup_action_positions(
+                    labels, max(1, self.stdscr.getmaxyx()[1] - 8), separator_before=4)
+                hint = self.t(hint_key) if self.stdscr.getmaxyx()[1] >= 100 else self.t('nbo_inventory_hint_short')
+                frame = self._frame(self.t('nbo_backup_title'), self._quit_hint(hint))
                 if frame:
                     h, w = frame
                     pane = w >= 104
                     split = max(56, min(92, w * 55 // 100)) if pane else w - 3
-                    labels = [self.t('nbo_act_' + action) for action in backup_actions]
-                    positions = self._backup_action_positions(labels, w - 8)
-                    action_rows = max(row for _, row in positions) + 1
-                    # Preserve the top details and middle actions. The list
-                    # gets the remaining width and vertical space.
-                    action_y = min(max(6, h // 3), h - action_rows - 7)
-                    list_title_y = action_y + action_rows + 2
-                    self._paint(3, 2, w - 4, max(1, action_y - 4))
-                    self._put(3, 3, self.t('nbo_detail_label'), 'section')
-                    detail_width = max(12, split - 8)
-                    if preview is None:
-                        if action_y > 6:
-                            self._put(5, 4, self.t('nbo_backup_select_preview'), 'muted')
-                    else:
-                        kind_label = self.t('nbo_kind_' + preview.kind)
-                        # Prioritize identifying and safety metadata on short
-                        # terminals; combine type and purpose on one row.
-                        purpose = (self.t('nbo_pre_restore') if detail.purpose == 'pre_restore'
-                                   else self.t('nbo_manual'))
-                        props = [
-                            self.t('nbo_name') + ': ' + preview.path.name,
-                            (self.t('nbo_type') + ': ' + kind_label + '   ' +
-                             self.t('nbo_purpose') + ': ' + purpose),
-                            self.t('nbo_date') + ': ' + self._pretty_date(detail.created) + ' UTC',
-                            self.t('nbo_size') + ': ' + self._human_size(preview.size),
-                            (self.t('nbo_version') + ': ' + (detail.version or '—')
-                             if ready else self.t('nbo_metadata_loading')),
-                            (self.t('nbo_legacy_blocked') if ready and detail.legacy else
-                             (self.t('nbo_integrity_ok') if entry_key in verified else
-                              self.t('nbo_integrity_not_checked'))),
-                            self.t('nbo_contents') + ': ' +
-                            self.t('nbo_kind_contents_' + preview.kind),
-                        ]
-                        y = 5
-                        for j, value in enumerate(props):
-                            for line in textwrap.wrap(safe_text(value), detail_width,
-                                                      break_long_words=True)[:2] or ['']:
-                                if y >= action_y - 1:
-                                    break
-                                self._put(y, 4, line,
-                                          'failure' if j == 5 and ready and detail.legacy
-                                          else ('title' if j == 0 else 'muted'))
-                                y += 1
+                    count_rows = self._backup_inventory_counts(entries) if not inventory_error else []
+                    selected_label = f'{self.t("nbo_chosen")}: {len(marked)}'
+                    all_x, all_row = positions[-1]
+                    count_x = all_x + len(labels[-1]) + 4
+                    count_row = all_row
+                    if count_x + len(selected_label) > w - 8:
+                        selected_label = f'{self.t("nbo_inventory_selected_short")}: {len(marked)}'
+                    if count_x + len(selected_label) > w - 8:
+                        count_x, count_row = 0, all_row + 1
+                    action_rows = max(count_row, all_row) + 1
+                    # The list owns the top and at least one visible item at the
+                    # minimum terminal size. Bottom panels use at most half the
+                    # space left after reserving the action bar.
+                    panel_height = min(12 if pane else 10,
+                                       max(3, (h - 5 - action_rows - 4) // 2))
+                    detail_y = h - 2 - panel_height
+                    action_y = detail_y - action_rows - 2
+                    list_title_y = 3
+                    self._paint(list_title_y, 2, w - 4, action_y - list_title_y - 1)
+                    self._put(list_title_y, 3, self.t('nbo_backup_table')[:w - 6], 'section')
 
-                    if pane:
-                        x = split + 2
-                        self._put(3, x, self.t('nbo_storage_label'), 'section')
-                        show_ring = (disk_info is not None and action_y >= 15
-                                     and w >= 120)
-                        legend_x = x + 23 if show_ring else x
-                        if disk_info is not None:
-                            used, other, free, total, count = disk_info
-                            legends = ((self.t('nbo_storage_used'), used, 'disk_backup'),
-                                       (self.t('nbo_storage_other'), other, 'disk_other'),
-                                       (self.t('nbo_storage_free'), free, 'disk_free'))
-                            if show_ring:
-                                self._draw_storage_ring(x + 1, 5, disk_info)
-                            for j, (label, value, color) in enumerate(legends):
-                                self._put(5 + j, legend_x,
-                                          f'● {label}: {self._human_size(value)}', color)
-                            self._put(8, legend_x,
-                                      f'{self.t("nbo_storage_count")}: {count}', 'muted')
-                        elif disk_error and action_y >= 7:
-                            self._put(5, x, disk_error[:max(10, w - x - 3)], 'warning')
-                        if len(marked) >= 2 and action_y >= 11:
-                            sy = action_y - 4
-                            self._put(sy, legend_x, self.t('nbo_multi_title') +
-                                      f' ({len(marked)})', 'section')
-                            self._put(sy + 1, legend_x, f'{self.t("nbo_total_size")}: '
-                                      f'{self._human_size(sum(e.size for e in marked))}', 'muted')
-                            self._put(sy + 2, legend_x,
-                                      self.t('nbo_multi_restore_disabled'), 'warning')
-                    elif disk_info is not None and action_y >= 10:
-                        used, other, free, total, count = disk_info
-                        self._put(action_y - 2, 4,
-                                  f'{self.t("nbo_storage_label")}: '
-                                  f'{self._human_size(used)} / {self._human_size(total)}',
-                                  'muted')
+                    # Select the columns and one spacing policy for the entire
+                    # table. Name always takes the remaining width.
+                    table_width = w - 7
+                    show_tag = 4 + sum(column_widths) + 4 * 3 + 12 <= table_width
+                    indexes = [0, 1, 2, 3, 4] if show_tag else [0, 1, 2, 4]
+                    widths = [column_widths[i] for i in indexes[:-1]]
+                    # On the minimum 50-column terminal keep at least one
+                    # name cell even for unusually large disk sizes.
+                    if not show_tag:
+                        widths[2] = min(widths[2], table_width - 4 - sum(widths[:2]) - 4)
+                    gap = 3 if 4 + sum(widths) + len(widths) * 3 + 8 <= table_width else 1
+                    widths.append(max(1, table_width - 4 - sum(widths) - len(widths) * gap))
+
+                    def format_row(values, marker='    '):
+                        cells = [safe_text(values[i])[:width].ljust(width)
+                                 for i, width in zip(indexes, widths)]
+                        return marker + (' ' * gap).join(cells)
+
+                    if entries:
+                        self._put(list_title_y + 1, 4, format_row(headers), 'muted')
+                    else:
+                        message = self.t('nbo_inventory_unavailable' if inventory_error else 'nbo_backup_empty')
+                        self._put(list_title_y + 1, 4, message[:w - 8],
+                                  'warning' if inventory_error else 'muted')
+                    visible = max(0, action_y - list_title_y - 3)
+                    scroll = min(scroll, max(0, len(entries) - visible))
+                    if cursor is not None and visible:
+                        if cursor < scroll:
+                            scroll = cursor
+                        elif cursor >= scroll + visible:
+                            scroll = cursor - visible + 1
+                    for i in range(scroll, min(len(entries), scroll + visible)):
+                        item = entries[i]
+                        row = list_title_y + 2 + i - scroll
+                        selected = i == cursor and focus != 'actions'
+                        if selected:
+                            self._put(row, 3, ' ' * (w - 6), 'selected')
+                        marker = f"[{'x' if item.path in chosen else ' '}] "
+                        self._put(row, 4, format_row(table_values(item), marker),
+                                  'selected' if selected else '')
 
                     self._put(action_y - 1, 3, '─' * (w - 7), 'muted')
                     self._put(action_y, 3, self.t('nbo_backup_actions_label'), 'section')
+                    all_x, all_row = positions[-1]
+                    if all_row == positions[-2][1]:
+                        self._put(action_y + 1 + all_row, 2 + all_x, '│', 'muted')
                     for i, action in enumerate(backup_actions):
                         ax, row = positions[i]
                         enabled = self._backup_action_enabled(
@@ -1942,46 +2440,107 @@ class CursesMenu:
                         self._put(action_y + 1 + row, 4 + ax, label, style)
                         if focus == 'actions' and action_index == i and not enabled:
                             self._put(action_y + 1 + row, 3 + ax, '›', 'section')
-                    self._put(list_title_y - 1, 3, '─' * (w - 7), 'muted')
+                    self._put(action_y + 1 + count_row, 4 + count_x, selected_label,
+                              'title' if marked else 'muted')
+                    self._put(detail_y - 1, 3, '─' * (w - 7), 'muted')
 
-                    self._paint(list_title_y, 2, w - 4, h - 2 - list_title_y)
-                    self._put(list_title_y, 3, f'{self.t("nbo_backup_table")}   '
-                              f'{self.t("nbo_backup_count")}: {len(entries)}   '
-                              f'{self.t("nbo_chosen")}: {len(chosen)}', 'section')
-                    show_tag = w >= 95
-                    header = (f'{"":4}{self.t("nbo_type"):^8} {self.t("nbo_date"):^16} '
-                              f'{self.t("nbo_size"):^10} ')
-                    if show_tag:
-                        header += f'{self.t("nbo_tag_header"):^12} '
-                    remaining = max(8, w - 7 - len(header))
-                    header += f'{self.t("nbo_name"):^{remaining}}'
-                    self._put(list_title_y + 1, 4, header[:w - 7], 'muted')
-                    visible = max(0, h - list_title_y - 4)
-                    if cursor is not None and visible:
-                        if cursor < scroll:
-                            scroll = cursor
-                        elif cursor >= scroll + visible:
-                            scroll = cursor - visible + 1
-                    for i in range(scroll, min(len(entries), scroll + visible)):
-                        item = entries[i]
-                        row = list_title_y + 2 + i - scroll
-                        selected = i == cursor and focus != 'actions'
-                        if selected:
-                            self._put(row, 3, ' ' * (w - 6), 'selected')
-                        display_kind = 'combined' if item.kind == 'full' else item.kind
-                        content = (f"[{'x' if item.path in chosen else ' '}] {display_kind:<8} "
-                                   f'{self._pretty_date(item.created):<16} '
-                                   f'{self._human_size(item.size):>10} ')
-                        if show_tag:
-                            tag = (self.t('nbo_pre_restore_short')
-                                   if item.purpose == 'pre_restore'
-                                   else self.t('nbo_manual_short'))
-                            content += f'{tag:<12} '
-                        content += item.path.name
-                        self._put(row, 4, content[:w - 7],
-                                  'selected' if selected else '')
-                    if not entries and visible:
-                        self._put(list_title_y + 2, 4, self.t('nbo_backup_empty'), 'muted')
+                    # Match the separate service/detail panels. On narrow
+                    # terminals stack storage below the preview instead.
+                    storage_rows = 2 if panel_height >= 6 else 1
+                    storage_y = detail_y if pane else h - 2 - storage_rows
+                    detail_end = h - 2 if pane else storage_y - (1 if storage_rows == 2 else 0)
+                    self._paint(detail_y, 2, split - 3 if pane else w - 4,
+                                detail_end - detail_y)
+                    self._put(detail_y, 3, self.t('nbo_detail_label'), 'section')
+                    detail_width = split - 6 if pane else w - 8
+                    if not props:
+                        self._put(detail_y + 1, 4,
+                                  self.t('nbo_backup_select_preview')[:detail_width], 'muted')
+                    else:
+                        y = detail_y + 1
+                        for j, (value, style) in enumerate(props):
+                            parts = textwrap.wrap(safe_text(value), detail_width,
+                                                  break_long_words=True) or ['']
+                            if j:
+                                parts = parts[:2]
+                            for k, line in enumerate(parts):
+                                if y >= detail_end:
+                                    break
+                                if j == 0 and y == detail_end - 1 and k < len(parts) - 1:
+                                    line = line[:detail_width - 1] + '…'
+                                self._put(y, 4, line, style)
+                                y += 1
+                            if y >= detail_end:
+                                break
+
+                    if pane:
+                        x = split + 2
+                        panel_width = w - x - 3
+                        self._paint(detail_y, split + 1, w - split - 4, panel_height)
+                        self._put(detail_y, x, self.t('nbo_storage_label')[:panel_width], 'section')
+                        legend_x = x
+                        legend_width = panel_width
+                        counts_start = detail_y + 3
+                        if disk_info is not None:
+                            used, other, free, total, _ = disk_info
+                            show_ring = panel_height >= 10 and panel_width >= 46
+                            legend_x = x + 21 if show_ring else x
+                            legend_width = w - legend_x - 3
+                            if show_ring:
+                                self._draw_storage_ring(x, detail_y + 1, disk_info)
+                            if panel_height >= 5:
+                                legends = ((self.t('nbo_storage_used'), used, 'disk_backup'),
+                                           (self.t('nbo_storage_other'), other, 'disk_other'),
+                                           (self.t('nbo_storage_free'), free, 'disk_free'))
+                                for j, (label, value, color) in enumerate(legends):
+                                    self._put(detail_y + 1 + j, legend_x,
+                                              f'● {label}: {self._human_size(value)}'[:legend_width], color)
+                                counts_start = detail_y + 5
+                            else:
+                                self._put(detail_y + 1, x,
+                                          f'{self._human_size(used)} / {self._human_size(total)}'[:panel_width],
+                                          'muted')
+                        else:
+                            self._put(detail_y + 1, x, (disk_error or '—')[:panel_width],
+                                      'warning' if disk_error else 'muted')
+                        # Inventory counts are independent of disk accounting.
+                        show_multi = len(marked) >= 2 and panel_height >= 8
+                        counts_end = detail_y + panel_height - (3 if show_multi else 0)
+                        size = max((len(label) for label, _ in count_rows), default=0)
+                        if count_rows and counts_start + len(count_rows) <= counts_end and all(
+                                size + 3 + len(str(count)) <= legend_width for _, count in count_rows):
+                            for row, (label, count) in enumerate(count_rows, counts_start):
+                                self._put(row, legend_x, f'{label:<{size}} : {count}', 'muted')
+                        elif counts_start - 1 < counts_end:
+                            message = (self.t('nbo_inventory_unavailable') if inventory_error
+                                       else self.t('nbo_inventory_details'))
+                            self._put(counts_start - 1, legend_x, message[:legend_width],
+                                      'warning' if inventory_error else 'muted')
+                        if show_multi:
+                            sy = detail_y + panel_height - 3
+                            self._put(sy, legend_x, (self.t('nbo_multi_title') +
+                                      f' ({len(marked)})')[:legend_width], 'section')
+                            self._put(sy + 1, legend_x, (f'{self.t("nbo_total_size")}: '
+                                      f'{self._human_size(sum(e.size for e in marked))}')[:legend_width], 'muted')
+                            self._put(sy + 2, legend_x,
+                                      self.t('nbo_multi_restore_disabled')[:legend_width], 'warning')
+                    else:
+                        self._paint(storage_y, 2, w - 4, storage_rows)
+                        label = self.t('nbo_storage_label')
+                        storage_text = disk_error or '—'
+                        if disk_info is not None:
+                            used, _, _, total, _ = disk_info
+                            storage_text = f'{self._human_size(used)} / {self._human_size(total)}'
+                        if inventory_error:
+                            storage_text = self.t('nbo_inventory_unavailable') + ' | ' + storage_text
+                        label += ' (B)'
+                        if storage_rows == 1:
+                            self._put(storage_y, 3, f'{label}: {storage_text}'[:w - 6],
+                                      'warning' if disk_error or inventory_error else 'muted')
+                        else:
+                            self._put(storage_y, 3, label[:w - 6], 'section')
+                            self._put(storage_y + 1, 4, storage_text[:w - 8],
+                                      'warning' if disk_error or inventory_error else 'muted')
                     self.stdscr.refresh()
                 key = self.stdscr.getch()
                 self._check_quit(key)
@@ -2009,10 +2568,9 @@ class CursesMenu:
                     else:
                         chosen.add(path)
                 elif key in (curses.KEY_F5,):
-                    try:
-                        reload_inventory()
-                    except (BackupError, OSError) as exc:
-                        self._show_lines(self.t('tui_error_title'),[(safe_text(exc),'failure')])
+                    if not reload_inventory():
+                        self.stdscr.timeout(-1)
+                        self._show_lines(self.t('tui_error_title'), [(inventory_error, 'failure')])
                         self.stdscr.timeout(120)
                 elif key in (curses.KEY_UP,curses.KEY_DOWN,ord('j'),ord('k'),
                              curses.KEY_LEFT,curses.KEY_RIGHT,
@@ -2025,6 +2583,40 @@ class CursesMenu:
                             cursor = len(entries)-1 if key in (curses.KEY_UP,ord('k')) else 0
                         else:
                             cursor = move_selection(cursor,key,len(entries))
+                elif key in (ord('b'), ord('B')):
+                    lines = []
+                    if disk_info is not None:
+                        used, other, free, _, _ = disk_info
+                        lines.extend((f'{self.t(key)}: {self._human_size(value)}', 'muted')
+                                     for key, value in (('nbo_storage_used', used),
+                                                        ('nbo_storage_other', other),
+                                                        ('nbo_storage_free', free)))
+                    else:
+                        lines.append((disk_error or '—', 'warning'))
+                    if inventory_error:
+                        lines.append((self.t('nbo_inventory_unavailable') + ': ' + inventory_error, 'warning'))
+                    else:
+                        counts = self._backup_inventory_counts(entries)
+                        size = max(len(label) for label, _ in counts)
+                        lines.extend((f'{label:<{size}} : {count}', 'muted') for label, count in counts)
+                    lines.append((f'{self.t("nbo_chosen")}: {len(marked)}', 'title' if marked else 'muted'))
+                    if len(marked) >= 2:
+                        lines.extend([(f'{self.t("nbo_total_size")}: {self._human_size(sum(e.size for e in marked))}',
+                                       'muted'), (self.t('nbo_multi_restore_disabled'), 'warning')])
+                    self.stdscr.timeout(-1)
+                    try:
+                        self._show_lines(self.t('nbo_storage_label'), lines, allow_quit=True)
+                    finally:
+                        self.stdscr.timeout(120)
+                elif key in (ord('i'), ord('I')) and focus != 'actions' and props:
+                    # A long filename can always be read in full, even when the
+                    # compact bottom panel has only one preview row.
+                    self.stdscr.timeout(-1)
+                    try:
+                        self._show_lines(self.t('nbo_detail_label'), props,
+                                         self.t('tui_back_hint'), allow_quit=True)
+                    finally:
+                        self.stdscr.timeout(120)
                 elif key in (10,13,curses.KEY_ENTER) and focus == 'actions':
                     action = backup_actions[action_index]
                     target_present = len(marked) == 1
@@ -2052,16 +2644,14 @@ class CursesMenu:
                     # Continue through the same safe confirmation handlers as shortcuts.
                 if key in (ord('c'),ord('C')):
                     self.stdscr.timeout(-1)
-                    types = [(self.t('nbo_create_kind_db'), ''),
-                             (self.t('nbo_create_kind_media'), ''),
-                             (self.t('nbo_create_kind_combined'), '')]
-                    i = self._choose(self.t('nbo_create_title'), types, self.t('tui_back_hint'))
+                    i = self._choose_backup_type()
                     if isinstance(i,int):
                         kind = ('db','media','combined')[i]
                         if self._confirm_token(self.t('nbo_create_title'),
                                                self.t('nbo_confirm_create',kind=kind), 'CREATE'):
                             self._run_backup_job(self.t('nbo_create_title'),
-                                                 lambda cb: manager.backup(kind,progress=cb))
+                                                 lambda cb: manager.backup(kind, task_progress=cb),
+                                                 tasks=create_tasks(kind))
                             reload_inventory()
                     self.stdscr.timeout(120)
                 elif key in (ord('r'), ord('R')) and len(marked) == 1:
@@ -2093,19 +2683,24 @@ class CursesMenu:
                     if accept_unknown:
                         if not self._confirm_token(
                                 self.t('nbo_restore_choose'),
-                                self.t('nbo_unknown_version_warning'), 'ACCEPT UNKNOWN VERSION'):
+                                self.t('nbo_unknown_version_warning'), 'ACCEPT UNKNOWN VERSION',
+                                summary=[(self.t('nbo_unknown_version_warning'), 'warning')]):
                             self.stdscr.timeout(120)
                             continue
                     token = f'RESTORE {entry.kind.upper()}' + (f' {only.upper()}' if entry.kind in ('combined', 'full') else '')
-                    notice = (f'{entry.path.name} | {self._pretty_date(entry.created)} | '
-                              f'{self._human_size(entry.size)}. '+self.t('nbo_restore_warning'))
-                    if self._confirm_token(self.t('nbo_restore_choose'),notice,token):
+                    description = (f'{entry.path.name} | {self._pretty_date(entry.created)} | '
+                                   f'{self._human_size(entry.size)}.')
+                    warning = self.t('nbo_restore_warning')
+                    notice = description + ' ' + warning
+                    if self._confirm_token(self.t('nbo_restore_choose'), notice, token,
+                                           summary=[(warning, 'warning'), (description, '')]):
                         def restore_worker(cb, item=entry, scope=only, unknown=accept_unknown):
-                            opts = {'only': scope, 'progress': cb}
+                            opts = {'only': scope, 'task_progress': cb}
                             if unknown:
                                 opts['accept_unknown'] = True
                             return manager.restore(item.kind, item.path, **opts)
-                        self._run_backup_job(self.t('nbo_restore_choose'), restore_worker)
+                        self._run_backup_job(self.t('nbo_restore_choose'), restore_worker,
+                                             tasks=restore_tasks(entry.kind, only))
                         reload_inventory()
                     self.stdscr.timeout(120)
                 elif key in (ord('d'), ord('D')) and marked:
@@ -2115,45 +2710,45 @@ class CursesMenu:
                     notice = self.t('nbo_delete_selected_warning', count=len(targets),
                                     size=self._human_size(sum(e.size for e in targets)))
                     if self._confirm_token(self.t('nbo_delete_title'), notice, token,
-                                           target_names=[e.path.name for e in targets]):
+                                           target_names=[e.path.name for e in targets],
+                                           summary=[(notice, 'warning')]):
                         self._run_backup_job(self.t('nbo_delete_title'),
                              lambda cb, paths=[e.path for e in targets]:
-                             self._delete_selected_job(manager, paths, cb))
+                             self._delete_selected_job(manager, paths, cb),
+                             tasks=batch_tasks('delete', (e.path.name for e in targets), prepare=True))
                         reload_inventory()
                     self.stdscr.timeout(120)
                 elif key in (ord('v'), ord('V')) and marked:
                     targets = marked
                     self.stdscr.timeout(-1)
                     if self._run_backup_job(self.t('nbo_verify_title'),
-                                            lambda cb, selected=targets: self._verify_job_many(manager, selected, cb)):
+                                            lambda cb, selected=targets: self._verify_job_many(manager, selected, cb),
+                                            tasks=batch_tasks('verify', (e.path.name for e in targets))):
                         verified.update(fingerprint(e) for e in targets)
                     self.stdscr.timeout(120)
-                # Enter on the file list no longer opens a separate detail
-                # screen. The right-hand panel is the only preview.
+                # Enter on the file list remains a no-op; I opens the full
+                # read-only details without changing marks or action focus.
         finally:
             self.stdscr.timeout(-1)
             pool.shutdown(wait=False, cancel_futures=True)
 
     @staticmethod
     def _verify_job_many(manager, entries, cb):
-        cb('verify', 0, len(entries), '')
-        for i, entry in enumerate(entries):
-            cb('verify', i, len(entries), entry.path.name)
-            manager.verify(entry.kind, entry.path)
-            cb('verify', i+1, len(entries), entry.path.name)
-        cb('complete', len(entries), len(entries), '')
+        tracker = BackupProgress(batch_tasks('verify', (e.path.name for e in entries)), events=cb)
+        with tracker.operation():
+            for entry in entries:
+                with tracker.step('verify', entry.path.name):
+                    manager.verify(entry.kind, entry.path)
         return f'{len(entries)} backups verified'
 
     @staticmethod
     def _delete_selected_job(manager, paths, cb):
-        count, freed = manager.delete_backups(paths, progress=cb)
+        count, freed = manager.delete_backups(paths, task_progress=cb)
         return f'{count} backups deleted; {freed} bytes released'
 
     @staticmethod
     def _verify_job(manager, entry, cb):
-        cb('verify',0,1,'')
-        manager.verify(entry.kind,entry.path)
-        cb('complete',1,1,'')
+        CursesMenu._verify_job_many(manager, [entry], cb)
         return entry.path
 
     @staticmethod
@@ -2168,7 +2763,7 @@ class CursesMenu:
     def _language(self) -> None:
         options = [('Português (Portugal)', ''), ('English', '')]
         result = self._choose(self.t('tui_language_title'), options, self.t('tui_back_hint'),
-                              index=0 if self.t.language == 'pt' else 1)
+                              index=0 if self.t.language == 'pt' else 1, numeric_shortcuts=True)
         if isinstance(result, int):
             self.t = Translator('pt' if result == 0 else 'en')
 

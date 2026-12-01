@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 from unittest.mock import patch, MagicMock
+from netbox_ops.backup_progress import BackupProgress, BackupTask
 from netbox_ops.tui import CursesMenu
 from netbox_ops.i18n import Translator
 from netbox_ops.services import ServiceError
@@ -55,19 +56,25 @@ class V033Tests(unittest.TestCase):
         show.assert_not_called()
         words=' '.join(w[2] for w in screen.frames[-1])
         self.assertIn('denied',words)
-        self.assertIn('!!',words)
+        self.assertIn('Failed: redis', words)
+        self.assertTrue(any(text.strip() == '● ' + m.t('nbo_task_state_failed')
+                            for _, _, text, _ in screen.frames[-1]))
         self.assertNotIn('100%',words)
 
     def test_successful_backup_final_panel_not_extra_result_screen(self):
         screen=AutoAcknowledgeScreen(dimensions=(32,110))
         m=CursesMenu(screen,Translator('pt'))
+        tasks = (BackupTask('prepare'), BackupTask('dump_db'))
         def worker(progress):
-            progress('prepare',0,2,'')
-            progress('dump_db',1,2,'')
-            progress('complete',2,2,'')
+            tracker = BackupProgress(tasks, events=progress)
+            with tracker.operation():
+                with tracker.step('prepare'):
+                    pass
+                with tracker.step('dump_db'):
+                    pass
             return 'backup.dump'
         with patch.object(m,'_show_lines') as show:
-            self.assertTrue(m._run_backup_job('Backup',worker))
+            self.assertTrue(m._run_backup_job('Backup',worker,tasks=tasks))
         show.assert_not_called()
         words=' '.join(w[2] for w in screen.frames[-1])
         self.assertIn('100%',words) if '100%' in words else self.assertIn('2/2',words)
@@ -78,16 +85,22 @@ class V033Tests(unittest.TestCase):
     def test_failed_backup_final_panel_keeps_error_and_steps(self):
         screen=AutoAcknowledgeScreen(dimensions=(32,110))
         m=CursesMenu(screen,Translator('pt'))
+        tasks = (BackupTask('prepare'), BackupTask('dump_db'), BackupTask('finalize'))
         def worker(progress):
-            progress('prepare',0,3,'')
-            progress('dump_db',1,3,'')
-            raise ServiceError('simulated pg_dump error')
+            tracker = BackupProgress(tasks, events=progress)
+            with tracker.operation():
+                with tracker.step('prepare'):
+                    pass
+                with tracker.step('dump_db'):
+                    raise ServiceError('simulated pg_dump error')
         with patch.object(m,'_show_lines') as show:
-            self.assertFalse(m._run_backup_job('Backup',worker))
+            self.assertFalse(m._run_backup_job('Backup',worker,tasks=tasks))
         show.assert_not_called()
         words=' '.join(w[2] for w in screen.frames[-1])
         self.assertIn('simulated pg_dump error',words)
-        self.assertIn('!!',words)
+        self.assertIn(m.t('nbo_task_state_failed'),words)
+        self.assertIn(m.t('nbo_task_state_not_run'),words)
+        self.assertIn('1/3',words)
 
     def test_selected_palette_has_dark_background_and_deep_teal_selection(self):
         screen=FakeScreen()
@@ -105,6 +118,28 @@ class V033Tests(unittest.TestCase):
         used=[c.args for c in pairs.call_args_list]
         self.assertIn((1,255,233),used)
         self.assertIn((6,255,23),used)
+
+    def test_pulse_palette_uses_only_available_local_pairs(self):
+        for colors, pairs, expected in ((256, 256, True), (256, 24, False), (8, 8, False)):
+            with self.subTest(colors=colors, pairs=pairs):
+                menu = CursesMenu(FakeScreen(), Translator('en'))
+                with (patch('netbox_ops.tui.curses.has_colors', return_value=True),
+                      patch('netbox_ops.tui.curses.start_color'),
+                      patch('netbox_ops.tui.curses.use_default_colors'),
+                      patch('netbox_ops.tui.curses.COLORS', colors, create=True),
+                      patch('netbox_ops.tui.curses.COLOR_PAIRS', pairs, create=True),
+                      patch('netbox_ops.tui.curses.init_pair') as initialize,
+                      patch('netbox_ops.tui.curses.color_pair', side_effect=lambda n: n),
+                      patch('netbox_ops.tui.curses.init_color') as global_color,
+                      patch('netbox_ops.tui.curses.curs_set'),
+                      patch('netbox_ops.tui.curses.set_escdelay'),
+                      patch.dict('os.environ', {}, clear=True)):
+                    menu._init_screen()
+                self.assertEqual('pulse_low' in menu.colors, expected)
+                self.assertEqual('pulse_peak_panel' in menu.colors, expected)
+                self.assertIn('title', menu.colors)
+                self.assertTrue(all(call.args[0] < pairs for call in initialize.call_args_list))
+                global_color.assert_not_called()
 
 if __name__=='__main__':
     unittest.main()

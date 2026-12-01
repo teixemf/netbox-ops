@@ -222,6 +222,18 @@ def _parse_version(value: str | None) -> tuple[int, ...] | None:
     return tuple(int(i) for i in match.groups() if i is not None) if match else None
 
 
+def reviewed_python_range(netbox_version: str) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """Reuse the reviewed NetBox runtime table; unknown releases have no range."""
+    match = _RELEASE.fullmatch(netbox_version)
+    if match is None:
+        return None
+    requirements = _OFFICIAL_REQUIREMENTS.get((int(match[1]), int(match[2])))
+    return requirements[:2] if requirements is not None else None
+
+
+LTREE_PREREQUISITE = 'PostgreSQL ltree/CREATE privilege'
+
+
 def check_prerequisites(target_version: str, python_version: str | None,
                         *, postgres_version: str | None = None,
                         redis_version: str | None = None) -> tuple[Prerequisite, ...]:
@@ -259,6 +271,6 @@ def check_prerequisites(target_version: str, python_version: str | None,
         results.append(Prerequisite(name, required, observed, 'ok' if okay else 'blocked',
                                     'Meets official version range' if okay else 'Incompatible version'))
     if key >= (4, 7):
-        results.append(Prerequisite('PostgreSQL ltree/CREATE privilege', 'ltree available and CREATE privilege',
+        results.append(Prerequisite(LTREE_PREREQUISITE, 'ltree available and CREATE privilege',
                                     None, 'unknown', 'Check extension and database permissions before upgrade'))
     return tuple(results)

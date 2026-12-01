@@ -1,6 +1,8 @@
 """Combined upgrade tests with no network, migrations or service mutations."""
 import hashlib
+import io
 import tempfile
+import zipfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -10,15 +12,18 @@ from unittest.mock import Mock, patch
 from netbox_ops.plugin_compatibility import DependencyPreflight, PluginCompatibility, PluginReview
 from netbox_ops.plugin_inventory import InstalledPackage, PluginInventory
 from netbox_ops.upgrade_combined import (
-    download_stage_wheels, prepare_combined_stages, recheck_combined_stage, run_combined_stage,
+    _build_ldap_wheel, download_stage_wheels, prepare_combined_stages, recheck_combined_stage, run_combined_stage,
     probe_server_versions,
 )
+from netbox_ops.config import Configuration, DEFAULT_UNITS
 from netbox_ops.upgrade_discovery import GitNetBoxInstallation
 from netbox_ops.upgrade_execution import (
     ExecutionApproval, UpgradeExecutionError, validate_execution_approval,
 )
 from netbox_ops.upgrade_git import PinnedStage
 from netbox_ops.upgrade_plan import build_upgrade_plan
+from netbox_ops.upgrade_preflight import review_plan_dependencies
+from netbox_ops.upgrade_runtime import LtreeEvidence
 
 LOCAL = b'# preserve\nexample-plugin==1.0.0\nother-plugin==2.0.0\n'
 CORE = 'Django==4.2.15\npsycopg[c,pool]==3.2.1'
@@ -94,6 +99,34 @@ class CombinedStageTests(unittest.TestCase):
         self.assertNotEqual(stages[0].wheelhouse, stages[1].wheelhouse)
         self.assertEqual(self.git.call_args.args[1], ['show', 'c' * 40 + ':requirements.txt'])
 
+    def test_conflicting_intermediate_overlap_does_not_hide_final_review(self):
+        raw = LOCAL + b'additional==1.0\n'
+        (self.root / 'local_requirements.txt').write_bytes(raw)
+        inventory = replace(self.inventory, requirements_hash=hashlib.sha256(raw).hexdigest(),
+                            packages=self.packages + (InstalledPackage('additional', '1.0', ()),))
+        plan = build_upgrade_plan(
+            self.install, inventory, target_netbox='5.0.1',
+            selected_plugins={'example-plugin': '1.5.0'},
+            available_tags=('v4.7.3', 'v5.0.1'), postgres_version='15.2',
+            redis_version='7.2', reviewer=self.reviewer,
+        )
+        core_reader = Mock(side_effect=[(CORE + '\nadditional==2.0').encode(),
+                                       (CORE + '\nadditional==1.0').encode()])
+        ltree = Mock(return_value=LtreeEvidence('available'))
+        resolver = Mock(return_value=DependencyPreflight('passed', 'resolved', True, (
+            ('additional', '1.0'), ('django', '4.2.15'), ('psycopg', '3.2.1'),
+            ('example-plugin', '1.5.0'), ('other-plugin', '2.0.0'))))
+        reviewed = review_plan_dependencies(
+            plan, Configuration(DEFAULT_UNITS), pin=Mock(return_value=self.stages),
+            core_reader=core_reader, resolver=resolver, ltree_probe=ltree,
+        )
+        self.assertFalse(reviewed.can_execute)
+        self.assertEqual([r.resolution.status for r in reviewed.dependency_reviews], ['not-run', 'passed'])
+        self.assertEqual([r.overlaps[0].status for r in reviewed.dependency_reviews], ['conflict', 'redundant'])
+        self.assertEqual(ltree.call_count, 2)
+        resolver.assert_called_once()
+        self.assertEqual((self.root / 'local_requirements.txt').read_bytes(), raw)
+
     def test_download_uses_joint_pins_and_bootstrap_packages(self):
         pins = self.prepare()[1].pins
         directory = self.root / 'downloaded'
@@ -125,6 +158,50 @@ class CombinedStageTests(unittest.TestCase):
         command = runner.call_args.args[0]
         self.assertIn('--only-binary=:all:', command)
         self.assertFalse(any(arg.startswith('--no-binary') for arg in command))
+
+    def test_ldap_wheel_uses_isolated_exact_source_build_only(self):
+        pins = replace(self.prepare()[1].pins, ldap_source_pin='python-ldap==3.4.8',
+                       local_pins=('example-plugin==1.5.0', 'django-auth-ldap'))
+        directory = self.root / 'ldap-wheels'
+        raw = io.BytesIO()
+        with zipfile.ZipFile(raw, 'w') as archive:
+            archive.writestr('python_ldap-3.4.8.dist-info/METADATA', 'Name: python-ldap')
+        filename = 'python_ldap-3.4.8-cp312-cp312-linux_x86_64.whl'
+        def run(command, **kwargs):
+            if command[0] == 'systemd-run':
+                self.assertIn('--property=DynamicUser=yes', command)
+                self.assertIn('--property=ProtectSystem=strict', command)
+                self.assertIn('--property=PrivateTmp=yes', command)
+                self.assertIn('--property=NoNewPrivileges=yes', command)
+                self.assertIn('python-ldap==3.4.8', command)
+                return SimpleNamespace(returncode=0, stdout=filename.encode() + b'\n' + raw.getvalue())
+            self.assertIn('--find-links', command)
+            self.assertIn('python-ldap==3.4.8', command)
+            self.assertNotIn('--no-binary=python-ldap', command)
+            self.assertIn('--only-binary=:all:', command)
+            self.assertEqual((directory / filename).read_bytes(), raw.getvalue())
+            (directory / 'fixture.whl').touch()
+            return SimpleNamespace(returncode=0)
+        runner = Mock(side_effect=run)
+        download_stage_wheels(pins, self.install, directory, runner=runner)
+        self.assertEqual(runner.call_count, 2)
+
+    def test_ldap_wheel_refuses_unsafe_pin_or_filename(self):
+        runner = Mock(return_value=SimpleNamespace(returncode=0, stdout=b'../unexpected.whl\ninvalid'))
+        with self.assertRaisesRegex(UpgradeExecutionError, 'exact verified'):
+            _build_ldap_wheel('arbitrary==1.0', self.install, self.root, runner=runner)
+        runner.assert_not_called()
+        with self.assertRaisesRegex(UpgradeExecutionError, 'Isolated python-ldap wheel build'):
+            _build_ldap_wheel('python-ldap==3.4.8', self.install, self.root, runner=runner)
+        self.assertFalse(list(self.root.glob('*.whl')))
+
+    def test_ldap_wheel_failure_stops_transient_unit(self):
+        runner = Mock(return_value=SimpleNamespace(returncode=1))
+        with patch('netbox_ops.upgrade_combined._stop_ldap_builder') as stop:
+            with self.assertRaisesRegex(UpgradeExecutionError, 'Isolated python-ldap wheel build'):
+                _build_ldap_wheel('python-ldap==3.4.8', self.install, self.root, runner=runner)
+        unit = next(arg.split('=', 1)[1] for arg in runner.call_args.args[0] if arg.startswith('--unit='))
+        stop.assert_called_once_with(unit)
 
     def test_psycopg_build_failure_has_safe_prerequisite_hint(self):
         pins = self.prepare()[1].pins
@@ -249,6 +326,22 @@ class CombinedStageTests(unittest.TestCase):
         ))
         stage_runner = Mock()
         with self.assertRaises(UpgradeExecutionError):
+            run_combined_stage(self.install, self.plan, prepared, Path('/usr/bin/python3.12'),
+                               systemd=systemd, stage_runner=stage_runner, inventory_reader=reader)
+        stage_runner.assert_not_called()
+
+    def test_changed_plugin_ownership_before_stage_blocks_checkout(self):
+        prepared = self.prepare()[0]
+        systemd = Mock()
+        systemd.status.return_value = [
+            SimpleNamespace(name=name, loaded='loaded', active='inactive')
+            for name in ('netbox', 'netbox-rq')
+        ]
+        reader = Mock(return_value=replace(
+            self.inventory, packages=(replace(self.packages[0], modules=()), self.packages[1]),
+        ))
+        stage_runner = Mock()
+        with self.assertRaisesRegex(UpgradeExecutionError, 'configured plugins changed'):
             run_combined_stage(self.install, self.plan, prepared, Path('/usr/bin/python3.12'),
                                systemd=systemd, stage_runner=stage_runner, inventory_reader=reader)
         stage_runner.assert_not_called()

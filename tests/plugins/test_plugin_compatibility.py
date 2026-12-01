@@ -80,6 +80,50 @@ class CompatibilityTests(unittest.TestCase):
         result = self.assess(python_version='3.15.0')
         self.assertEqual(result.status, 'blocked')
 
+    def test_python_metadata_combines_optional_release_and_file_fields(self):
+        for release, files, expected in (
+            ('>=3.12', [{'requires_python': None}], 'supports'),
+            (None, [{'requires_python': '>=3.12'}], 'supports'),
+            (None, [{'requires_python': None}], 'supports'),
+            ('>=3.13', [{'requires_python': '<3.13'}], 'blocks'),
+            ('>=3.12', [{'requires_python': 'unparseable'}], 'unknown'),
+            ({'unexpected': True}, [{'requires_python': '>=3.12'}], 'unknown'),
+            (None, [{'requires_python': '>=3.13'}, {'requires_python': None}], 'unknown'),
+        ):
+            with self.subTest(release=release, files=files):
+                metadata = {'info': {**META['info'], 'requires_python': release}}
+                result = self.assess(metadata=metadata, published_files=files)
+                evidence = [item for item in result.evidence if item.source == 'PyPI Requires-Python']
+                self.assertEqual(len(evidence), 1)
+                self.assertEqual(evidence[0].status, expected)
+        rejected = self.assess(metadata={'info': {**META['info'], 'requires_python': '>=3.13'}},
+                               published_files=[])
+        self.assertEqual(rejected.status, 'blocked')
+        missing = self.assess(metadata=None, published_files=[{'requires_python': None}])
+        self.assertEqual(next(e.status for e in missing.evidence if e.source == 'PyPI Requires-Python'), 'unknown')
+        unknown = self.assess(metadata={'info': {**META['info'], 'requires_python': None, 'requires_dist': None}})
+        self.assertEqual(next(e.status for e in unknown.evidence if e.source == 'PyPI Requires-Python'), 'unknown')
+
+    def test_python_potential_uses_reviewed_range_without_authorizing_actual_runtime(self):
+        for installed, release, files, expected in (
+            ('3.12.0', '>=3.13', [{'requires_python': '>=3.13'}], 'supported'),
+            ('3.14.0', '<3.14', [{'requires_python': '<3.14'}], 'supported'),
+            ('3.12.0', '>=3.15', [{'requires_python': '>=3.15'}], 'conflict'),
+            ('3.12.0', '>=3.13', [{'requires_python': '<3.13'}], 'conflict'),
+            ('3.12.0', '==3.13.99', [{'requires_python': '>=3.13.99'}], 'supported'),
+            ('3.12.0', '>=3.13.99,<3.13.100,!=3.13.99', [{'requires_python': '>=3.13'}], 'conflict'),
+            ('3.12.0', '>=3.12', [{'requires_python': 'invalid'}], 'warning'),
+        ):
+            with self.subTest(installed=installed, release=release):
+                metadata = {'info': {**META['info'], 'requires_python': release}}
+                result = self.assess(metadata=metadata, python_version=installed, published_files=files,
+                                     potential_python=True)
+                self.assertEqual(result.preliminary_status, expected)
+                self.assertNotEqual(result.status, 'compatible')
+                if expected == 'supported':
+                    actual = self.assess(metadata=metadata, python_version=installed, published_files=files)
+                    self.assertEqual(actual.status, 'blocked')
+
     def test_missing_metadata_is_uncertain(self):
         result = self.assess(metadata=None)
         self.assertEqual(result.status, 'uncertain')
@@ -88,7 +132,14 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_missing_netbox_declaration_is_uncertain(self):
         metadata = {'info': {**META['info'], 'requires_dist': ['requests>=2']}}
-        self.assertEqual(self.assess(metadata=metadata).status, 'uncertain')
+        result = self.assess(metadata=metadata)
+        self.assertEqual(result.status, 'uncertain')
+        self.assertEqual([e.detail for e in result.evidence if e.status == 'unknown'],
+                         ['No source establishes support for NetBox 4.5.1'])
+        declaration = CompatibilityDeclaration('https://example.com/matrix', '4.5.0', '4.6.x')
+        supported = self.assess(metadata=metadata, declaration=declaration)
+        self.assertEqual(supported.preliminary_status, 'supported')
+        self.assertFalse(any(e.status in ('warns', 'unknown') for e in supported.evidence))
 
     def test_catalog_mismatch_is_warning_not_block(self):
         catalog = CompatibilityDeclaration(source='https://netboxlabs.com/plugins/demo',
@@ -209,6 +260,25 @@ class CompatibilityTests(unittest.TestCase):
         with self.assertRaises(CompatibilityError):
             isolated_dependency_preflight(['demo==1.0\n--allow-external'], ['django==5.2'], '3.12')
 
+    def test_bare_local_requirements_are_explicitly_opt_in_and_verified(self):
+        def run(command, **kwargs):
+            self.assertIn('django-auth-ldap[extra]', command)
+            Path(command[command.index('--report') + 1]).write_text(json.dumps({'install': [
+                {'metadata': {'name': 'Django', 'version': '5.2'}},
+                {'metadata': {'name': 'django-auth-ldap', 'version': '5.0'}}]}))
+            return subprocess.CompletedProcess(command, 0, '', '')
+        with self.assertRaises(CompatibilityError):
+            isolated_dependency_preflight(['django-auth-ldap[extra]'], ['django==5.2'], '3.12')
+        result = isolated_dependency_preflight(['django-auth-ldap[extra]'], ['django==5.2'],
+                                               '3.12', runner=run, allow_unpinned=True)
+        self.assertEqual(result.status, 'passed')
+        self.assertIn(('django-auth-ldap', '5.0'), result.packages)
+        for unsafe in ('-r file', 'foo @ https://example.org/p.whl', 'foo>=1', 'foo;python_version<"3.12"'):
+            with self.assertRaises(CompatibilityError):
+                isolated_dependency_preflight([unsafe], ['django==5.2'], '3.12', allow_unpinned=True)
+        with self.assertRaises(CompatibilityError):
+            isolated_dependency_preflight(['django-auth-ldap'], ['Django'], '3.12', allow_unpinned=True)
+
     def test_preflight_timeout_is_unknown(self):
         def run(*args, **kwargs):
             raise subprocess.TimeoutExpired('pip', 120)
@@ -255,11 +325,332 @@ class OrchestrationTests(unittest.TestCase):
 
         def opener(request, timeout):
             requested.append(request.full_url)
-            return FakeResponse(b'| Plugin version | Min NetBox | Max NetBox |\n|2.0.0|4.5.0|4.6.x|')
+            if request.full_url.endswith('/COMPATIBILITY.md'):
+                return FakeResponse(b'| Plugin version | Min NetBox | Max NetBox |\n|2.0.0|4.5.0|4.6.x|')
+            return FakeResponse(b'')
 
         declaration = fetch_release_declaration(self.metadata(), '2.0.0', opener=opener)
         self.assertEqual(declaration.max_netbox, '4.6.x')
-        self.assertEqual(requested, ['https://raw.githubusercontent.com/example/netbox-plugin-demo/v2.0.0/COMPATIBILITY.md'])
+        self.assertEqual(requested, [
+            'https://raw.githubusercontent.com/example/netbox-plugin-demo/v2.0.0/COMPATIBILITY.md',
+            'https://raw.githubusercontent.com/example/netbox-plugin-demo/v2.0.0/netbox_plugin_demo/__init__.py',
+            'https://raw.githubusercontent.com/example/netbox-plugin-demo/2.0.0/netbox_plugin_demo/__init__.py',
+        ])
+
+    def test_reorder_rack_release_matrix_and_runtime_gate(self):
+        from netbox_ops.plugin_compatibility import fetch_release_declaration
+
+        # Minimal fixtures checked against the publisher's exact release tags.
+        # v1.1.4 has no recognized exact-release matrix row or runtime limits.
+        # v1.1.5 declares only a runtime minimum; its tested maximum is advisory.
+        for version in ('1.1.4', '1.1.5'):
+            with self.subTest(version=version):
+                metadata = {'info': {'name': 'netbox-reorder-rack', 'version': version,
+                                     'requires_python': '>=3.12', 'requires_dist': None,
+                                     'project_urls': {'Homepage':
+                                                      'https://github.com/netbox-community/netbox-reorder-rack'}}}
+                matrix = ('| Release | Minimum NetBox Version | Maximum NetBox Version |\n'
+                          '| 1.1.5 | 4.7.0 | 4.7.x |\n'
+                          '| 1.1.4 | 4.3.0 | 4.5.x |') if version == '1.1.5' else ''
+                source = ('from netbox.plugins import PluginConfig\n'
+                          'class RackConfig(PluginConfig):\n'
+                          '    name = "netbox_reorder_rack"\n'
+                          f'    version = "{version}"\n'
+                          + ('    min_version = "4.7.0"\n' if version == '1.1.5' else '')
+                          + 'config = RackConfig\n')
+
+                def opener(request, timeout):
+                    return FakeResponse((matrix if request.full_url.endswith('.md') else source).encode())
+
+                declaration = fetch_release_declaration(metadata, version, opener=opener)
+                result = assess_compatibility('netbox-reorder-rack', version, '4.4.9', '3.12.3',
+                                              metadata, declaration=declaration)
+                if version == '1.1.4':
+                    self.assertIsNone(declaration)
+                    self.assertEqual(result.preliminary_status, 'warning')
+                else:
+                    self.assertEqual(declaration.min_netbox, '4.7.0')
+                    self.assertEqual(declaration.max_netbox, '4.7.x')
+                    self.assertTrue(declaration.runtime_gate.enforced)
+                    self.assertIsNone(declaration.runtime_gate.max_netbox)
+                    self.assertEqual(result.preliminary_status, 'conflict')
+                    self.assertTrue(any(e.status == 'blocks' and '4.7.0' in e.detail for e in result.evidence))
+                    result = assess_compatibility('netbox-reorder-rack', version, '4.7.1', '3.12.3',
+                                                  metadata, declaration=declaration)
+                    self.assertEqual(result.preliminary_status, 'supported')
+                    self.assertEqual(result.status, 'uncertain')  # still needs core resolver
+                    newer = assess_compatibility('netbox-reorder-rack', version, '4.8.0', '3.12.3',
+                                                 metadata, declaration=declaration)
+                    self.assertEqual(newer.preliminary_status, 'warning')
+                    self.assertFalse(any(e.status == 'blocks' for e in newer.evidence))
+
+    def test_published_artifact_fallback_requires_matching_verified_gates(self):
+        import hashlib
+        import tarfile
+        import zipfile
+        from netbox_ops.plugin_compatibility import fetch_release_declaration
+
+        module, version = 'netbox_reorder_rack', '1.1.5'
+        prefix = f'{module}-{version}'
+        source = ('from netbox.plugins import PluginConfig\n'
+                  'class RackConfig(PluginConfig):\n'
+                  f'    name = "{module}"\n'
+                  f'    version = "{version}"\n'
+                  '    min_version = "4.7.0"\n'
+                  'config = RackConfig\n').encode()
+        wheel = io.BytesIO()
+        with zipfile.ZipFile(wheel, 'w') as archive:
+            archive.writestr(module + '/__init__.py', source)
+        def sdist(content):
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode='w:gz') as archive:
+                item = tarfile.TarInfo(prefix + '/' + module + '/__init__.py')
+                item.size = len(content)
+                archive.addfile(item, io.BytesIO(content))
+            return data.getvalue()
+
+        for case in ('matching', 'different', 'bad-digest', 'untrusted-url', 'malformed', 'oversized'):
+            with self.subTest(case=case):
+                files = []
+                payloads = {}
+                for name, kind, data in (
+                    (prefix + '-py3-none-any.whl', 'bdist_wheel', wheel.getvalue()),
+                    (prefix + '.tar.gz', 'sdist',
+                     sdist(source.replace(b'4.7.0', b'4.6.0') if case == 'different' else source)),
+                ):
+                    url = 'https://files.pythonhosted.org/packages/ab/cd/123/' + name
+                    if case == 'untrusted-url':
+                        url = url.replace('files.pythonhosted.org', 'example.org')
+                    if case == 'malformed':
+                        data = b'not an archive'
+                    if case == 'oversized':
+                        data = b'x' * (2 * 1024 * 1024 + 1)
+                    payloads[url] = data
+                    files.append(dict(filename=name, packagetype=kind, url=url, size=len(data),
+                                      digests={'sha256': '0' * 64 if case == 'bad-digest'
+                                               else hashlib.sha256(data).hexdigest()}))
+                metadata = {'info': {'name': module, 'version': version,
+                                     'home_page': 'https://example.invalid/netbox-reorder-rack/',
+                                     'project_urls': {'Bug Tracker':
+                                                      'https://github.com/minitriga/netbox-reorder-rack/issues'}},
+                            'urls': files}
+                calls = []
+                def opener(request, timeout):
+                    calls.append(request.full_url)
+                    return FakeResponse(payloads[request.full_url])
+                gate = fetch_release_declaration(metadata, version, opener=opener)
+                if case == 'matching':
+                    self.assertTrue(gate.enforced)
+                    self.assertEqual(gate.min_netbox, '4.7.0')
+                    self.assertEqual(len(calls), 2)
+                    result = assess_compatibility(module, version, '4.4.10', '3.12.3',
+                                                  metadata, declaration=gate)
+                    self.assertEqual(result.status, 'blocked')
+                else:
+                    self.assertIsNone(gate)
+                    if case in ('untrusted-url', 'oversized'):
+                        self.assertEqual(calls, [])
+
+    def test_dynamic_or_mismapped_plugin_config_is_not_enforced(self):
+        from netbox_ops.plugin_compatibility import parse_plugin_config
+
+        source = ('from netbox.plugins import PluginConfig\n'
+                  'class Config(PluginConfig):\n'
+                  '    name = "demo"\n'
+                  '    version = "2.0.0"\n'
+                  '    min_version = "4.7.0"\n'
+                  'config = Config\n')
+        for text in (source.replace('"4.7.0"', 'get_version()'),
+                     source.replace('"demo"', '"other"'),
+                     source.replace('"2.0.0"', '"1.0.0"'),
+                     source + 'Config.min_version = "4.0.0"\n',
+                     source + 'setattr(Config, "min_version", "4.0.0")\n',
+                     source.replace('config = Config', 'config = Other'),
+                     source + 'from other import Replacement as config\n',
+                     source + 'class Config: pass\n',
+                     source + 'globals().update(config=Other)\n',
+                     source.replace('config = Config', 'config = alias = Config'),
+                     source.replace('config = Config', 'config = Config\nmutate(Config)'),
+                     source.replace('    name = "demo"', '    name = "demo"\n    other = mutate()')):
+            self.assertIsNone(parse_plugin_config(text, 'demo', '2.0.0', 'https://example.com/tag'))
+        self.assertIsNotNone(parse_plugin_config(source, 'demo', '2.0.0', 'https://example.com/tag'))
+
+    def test_readme_fallback_and_ambiguous_repository(self):
+        from netbox_ops.plugin_compatibility import fetch_release_declaration
+
+        metadata = self.metadata()
+        calls = []
+        def opener(request, timeout):
+            calls.append(request.full_url)
+            if request.full_url.endswith('/README.md'):
+                return FakeResponse(b'|Release|Minimum NetBox Version|Maximum NetBox Version|\n|2.0.0|4.5.0|4.6.x|')
+            return FakeResponse(b'')
+        declaration = fetch_release_declaration(metadata, '2.0.0', opener=opener)
+        self.assertTrue(declaration.source.endswith('/v2.0.0/README.md'))
+        self.assertTrue(calls[-1].endswith('/v2.0.0/README.md'))
+        self.assertTrue(any('/HEAD/COMPATIBILITY.md' in url for url in calls))
+        self.assertFalse(any('/HEAD/README.md' in url for url in calls))
+        calls.clear()
+        metadata['info']['project_urls']['Homepage'] = 'https://github.com/other/other'
+        self.assertIsNone(fetch_release_declaration(metadata, '2.0.0', opener=opener))
+        self.assertEqual(calls, [])
+
+    def test_default_branch_exact_matrix_and_runtime_gate_priority(self):
+        from netbox_ops.plugin_compatibility import fetch_release_declaration
+
+        metadata = self.metadata()
+        metadata['info']['requires_dist'] = None
+        matrix = b'|Release|Minimum NetBox Version|Maximum NetBox Version|\n|2.0.0|4.5.0|4.6.x|'
+        source = ('from netbox.plugins import PluginConfig\n'
+                  'class Config(PluginConfig):\n'
+                  '    name = "netbox_plugin_demo"\n'
+                  '    version = "2.0.0"\n'
+                  '    min_version = "4.6.0"\n'
+                  'config = Config\n').encode()
+        calls = []
+        def opener(request, timeout):
+            url = request.full_url
+            calls.append(url)
+            if url.endswith('/HEAD/COMPATIBILITY.md'):
+                return FakeResponse(matrix)
+            if url.endswith('/v2.0.0/netbox_plugin_demo/__init__.py'):
+                return FakeResponse(source)
+            return FakeResponse(b'')
+        declaration = fetch_release_declaration(metadata, '2.0.0', opener=opener, preliminary=True)
+        self.assertTrue(declaration.source.endswith('/HEAD/COMPATIBILITY.md'))
+        self.assertTrue(declaration.runtime_gate.enforced)
+        self.assertEqual([url.split('/netbox-plugin-demo/')[1] for url in calls], [
+            'v2.0.0/COMPATIBILITY.md', '2.0.0/COMPATIBILITY.md', 'HEAD/COMPATIBILITY.md',
+            'v2.0.0/netbox_plugin_demo/__init__.py',
+        ])
+        result = assess_compatibility('netbox-plugin-demo', '2.0.0', '4.5.1', '3.12.3',
+                                      metadata, declaration=declaration)
+        self.assertEqual(result.preliminary_status, 'conflict')
+
+    def test_preliminary_skips_artifact_only_when_evidence_is_sufficient(self):
+        from unittest.mock import patch
+        from netbox_ops.plugin_compatibility import fetch_release_declaration
+
+        metadata = self.metadata()
+        with patch('netbox_ops.plugin_compatibility._distribution_gate') as artifact:
+            artifact.return_value = None
+            fetch_release_declaration(metadata, '2.0.0', opener=lambda *_a, **_kw: FakeResponse(b''),
+                                      preliminary=True)
+            artifact.assert_not_called()
+            fetch_release_declaration(metadata, '2.0.0', opener=lambda *_a, **_kw: FakeResponse(b''))
+            artifact.assert_called_once()
+            artifact.reset_mock()
+            metadata['info']['requires_dist'] = None
+            fetch_release_declaration(metadata, '2.0.0', opener=lambda *_a, **_kw: FakeResponse(b''),
+                                      preliminary=True)
+            artifact.assert_called_once()
+
+    def test_legacy_homepage_resolves_only_verified_github_transfer(self):
+        from urllib.error import HTTPError
+        from netbox_ops.plugin_compatibility import fetch_release_declaration
+
+        metadata = {'info': {'name': 'netbox-reorder-rack', 'version': '1.1.4',
+                             'home_page': 'https://github.com/minitriga/netbox-reorder-rack/',
+                             'project_urls': {'Bug Tracker': 'https://github.com/minitriga/netbox-reorder-rack/issues'}}}
+        original = 'https://api.github.com/repos/minitriga/netbox-reorder-rack'
+        transferred = 'https://api.github.com/repositories/123'
+        canonical = 'https://github.com/netbox-community/netbox-reorder-rack'
+        matrix = b'|Release|Minimum NetBox Version|Maximum NetBox Version|\n|1.1.4|4.3.0|4.5.x|'
+        for destination, identity in ((transferred, 123), (transferred, 456),
+                                      ('https://example.invalid/repositories/123', 123)):
+            calls = []
+            def opener(request, timeout):
+                url = request.full_url
+                calls.append(url)
+                if url == original:
+                    raise HTTPError(url, 301, 'moved', {'Location': destination}, None)
+                if url == transferred:
+                    return FakeResponse(json.dumps({'id': identity, 'private': False, 'html_url': canonical,
+                                                    'full_name': 'netbox-community/netbox-reorder-rack'}).encode())
+                if url.endswith('/HEAD/COMPATIBILITY.md'):
+                    return FakeResponse(matrix)
+                return FakeResponse(b'')
+            result = fetch_release_declaration(metadata, '1.1.4', opener=opener, preliminary=True)
+            if destination == transferred and identity == 123:
+                self.assertEqual(result.min_netbox, '4.3.0')
+                self.assertEqual(result.max_netbox, '4.5.x')
+                self.assertIn('/netbox-community/netbox-reorder-rack/HEAD/', result.source)
+                # The PyPI API may also publish the same homepage in project_urls.
+                duplicated = {'info': {**metadata['info'], 'project_urls': {
+                    **metadata['info']['project_urls'], 'Homepage': metadata['info']['home_page']}}}
+                calls.clear()
+                self.assertEqual(fetch_release_declaration(duplicated, '1.1.4', opener=opener,
+                                                           preliminary=True), result)
+                self.assertEqual(calls[:2], [original, transferred])
+            else:
+                self.assertIsNone(result)
+                self.assertEqual(calls, [original, transferred] if destination == transferred else [original])
+
+    def test_stale_legacy_fork_uses_only_api_verified_upstream(self):
+        from netbox_ops.plugin_compatibility import fetch_release_declaration
+
+        metadata = {'info': {'name': 'netbox-reorder-rack', 'version': '1.1.4',
+                             'home_page': 'https://github.com/minitriga/netbox-reorder-rack/',
+                             'project_urls': {'Homepage': 'https://github.com/minitriga/netbox-reorder-rack/'}}}
+        fork = {'id': 11, 'private': False, 'fork': True,
+                'html_url': 'https://github.com/minitriga/netbox-reorder-rack',
+                'full_name': 'minitriga/netbox-reorder-rack'}
+        source = {'id': 22, 'private': False, 'fork': False,
+                  'html_url': 'https://github.com/netbox-community/netbox-reorder-rack',
+                  'full_name': 'netbox-community/netbox-reorder-rack'}
+        matrix = b'|Release|Minimum NetBox Version|Maximum NetBox Version|\n|1.1.4|4.3.0|4.5.x|'
+        for case in ('verified', 'fork-has-evidence', 'different-parent', 'private-source'):
+            with self.subTest(case=case):
+                result = {**fork, 'parent': dict(source), 'source': dict(source)}
+                if case == 'different-parent':
+                    result['parent']['id'] = 33
+                if case == 'private-source':
+                    result['source']['private'] = True
+                calls = []
+                def opener(request, timeout):
+                    url = request.full_url
+                    calls.append(url)
+                    if url.startswith('https://api.github.com/'):
+                        return FakeResponse(json.dumps(result).encode())
+                    if ('/netbox-community/' in url and url.endswith('/HEAD/COMPATIBILITY.md')
+                            or case == 'fork-has-evidence' and '/minitriga/' in url
+                            and url.endswith('/v1.1.4/COMPATIBILITY.md')):
+                        return FakeResponse(matrix)
+                    return FakeResponse(b'')
+                declaration = fetch_release_declaration(metadata, '1.1.4', opener=opener, preliminary=True)
+                if case == 'verified':
+                    self.assertIn('/netbox-community/', declaration.source)
+                elif case == 'fork-has-evidence':
+                    self.assertIn('/minitriga/', declaration.source)
+                    self.assertFalse(any('/netbox-community/' in url for url in calls))
+                else:
+                    self.assertIsNone(declaration)
+                    self.assertFalse(any('/netbox-community/' in url for url in calls))
+
+    def test_default_branch_matrix_rejects_ambiguous_or_other_release(self):
+        from netbox_ops.plugin_compatibility import fetch_release_declaration
+
+        metadata = self.metadata()
+        metadata['info']['requires_dist'] = None
+        for matrix in (
+            b'|Release|Minimum NetBox Version|Maximum NetBox Version|\n|2.1.0|4.5.0|4.6.x|',
+            b'|Release|Minimum NetBox Version|Maximum NetBox Version|\n|2.0.0|4.5.0|',
+            b'|Release|Minimum NetBox Version|Maximum NetBox Version|\n|2.0.0|4.5.0|4.6.x|\n|2.0.0|4.6.0|4.7.x|',
+        ):
+            def opener(request, timeout):
+                return FakeResponse(matrix if request.full_url.endswith('/HEAD/COMPATIBILITY.md') else b'')
+            self.assertIsNone(fetch_release_declaration(metadata, '2.0.0', opener=opener, preliminary=True))
+
+    def test_release_response_redirect_and_oversize_rejected(self):
+        from netbox_ops.plugin_compatibility import fetch_release_declaration
+
+        class Redirected(FakeResponse):
+            def geturl(self):
+                return 'https://raw.githubusercontent.com/example/netbox-plugin-demo/main/README.md'
+
+        for opener in (lambda *a, **kw: Redirected(b'|Release|Minimum NetBox Version|\n|2.0.0|4.5.0|'),
+                       lambda *a, **kw: FakeResponse(b'x' * (128 * 1024 + 1))):
+            self.assertIsNone(fetch_release_declaration(self.metadata(), '2.0.0', opener=opener))
 
     def test_no_untrusted_project_url_fetch(self):
         from netbox_ops.plugin_compatibility import fetch_release_declaration

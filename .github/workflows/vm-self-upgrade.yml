@@ -1,16 +1,26 @@
 name: VM integration - netbox-ops self-upgrade
 
 on:
+  workflow_call:
+    inputs:
+      official_from:
+        type: string
+        required: false
+        default: ''
+      official_target:
+        type: string
+        required: false
+        default: ''
   # Verify the integrated revision after workflow or release-version changes.
   push:
-    branches: [dev]
+    branches: [main, dev]  # dev: temporary migration compatibility
     paths:
       - '.github/workflows/vm-self-upgrade.yml'
       - 'netbox_ops/__init__.py'
       - '.github/workflows/ci-scope.yml'
       - 'scripts/ci/test_scope.py'
   pull_request:
-    branches: [dev]
+    branches: [main, dev]  # dev: temporary migration compatibility
   workflow_dispatch:
     inputs:
       official_from:
@@ -23,7 +33,7 @@ on:
         required: false
 
 concurrency:
-  group: self_upgrade-vm-${{ github.ref }}
+  group: self_upgrade-vm-${{ github.ref }}-${{ github.workflow == 'Full regression' && 'full' || 'normal' }}
   cancel-in-progress: true
 
 permissions:

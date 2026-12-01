@@ -107,9 +107,98 @@ class PluginUpgradeTests(_PluginFixture):
             self.prepare(local=LOCAL + b'# changed\n')
 
     def test_core_dependency_cannot_be_selected(self):
+        # Even a configured module that maps to core must not bypass the core guard.
+        self.inventory = replace(self.inventory, enabled=self.inventory.enabled + ('django',))
         plan = self.build({'django': '5.2.7'})
         with self.assertRaisesRegex(UpgradeExecutionError, 'core dependencies'):
             self.prepare(plan)
+
+    def test_backend_rejects_plan_with_ineligible_selected_package(self):
+        inventory = replace(self.inventory, enabled=('other_plugin',))
+        forged = replace(self.plan, source=replace(self.plan.source, inventory=inventory))
+        with self.assertRaisesRegex(UpgradeExecutionError, 'configured plugins'):
+            self.prepare(forged)
+        with self.assertRaisesRegex(UpgradeExecutionError, 'configured plugins'):
+            validate_execution_approval(
+                forged, self.approval, operation='plugins',
+                inspector=Mock(return_value=self.installation), fresh_plan=forged)
+
+    def test_additional_local_pin_is_preserved(self):
+        raw = LOCAL + b'tomli-w==1.2.0\r\n'
+        inventory = replace(
+            self.inventory, requirements_hash=hashlib.sha256(raw).hexdigest(),
+            packages=self.packages + (InstalledPackage('tomli-w', '1.2.0', ('tomli_w',)),))
+        plan = replace(self.plan, source=replace(self.plan.source, inventory=inventory))
+        prepared = self.prepare(plan, local=raw)
+        self.assertIn(b'tomli-w==1.2.0\r\n', prepared.requirements)
+        self.assertIn('tomli-w==1.2.0', prepared.local_pins)
+        self.assertEqual(dict(prepared.expected)['tomli-w'], '1.2.0')
+
+    def test_identical_core_pin_is_retained_in_plugin_only_upgrade(self):
+        raw = LOCAL + b'dJango==5.2.6 # local reason\r\n'
+        inventory = replace(self.inventory, requirements_hash=hashlib.sha256(raw).hexdigest())
+        plan = replace(self.plan, source=replace(self.plan.source, inventory=inventory))
+        pins = self.prepare(plan, local=raw)
+        self.assertTrue(pins.requirements.endswith(b'dJango==5.2.6 # local reason\r\n'))
+        self.assertIn('dJango==5.2.6', pins.local_pins)
+        self.assertEqual(dict(pins.expected)['django'], '5.2.6')
+        self.assertEqual(pins.overlaps[0].status, 'redundant')
+
+    def test_conflicting_or_ambiguous_core_pin_never_prepares(self):
+        for pin, status in ((b'django==5.2.5', 'conflict'),):
+            with self.subTest(pin=pin):
+                raw = LOCAL + pin + b'\r\n'
+                inventory = replace(self.inventory, requirements_hash=hashlib.sha256(raw).hexdigest())
+                plan = replace(self.plan, source=replace(self.plan.source, inventory=inventory))
+                with self.assertRaisesRegex(UpgradeExecutionError, 'django: local .*core Django==5.2.6.*' + status):
+                    self.prepare(plan, local=raw)
+
+    def test_bare_and_extra_core_declarations_are_preserved_and_resolved(self):
+        for declaration in (b'django', b'django[extra]==5.2.6'):
+            with self.subTest(declaration=declaration):
+                raw = LOCAL + declaration + b' # local reason\r\n'
+                inventory = replace(self.inventory, requirements_hash=hashlib.sha256(raw).hexdigest())
+                plan = replace(self.plan, source=replace(self.plan.source, inventory=inventory))
+                pins = self.prepare(plan, local=raw)
+                self.assertTrue(pins.requirements.endswith(declaration + b' # local reason\r\n'))
+                self.assertIn(declaration.decode(), pins.local_pins)
+                self.assertEqual(pins.overlaps[0].status, 'review')
+                self.assertEqual(dict(pins.expected)['django'], '5.2.6')
+        inventory = replace(self.inventory, requirements_hash=hashlib.sha256(LOCAL).hexdigest())
+        plan = replace(self.plan, source=replace(self.plan.source, inventory=inventory))
+        with self.assertRaisesRegex(UpgradeExecutionError, 'overlap'):
+            self.prepare(plan, local=LOCAL, core=CORE + b'other-plugin==2.0.0\n')
+
+    def test_non_plugin_declarations_do_not_require_matching_installed_pins(self):
+        raw = LOCAL + b'django-auth-ldap[extra]  # keep bare\r\ntomli-w==1.2.0\r\n'
+        inventory = replace(self.inventory, requirements_hash=hashlib.sha256(raw).hexdigest(),
+                            packages=self.packages + (InstalledPackage('django-auth-ldap', '5.0.0', ()),
+                                                      InstalledPackage('tomli-w', '1.1.0', ())))
+        plan = replace(self.plan, source=replace(self.plan.source, inventory=inventory))
+        prepared = self.prepare(plan, local=raw)
+        self.assertTrue(prepared.requirements.endswith(raw[len(LOCAL):]))
+        self.assertIn('django-auth-ldap[extra]', prepared.local_pins)
+        self.assertIn('django-auth-ldap[extra]==5.0.0', prepared.preferred_local)
+        self.assertNotIn('django-auth-ldap', dict(prepared.expected))
+        self.assertEqual(dict(prepared.expected)['tomli-w'], '1.2.0')
+        from netbox_ops.plugin_upgrade import bind_reviewed_dependencies
+        with self.assertRaisesRegex(UpgradeExecutionError, 'approved full dependency report'):
+            bind_reviewed_dependencies(plan, 0, self.installation.commit, CORE, prepared)
+
+    def test_ldap_source_exception_requires_declared_ldap_and_known_version(self):
+        raw = LOCAL + b'django-auth-ldap  # preserve\r\n'
+        packages = self.packages + (InstalledPackage('django-auth-ldap', '5.4.0', ()),
+                                    InstalledPackage('python-ldap', '3.4.8', ()))
+        inventory = replace(self.inventory, requirements_hash=hashlib.sha256(raw).hexdigest(),
+                            packages=packages)
+        plan = replace(self.plan, source=replace(self.plan.source, inventory=inventory))
+        pins = self.prepare(plan, local=raw)
+        self.assertEqual(pins.ldap_source_pin, 'python-ldap==3.4.8')
+        self.assertTrue(pins.requirements.endswith(raw[len(LOCAL):]))
+        self.assertNotIn('python-ldap', dict(pins.expected))
+        unrelated = replace(inventory, requirements_hash=hashlib.sha256(LOCAL).hexdigest())
+        unrelated_plan = replace(plan, source=replace(plan.source, inventory=unrelated))
+        self.assertIsNone(self.prepare(unrelated_plan).ldap_source_pin)
 
     def test_core_versions_must_match_installed_release(self):
         with self.assertRaises(UpgradeExecutionError):
@@ -226,6 +315,15 @@ class PluginStageTests(_PluginFixture):
         final = replace(self.inventory, requirements_hash=hashlib.sha256(self.prepared.requirements).hexdigest(),
                         packages=(replace(self.packages[0], version='1.5.0'),
                                   replace(self.packages[1], version='9.0.0'), *self.packages[2:]))
+        self.inventory_reader.side_effect = [self.inventory, final]
+        with self.assertRaisesRegex(UpgradeExecutionError, 'differ from approved pins'):
+            self.run_stage()
+        self.assertEqual(self.runner.call_count, 2)
+
+    def test_changed_plugin_ownership_blocks_migrations(self):
+        final = replace(
+            self.inventory, requirements_hash=hashlib.sha256(self.prepared.requirements).hexdigest(),
+            packages=(replace(self.packages[0], version='1.5.0', modules=()), *self.packages[1:]))
         self.inventory_reader.side_effect = [self.inventory, final]
         with self.assertRaisesRegex(UpgradeExecutionError, 'differ from approved pins'):
             self.run_stage()

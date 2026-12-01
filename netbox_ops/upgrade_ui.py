@@ -9,7 +9,7 @@ from typing import Callable
 
 from .config import Configuration
 from .i18n import Translator
-from .plugin_inventory import PluginInventory, inventory_plugins, normalize_name
+from .plugin_inventory import PluginInventory, inventory_plugins, normalize_name, resolve_plugin_package
 from .plugin_compatibility import CompatibilityError, ReleaseChoice, discover_stable_releases, fetch_pypi_json
 from .upgrade_combined import probe_server_versions
 from .upgrade_discovery import GitNetBoxInstallation, inspect_git_installation
@@ -57,11 +57,15 @@ class UpgradeContext:
 
     @property
     def plugins(self) -> tuple[tuple[str, str | None], ...]:
-        """Only known configured or explicitly declared packages are offered."""
-        known = {normalize_name(p.name): p.version for p in self.inventory.packages}
-        names = set(dict(_configured_packages(self.inventory)))
-        names.update(normalize_name(p.name) for p in self.inventory.requirements)
-        return tuple(sorted((name, known[name]) for name in names if name in known))
+        """Only reliably mapped installed configured plugins are offered."""
+        return _configured_packages(self.inventory)
+
+    @property
+    def plugin_selection_incomplete(self) -> bool:
+        return self.inventory.enabled is None or any(
+            resolve_plugin_package(self.inventory.packages, module) is None
+            for module in self.inventory.enabled
+        )
 
     @property
     def targets(self) -> tuple[str, ...]:
@@ -85,7 +89,7 @@ def alternative_release_choices(context: UpgradeContext, package: str) -> tuple[
     """Published stable candidates, not a claim of NetBox compatibility."""
     name = normalize_name(package)
     if name not in dict(context.plugins):
-        raise UpgradeExecutionError('Select an installed configured or declared plugin')
+        raise UpgradeExecutionError('Select a reliably mapped installed configured plugin')
     try:
         listing = discover_stable_releases(name, fetch_pypi_json(name), context.installation.python_version)
     except (CompatibilityError, OSError, ValueError):
@@ -115,16 +119,20 @@ def make_plan(context: UpgradeContext, operation: str, target: str | None,
     if operation != 'plugins' and not target:
         raise UpgradeExecutionError('Select a target NetBox version')
     if operation != 'netbox' and not selected:
+        if not context.plugins:
+            raise UpgradeExecutionError('No reliably identified configured plugins; review PLUGINS and distribution metadata')
         raise UpgradeExecutionError('Select at least one plugin')
     if (operation == 'netbox' and selected) or (operation == 'plugins' and target):
         raise UpgradeExecutionError('Selection does not match the upgrade operation')
     if operation != 'plugins' and target is not None and target.removeprefix('v') == context.installation.version:
         raise UpgradeExecutionError('Select a newer NetBox release')
     if set(selected) - set(dict(context.plugins)):
-        raise UpgradeExecutionError('Select only installed configured or declared plugins')
+        raise UpgradeExecutionError('Select only reliably mapped installed configured plugins')
     plan = build_upgrade_plan(
         context.installation, context.inventory, target_netbox=target,
-        selected_plugins=selected, available_tags=context.tags,
+        # Plugin-only plans do not use the NetBox release catalogue. Match
+        # CLI preview and locked rebuild even when the TUI has discovered tags.
+        selected_plugins=selected, available_tags=() if operation == 'plugins' else context.tags,
         postgres_version=context.postgres, redis_version=context.redis,
     )
     return review_plan_dependencies(plan, context.cfg)
@@ -158,6 +166,18 @@ def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False) ->
                        status=t('upgrade_dependency_' + review.resolution.status)))
         if review.ltree != 'not-required':
             lines.append(t('upgrade_ltree_status', status=t('upgrade_ltree_' + review.ltree)))
+            if review.ltree_admin_port is not None:
+                lines.append(t('ut_ltree_review_from_plan'))
+            if details:
+                lines.extend(review.ltree_details)
+        for overlap in review.overlaps:
+            lines.append(t('upgrade_overlap_' + overlap.status, name=overlap.name,
+                           local=overlap.local_pin, core=overlap.core_pin))
+        for diagnostic in review.local_diagnostics:
+            lines.append(t('upgrade_local_diagnostic', name=diagnostic.name,
+                           declared=diagnostic.declaration, installed=diagnostic.installed or '?',
+                           stage=diagnostic.stage, reason=t('upgrade_local_' + diagnostic.reason),
+                           action=t('upgrade_local_action_' + diagnostic.action.replace('-', '_'))))
         for name, before, after in review.changes:
             lines.append(f'  {name}: {before or "-"} -> {after}')
         if details:
@@ -207,7 +227,12 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
         if args.action == 'pins':
             from .plugin_pin_ui import run_pin_cli
             return run_pin_cli(args, t)
+        if args.action == 'ltree':
+            from .upgrade_ltree import run_ltree_cli
+            return run_ltree_cli(args, cfg, t)
         context = discover_context(cfg, releases=args.action not in ('plugins', 'versions'))
+        if args.action in ('plugins', 'stack', 'versions', 'inspect') and context.plugin_selection_incomplete:
+            print(t('upgrade_plugin_selection_warning'), file=sys.stderr)
         if args.action == 'versions':
             choices = alternative_release_choices(context, args.package)
             print(t('upgrade_alternative_hint'))
