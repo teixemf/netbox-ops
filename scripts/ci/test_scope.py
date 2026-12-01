@@ -47,7 +47,7 @@ NETBOX_UPGRADE_PATHS = frozenset(f'netbox_ops/{name}.py' for name in NETBOX_UPGR
 
 
 def file_scope(path: str) -> frozenset[str]:
-    if path in {'README.md', 'CONTRIBUTING.md'} or (
+    if path in {'AGENTS.md', 'README.md', 'CONTRIBUTING.md'} or (
         path.endswith('.md') and path.startswith(('docs/', 'tests/', '.github/'))
     ):
         return frozenset()
