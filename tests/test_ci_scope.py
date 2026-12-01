@@ -55,29 +55,46 @@ class TestScope(unittest.TestCase):
                          {'unit', 'self_upgrade'})
         self.assertEqual(scope.select(['scripts/ci/netbox-vm-host.sh']), scope.VMS | {'unit'})
 
-    def test_release_and_main_events_are_full(self):
+    def test_release_and_non_integration_events_are_full(self):
         for event, payload, ref in (
-            ('workflow_dispatch', {}, 'refs/heads/dev'),
+            ('workflow_dispatch', {}, 'refs/heads/main'),
             ('workflow_call', {}, 'refs/heads/main'),
-            ('push', {}, 'refs/heads/main'),
-            ('pull_request', {'pull_request': {'base': {'ref': 'main'}}}, ''),
+            ('schedule', {}, 'refs/heads/main'),
+            ('push', {}, 'refs/heads/feature/example'),
+            ('push', {}, 'refs/tags/v0.6.1'),
+            ('pull_request', {'pull_request': {'base': {'ref': 'feature/example'}}}, ''),
         ):
             with self.subTest(event=event):
                 self.assertEqual(scope.event_scope(event, payload, ref), scope.ALL)
 
-    def test_dev_pr_and_push_use_actual_base(self):
-        with patch.object(scope, 'changed_paths', return_value=['README.md']) as diff:
-            self.assertEqual(scope.event_scope('pull_request', {
-                'pull_request': {'base': {'ref': 'dev', 'sha': 'a' * 40}},
-            }, ''), set())
-            diff.assert_called_once_with('a' * 40)
-            self.assertEqual(scope.event_scope('push', {'before': 'b' * 40}, 'refs/heads/dev'), set())
-            diff.assert_called_with('b' * 40)
+    def test_integration_pr_and_push_use_actual_base(self):
+        # dev is supported temporarily during the GitHub Flow migration.
+        for branch in ('main', 'dev'):
+            with self.subTest(branch=branch), patch.object(
+                scope, 'changed_paths', return_value=['README.md']
+            ) as diff:
+                self.assertEqual(scope.event_scope('pull_request', {
+                    'pull_request': {'base': {'ref': branch, 'sha': 'a' * 40}},
+                }, ''), set())
+                diff.assert_called_once_with('a' * 40)
+                self.assertEqual(scope.event_scope('push', {'before': 'b' * 40},
+                                                   f'refs/heads/{branch}'), set())
+                diff.assert_called_with('b' * 40)
+
+    def test_main_migration_changes_keep_full_scope(self):
+        for event, payload, ref in (
+            ('pull_request', {'pull_request': {'base': {'ref': 'main', 'sha': 'a' * 40}}}, ''),
+            ('push', {'before': 'b' * 40}, 'refs/heads/main'),
+        ):
+            with self.subTest(event=event), patch.object(
+                scope, 'changed_paths', return_value=['README.md', 'scripts/ci/test_scope.py']
+            ):
+                self.assertEqual(scope.event_scope(event, payload, ref), scope.ALL)
 
     def test_unavailable_diff_runs_all_suites(self):
         with tempfile.TemporaryDirectory() as temp:
             event = Path(temp) / 'event.json'
-            event.write_text('{"pull_request":{"base":{"ref":"dev","sha":"invalid"}}}',
+            event.write_text('{"pull_request":{"base":{"ref":"main","sha":"invalid"}}}',
                              encoding='utf-8')
             output = Path(temp) / 'output'
             with patch.dict(os.environ, {

@@ -27,10 +27,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Check out integration scripts from dev
+      - name: Check out the selected main revision
         uses: actions/checkout@v5
         with:
-          ref: dev
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Require an unused baseline version
@@ -87,13 +87,13 @@ jobs:
           echo "SHA256: $(cut -d' ' -f1 SHA256SUMS.txt)" >> "$GITHUB_STEP_SUMMARY"
 
   validate-source:
-    if: github.ref == 'refs/heads/dev' && inputs.baseline == '4.4.9'
+    if: github.ref == 'refs/heads/main' && inputs.baseline == '4.4.9'
     uses: ./.github/workflows/vm-netbox-source-baseline.yml
 
   publish-source:
     name: Publish validated 4.4.9 test-only baseline
     needs: validate-source
-    if: github.ref == 'refs/heads/dev' && inputs.baseline == '4.4.9' && inputs.publish_source
+    if: github.ref == 'refs/heads/main' && inputs.baseline == '4.4.9' && inputs.publish_source
     runs-on: ubuntu-24.04
     permissions:
       contents: write

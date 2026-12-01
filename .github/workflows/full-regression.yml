@@ -1,7 +1,7 @@
 name: Full regression
 
-# Scheduled runs use the default branch (main). Select dev manually to test
-# the ongoing development revision without changing its normal PR checks.
+# Scheduled runs use the default integration branch (main). Manual runs
+# provide additional evidence without changing normal PR checks.
 on:
   workflow_dispatch:
   schedule:

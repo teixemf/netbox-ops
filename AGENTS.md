@@ -2,7 +2,7 @@
 
 ## Development
 
-- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for branch, PR and testing conventions. Verify the branch, base commit and worktree before editing. Base normal changes on `dev` and use short-lived branches for PRs.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for branch, PR and testing conventions. Verify the branch, base commit and worktree before editing. Base normal changes on `main` and use short-lived branches for PRs once the GitHub Flow migration described in CONTRIBUTING.md is integrated into `main`.
 - Keep changes focused, preserve existing work and reuse project patterns. Write documentation and PR text in English. Keep EN and PT-PT application messages aligned and consult the [TUI conventions](docs/TUI_UX.md) for terminal UI changes.
 - Start with the affected files and their direct callers or tests. Read linked documents as needed for the task and inspect relevant sections of long files.
 

@@ -4,11 +4,11 @@ The **Full regression** workflow reuses the standard tests (Python matrix, lint,
 
 ## Run manually
 
-After the workflow reaches the default branch, open Actions > Full regression > Run workflow. Select the desired branch (dev for development, main for stable). The called workflows use the selected revision. The existing scope selector returns all suites for manual and scheduled events, not reduced PR coverage. Inspect all jobs and record the tested commit.
+After the workflow reaches the default branch, open Actions > Full regression > Run workflow. Select `main` for the integrated development revision. The called workflows use the selected revision. The existing scope selector returns all suites for manual and scheduled events, not reduced PR coverage. Inspect all jobs and record the tested commit.
 
 ## Schedule
 
-The initial schedule is Sunday at 03:37 UTC, weekly, on the default branch (main), not dev. GitHub schedules are best effort and may be delayed or disabled for inactive public repositories. A passing scheduled run on main does not validate dev or a later release candidate. Use manual dispatch for dev and retain the exact-revision release gates in RELEASING.md.
+The initial schedule is Sunday at 03:37 UTC, weekly, on the default branch (`main`). GitHub schedules are best effort and may be delayed or disabled for inactive public repositories. A passing scheduled run validates only its tested revision, not a later release candidate. Use manual dispatch when additional evidence is needed and retain the exact-revision release gates in RELEASING.md.
 
 The five upgrade VM scenarios alone used about 65 minutes of aggregate VM time in PR #160 (https://github.com/teixemf/netbox-ops/actions/runs/45634453006), excluding setup and other jobs. Start weekly rather than nightly; review runner usage, failure history and overlap after representative runs. The full regression workflow is not triggered by every PR. Its concurrency group is separate from regular VM checks so a scheduled run cannot cancel an existing release validation.
 
@@ -22,4 +22,4 @@ The source fixture is NetBox 4.4.9 with the pinned cross-minor plugin and LDAP d
 
 Use **Validate NetBox 4.4.9 source baseline** to compare fresh and pre-migrated source fixtures. It builds a temporary artifact, verifies its checksum and runs both real upgrades. The existing 4.7.3 release baseline remains unchanged.
 
-After the validation PR is integrated into dev, manually select dev and 4.4.9 in **Publish reusable NetBox VM baseline**. Publication requires the explicit `publish_source` option and both verification jobs to pass. This publishes only the versioned CI image, not a netbox-ops release; it never overwrites an existing version. The regular cross-minor job uses the published `netbox-ubuntu2404-netbox449-schema-v1` release, verifies its checksum and upgrades from 4.4.9 to 4.7.3. Other scenarios retain the 4.7.3 baseline. Full regression adds `cross-minor-fresh`, which retains the original fresh 4.4.10 source installation from the 4.7.3 baseline. Both cross-minor jobs execute the same upgrade assertions.
+After the validation PR is integrated into `main`, manually select `main` and 4.4.9 in **Publish reusable NetBox VM baseline**. Publication requires the explicit `publish_source` option and both verification jobs to pass. This publishes only the versioned CI image, not a netbox-ops release; it never overwrites an existing version. The regular cross-minor job uses the published `netbox-ubuntu2404-netbox449-schema-v1` release, verifies its checksum and upgrades from 4.4.9 to 4.7.3. Other scenarios retain the 4.7.3 baseline. Full regression adds `cross-minor-fresh`, which retains the original fresh 4.4.10 source installation from the 4.7.3 baseline. Both cross-minor jobs execute the same upgrade assertions.

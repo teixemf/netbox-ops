@@ -41,12 +41,12 @@ Before rebuilding an existing environment, `upgrade.sh` checks that the chosen i
 
 ## Getting started
 
-Download `netbox-ops-v0.6.1.tar.gz` and its matching `.sha256` asset from the official GitHub Release. Verify the checksum and inspect the archive before installing it on the NetBox server. Stop if verification fails. The archive contains a top-level `netbox-ops/` directory:
+Download the versioned `netbox-ops-vX.Y.Z.tar.gz` and its matching `.sha256` asset from the [latest published stable GitHub Release](https://github.com/teixemf/netbox-ops/releases/latest) (or the specific supported release you intend to install). The default branch may contain unreleased changes; do not install a branch snapshot or a CI baseline as a stable release. Replace `vX.Y.Z` below with the actual downloaded release tag. Verify the checksum and inspect the archive before installing it on the NetBox server. Stop if verification fails. The archive contains a top-level `netbox-ops/` directory:
 
 ```bash
-sha256sum -c netbox-ops-v0.6.1.tar.gz.sha256
-tar -tzf netbox-ops-v0.6.1.tar.gz
-sudo tar -xzf netbox-ops-v0.6.1.tar.gz -C /opt
+sha256sum -c netbox-ops-vX.Y.Z.tar.gz.sha256
+tar -tzf netbox-ops-vX.Y.Z.tar.gz
+sudo tar -xzf netbox-ops-vX.Y.Z.tar.gz -C /opt
 sudo /opt/netbox-ops/install.sh
 sudo netbox-ops
 ```
@@ -82,6 +82,8 @@ Run `sudo /opt/netbox-ops/uninstall.sh` from an interactive terminal. Exit other
 ## Project status
 
 **Current version: 0.6.1 — early development.**
+
+This is the version of the checked-out source, not a guarantee of publication. See the [latest published release](https://github.com/teixemf/netbox-ops/releases/latest) and its version-specific documentation for the stable distribution.
 
 CI includes real PostgreSQL backup and restore integration tests on Ubuntu 22.04 and Rocky Linux 9, plus disposable Ubuntu 24.04 VM suites for NetBox services, database and media restores, NetBox and plugin upgrades, and netbox-ops self-upgrade. Restore coverage includes combined and selective restores, corrupt archive rejection and rollback after an injected failure. Self-upgrade coverage uses unpublished candidate archives and controlled failure scenarios; testing two published releases is tracked in #132. PostgreSQL integration on Rocky Linux does not establish full upgrade support on that distribution.
 

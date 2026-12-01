@@ -324,7 +324,7 @@ expected NetBox status and RQ workers; the failure scenario instead requires
 stopped writers, a pending marker and a recovery diagnostic. Failure injection
 is confined to the test process; no production failure switch exists.
 
-The workflow runs on relevant pull requests to `dev`, on pushes to `dev`
+The workflow runs on relevant pull requests to `main`, on pushes to `main`
 that change its definition, the package version or the CI routing policy,
 or through manual dispatch
 once the workflow exists on the default branch.

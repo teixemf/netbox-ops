@@ -1,6 +1,6 @@
 # Release Policy
 
-netbox-ops uses a lightweight release process: develop on `dev`, publish stable versions from `main`.
+netbox-ops uses GitHub Flow: integrate changes through PRs to `main` and publish stable versions explicitly from that branch. The integrated source may be ahead of the latest published release. During the one-time migration, do not publish before the history-preserving integration of `dev` into `main` is complete.
 
 ## Versioning
 
@@ -10,18 +10,16 @@ Use Semantic Versioning (`MAJOR.MINOR.PATCH`) and tags such as `v0.5.0`.
 - **MINOR**: new features; during `0.x`, also use a minor bump for breaking changes and explain them.
 - **MAJOR**: breaking changes after reaching `1.0`.
 
-The tag, `netbox_ops/__init__.py` version, and release notes must agree.
+The tag, `netbox_ops/__init__.py` version, README source-version marker, and release notes must agree. The latest published stable release remains the distribution reference until a new release is explicitly published.
 
 ## Publish a release
 
-1. Make sure the intended changes are in `dev`, all release blockers are resolved, and CI passes.
-2. Update `netbox_ops/__init__.py`, current-version documentation, and `CHANGELOG.md` in a PR to `dev`.
-3. Verify both upgrade VM suites on the exact integrated `dev` revision. A push that changes either VM workflow definition, the package version or the CI routing policy triggers the corresponding suite on `dev`; version and routing policy changes trigger both. For other revisions, use manual dispatch when the workflow exists on the default branch. Record the run links and commit. Do not proceed on failed or missing evidence.
-4. Open a PR from `dev` to `main`. Review the changes and merge using **Merge Commit**.
-5. Open **Actions → Build Release → Run workflow**, select `main`, and enter the planned stable tag (for example, `v0.6.0`). Leave **Publish after validation** unchecked to build and inspect a candidate without publishing.
-6. Before publication, manually run **VM E2E - NetBox upgrades** and **VM integration - netbox-ops self-upgrade** on the exact final candidate revision on `main`. Verify all jobs passed, including controlled failures and recovery. These are operator release gates; a passing Build Release workflow alone does not prove they ran. Record the commit and run links. If code changes, repeat the required validations.
-7. When ready to publish, run **Build Release** again on `main` with **Publish after validation** checked. The required CI tests and candidate validation must pass on the selected commit first. The publication job uses the artifacts from that run, creates the annotated tag and a draft GitHub Release, uploads the archive, SHA-256 and compatibility manifest, verifies their digests, and publishes the draft. The generated release notes become the release description.
-8. Check the workflow result and the published release. Published release-pair testing is tracked in #132.
+1. Make sure the intended changes are integrated into `main`, all release blockers are resolved, and applicable PR and integrated CI passes. Freeze integration while validating and publishing the release candidate.
+2. Update `netbox_ops/__init__.py`, current-version documentation, and `CHANGELOG.md` in a PR to `main` if needed. Record the exact integrated candidate commit. The upgrade VM suites also run on integrated pushes that change their definitions, the package version or CI routing policy; version and routing policy changes trigger both.
+3. Open **Actions → Build Release → Run workflow**, select `main`, and enter the planned stable tag (for example, `v0.6.0`). Leave **Publish after validation** unchecked to build and inspect a candidate without publishing.
+4. Before publication, manually run **VM E2E - NetBox upgrades** and **VM integration - netbox-ops self-upgrade** on the exact final candidate revision on `main`. Verify all jobs passed, including controlled failures and recovery. These are operator release gates; a passing Build Release workflow alone does not prove they ran. Record the commit and run links. If code changes, repeat the required validations.
+5. When ready to publish, run **Build Release** again on `main` with **Publish after validation** checked. The required CI tests and candidate validation must pass on the selected commit first. The publication job uses the artifacts from that run, creates the annotated tag and a draft GitHub Release, uploads the archive, SHA-256 and compatibility manifest, verifies their digests, and publishes the draft. The generated release notes become the release description.
+6. Check the workflow result and the published release. Published release-pair testing is tracked in #132.
 
 The workflow does not publish automatically on a merge. Publication runs are serialized across versions. If publication is interrupted, rerun it with the same tag and unchanged `main` commit: a matching annotated tag and draft can be reused, and only missing assets are uploaded. An already published matching release is verified without modification.
 
@@ -64,13 +62,14 @@ Before releasing changes to restore, upgrade, installation, or other destructive
 
 For an urgent bug in a released version:
 
-1. Create a branch from `main`, fix the issue, and update the patch version and changelog.
+1. Review the differences between the latest published tag and `main`. If all integrated changes are suitable for the intended release, create a short-lived branch from `main`, fix the issue, and update the version and changelog as appropriate.
 2. Open a PR to `main`, run relevant tests, and merge.
-3. Publish a new patch tag and GitHub Release.
-4. Bring the fix back to `dev` via PR so it is not lost.
+3. Follow the normal exact-revision release gates and publish a new version only when all included changes are ready.
+
+If an urgent patch must exclude unreleased changes already integrated into `main`, the current publication workflow does not support a separate maintenance branch. Do not publish those changes as a patch or move an existing tag. Stop and agree on a separately reviewed maintenance-release procedure before proceeding.
 
 If a release causes problems, stop deployment and prepare a corrective patch. Do not assume reverting code also reverses database or backup changes.
 
 ## GitHub settings
 
-Protect `main` and `dev` by requiring PRs and passing CI. Keep review requirements practical for a solo-maintained project. Branch protection must be configured in GitHub settings; this document does not enable it.
+Protect `main` by requiring PRs and passing CI, prohibiting force pushes and deletion, and permitting squash merges for normal changes. Keep review requirements practical for a solo-maintained project. The maintainer must authorize each integration and release. During migration, retain the existing protections on both branches until the final history-preserving merge and the subsequent configuration change. Branch protection must be configured in GitHub settings; this document does not enable it.
