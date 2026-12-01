@@ -1,6 +1,6 @@
 # Release Policy
 
-netbox-ops uses GitHub Flow: integrate changes through PRs to `main` and publish stable versions explicitly from that branch. The integrated source may be ahead of the latest published release. During the one-time migration, do not publish before the history-preserving integration of `dev` into `main` is complete.
+netbox-ops uses GitHub Flow: integrate changes through PRs to `main` and publish stable versions explicitly from that branch. The integrated source may be ahead of the latest published release.
 
 ## Versioning
 
@@ -72,4 +72,4 @@ If a release causes problems, stop deployment and prepare a corrective patch. Do
 
 ## GitHub settings
 
-Protect `main` by requiring PRs and passing CI, prohibiting force pushes and deletion, and permitting squash merges for normal changes. Keep review requirements practical for a solo-maintained project. The maintainer must authorize each integration and release. During migration, retain the existing protections on both branches until the final history-preserving merge and the subsequent configuration change. Branch protection must be configured in GitHub settings; this document does not enable it.
+Protect `main` by requiring PRs and passing CI, prohibiting force pushes and deletion, and permitting squash merges for normal changes. Keep review requirements practical for a solo-maintained project. The maintainer must authorize each integration and release. Branch protection must be configured in GitHub settings; this document does not enable it.

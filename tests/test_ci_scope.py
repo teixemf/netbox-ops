@@ -60,6 +60,8 @@ class TestScope(unittest.TestCase):
             ('workflow_dispatch', {}, 'refs/heads/main'),
             ('workflow_call', {}, 'refs/heads/main'),
             ('schedule', {}, 'refs/heads/main'),
+            ('push', {}, 'refs/heads/dev'),
+            ('pull_request', {'pull_request': {'base': {'ref': 'dev'}}}, ''),
             ('push', {}, 'refs/heads/feature/example'),
             ('push', {}, 'refs/tags/v0.6.1'),
             ('pull_request', {'pull_request': {'base': {'ref': 'feature/example'}}}, ''),
@@ -68,18 +70,14 @@ class TestScope(unittest.TestCase):
                 self.assertEqual(scope.event_scope(event, payload, ref), scope.ALL)
 
     def test_integration_pr_and_push_use_actual_base(self):
-        # dev is supported temporarily during the GitHub Flow migration.
-        for branch in ('main', 'dev'):
-            with self.subTest(branch=branch), patch.object(
-                scope, 'changed_paths', return_value=['README.md']
-            ) as diff:
-                self.assertEqual(scope.event_scope('pull_request', {
-                    'pull_request': {'base': {'ref': branch, 'sha': 'a' * 40}},
-                }, ''), set())
-                diff.assert_called_once_with('a' * 40)
-                self.assertEqual(scope.event_scope('push', {'before': 'b' * 40},
-                                                   f'refs/heads/{branch}'), set())
-                diff.assert_called_with('b' * 40)
+        with patch.object(scope, 'changed_paths', return_value=['README.md']) as diff:
+            self.assertEqual(scope.event_scope('pull_request', {
+                'pull_request': {'base': {'ref': 'main', 'sha': 'a' * 40}},
+            }, ''), set())
+            diff.assert_called_once_with('a' * 40)
+            self.assertEqual(scope.event_scope('push', {'before': 'b' * 40},
+                                               'refs/heads/main'), set())
+            diff.assert_called_with('b' * 40)
 
     def test_main_migration_changes_keep_full_scope(self):
         for event, payload, ref in (

@@ -128,16 +128,13 @@ def changed_paths(base: str) -> list[str]:
 
 def event_scope(event: str, payload: dict, ref: str) -> frozenset[str]:
     """Only integration-branch PRs and pushes may use reduced coverage."""
-    # Keep dev checks during the one-time GitHub Flow migration. Remove this
-    # compatibility branch together with its workflow triggers after cutover.
-    integration_branches = ('main', 'dev')
     if event == 'pull_request':
         base = payload['pull_request']['base']
-        if base['ref'] not in integration_branches:
+        if base['ref'] != 'main':
             print('Full scope: pull request does not target an integration branch')
             return ALL
         return explain_selection(changed_paths(base['sha']))
-    if event == 'push' and ref in ('refs/heads/main', 'refs/heads/dev'):
+    if event == 'push' and ref == 'refs/heads/main':
         return explain_selection(changed_paths(payload['before']))
     # Release workflow calls, manual/scheduled runs and unknown events are full.
     print(f'Full scope: event {event!r} on {ref!r}')

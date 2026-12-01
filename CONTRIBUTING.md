@@ -9,8 +9,6 @@ netbox-ops is a small, early-stage project. Keep contributions simple, focused, 
 - Require PR review and passing applicable CI before integration. Use **Squash Merge** for normal PRs. Never push directly to `main` or force-push it.
 - A merge does not publish a release. Follow the [release policy](docs/RELEASING.md) and its explicit publication gates.
 
-During the migration only, keep `dev` protected and use the existing development PR flow until the final history-preserving `dev` -> `main` merge commit is integrated. Suspend other development and release publication during that cutover. Then use `main` for new work, update its ruleset to permit squash merges, and remove temporary `dev` CI compatibility in a follow-up PR before retiring `dev`. Do not delete `dev` until its history is reachable from `main` and the new flow is validated.
-
 Branch names can be simple: `feat/backup-status`, `fix/service-detection`, or `docs/contributing`. Include an Issue number when there is one.
 
 ## Issues and Pull Requests
