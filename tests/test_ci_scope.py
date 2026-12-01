@@ -14,6 +14,18 @@ class TestScope(unittest.TestCase):
         self.assertEqual(scope.select(['README.md', 'docs/NETBOX_UPGRADE.md',
                                        'tests/README.md', 'CONTRIBUTING.md']), set())
 
+    def test_root_agents_file_selects_lightweight_checks(self):
+        self.assertEqual(scope.select(['AGENTS.md']), set())
+
+    def test_root_agents_file_preserves_application_scope(self):
+        self.assertEqual(scope.select(['AGENTS.md', 'netbox_ops/backups.py']),
+                         {'unit', 'postgres', 'netbox', 'baseline'})
+
+    def test_unknown_paths_with_root_agents_file_run_everything(self):
+        for path in ('UNRECOGNIZED.md', 'netbox_ops/AGENTS.md', 'netbox_ops/new_module.py'):
+            with self.subTest(path=path):
+                self.assertEqual(scope.select(['AGENTS.md', path]), scope.ALL)
+
     def test_translations_and_unit_tests(self):
         self.assertEqual(scope.select(['netbox_ops/i18n/pt.json', 'tests/cli/test_cli.py']), {'unit'})
 
