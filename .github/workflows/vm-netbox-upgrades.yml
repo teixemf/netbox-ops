@@ -4,14 +4,14 @@ on:
   workflow_call:
   # Verify the integrated revision after workflow or release-version changes.
   push:
-    branches: [main, dev]  # dev: temporary migration compatibility
+    branches: [main]
     paths:
       - '.github/workflows/vm-netbox-upgrades.yml'
       - 'netbox_ops/__init__.py'
       - '.github/workflows/ci-scope.yml'
       - 'scripts/ci/test_scope.py'
   pull_request:
-    branches: [main, dev]  # dev: temporary migration compatibility
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
