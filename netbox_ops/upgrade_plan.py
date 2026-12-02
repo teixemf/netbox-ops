@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from enum import Enum
 from typing import Callable, Mapping, Sequence
 
 from .plugin_compatibility import (
@@ -33,6 +34,27 @@ _RELEASE_NOTES = 'https://netbox.readthedocs.io/en/stable/release-notes/version-
 
 class UpgradePlanError(Exception):
     """Invalid, unsupported, or insufficiently verified upgrade selection."""
+
+
+class NetBoxPathReason(Enum):
+    TARGET_MISSING = 'target_missing'
+    INTERMEDIATE_MISSING = 'intermediate_missing'
+    MAJOR_UNREVIEWED = 'major_unreviewed'
+    MAJOR_BOUNDARY = 'major_boundary'
+
+
+@dataclass(frozen=True)
+class NetBoxPathFinding:
+    reason: NetBoxPathReason
+    version: str
+
+
+class NetBoxPathError(UpgradePlanError):
+    """Expected path failure with a planner-derived version or major."""
+
+    def __init__(self, reason: NetBoxPathReason, version: str, message: str):
+        self.finding = NetBoxPathFinding(reason, version)
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -179,22 +201,25 @@ def required_netbox_path(current: str, target: str,
     available = _verified_tags(available_tags)
     target_release = _release(target)
     if target_release not in available:
-        raise UpgradePlanError(f'Target v{target_release} is not among verified Git release tags')
+        raise NetBoxPathError(NetBoxPathReason.TARGET_MISSING, f'v{target_release}',
+                              f'Target v{target_release} is not among verified Git release tags')
     path: list[str] = []
     previous = present
     for major in range(present[0], destination[0]):
         last_minor = _LAST_MINOR_BEFORE_MAJOR.get(major)
         if last_minor is None:
-            raise UpgradePlanError(f'No reviewed last-minor upgrade rule for NetBox major {major}: {_UPGRADING_DOCS}')
+            raise NetBoxPathError(NetBoxPathReason.MAJOR_UNREVIEWED, str(major),
+                                  f'No reviewed last-minor upgrade rule for NetBox major {major}: {_UPGRADING_DOCS}')
         if previous[1] > last_minor:
-            raise UpgradePlanError(f'Current NetBox minor exceeds the reviewed boundary for major {major}')
+            raise NetBoxPathError(NetBoxPathReason.MAJOR_BOUNDARY, str(major),
+                                  f'Current NetBox minor exceeds the reviewed boundary for major {major}')
         if previous[1] != last_minor:
             candidates = [release for release in available
                           if _number(release)[:2] == (major, last_minor)]
             if not candidates:
-                raise UpgradePlanError(
-                    f'A verified v{major}.{last_minor}.x intermediate Git tag is required: {_UPGRADING_DOCS}'
-                )
+                stage = f'v{major}.{last_minor}.x'
+                raise NetBoxPathError(NetBoxPathReason.INTERMEDIATE_MISSING, stage,
+                                      f'A verified {stage} intermediate Git tag is required: {_UPGRADING_DOCS}')
             transition = candidates[-1]
             if _number(transition) <= previous:
                 raise UpgradePlanError('Intermediate NetBox tag is not newer than the current release')

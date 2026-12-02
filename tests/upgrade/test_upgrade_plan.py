@@ -13,7 +13,8 @@ from netbox_ops.plugin_compatibility import (
 from netbox_ops.plugin_inventory import DeclaredRequirement, InstalledPackage, PluginInventory
 from netbox_ops.upgrade_discovery import GitNetBoxInstallation
 from netbox_ops.upgrade_plan import (
-    UpgradePlanError, build_upgrade_plan, edit_upgrade_plan, required_netbox_path,
+    NetBoxPathError, NetBoxPathReason, UpgradePlanError, build_upgrade_plan, edit_upgrade_plan,
+    required_netbox_path,
 )
 
 
@@ -112,8 +113,10 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_missing_target_tag_fails_before_network(self):
-        with self.assertRaisesRegex(UpgradePlanError, 'verified Git'):
+        with self.assertRaisesRegex(NetBoxPathError, 'verified Git') as error:
             self.build(target_netbox='4.6.9')
+        self.assertIs(error.exception.finding.reason, NetBoxPathReason.TARGET_MISSING)
+        self.assertEqual(error.exception.finding.version, 'v4.6.9')
         self.assertEqual(self.calls, [])
 
     def test_pre_v4_source_and_target_rejected(self):
@@ -123,8 +126,10 @@ class PlannerTests(unittest.TestCase):
 
     @patch.dict('netbox_ops.upgrade_plan._LAST_MINOR_BEFORE_MAJOR', {4: 7})
     def test_missing_intermediate_tag_is_not_guessed(self):
-        with self.assertRaisesRegex(UpgradePlanError, '4.7.x'):
+        with self.assertRaisesRegex(NetBoxPathError, '4.7.x') as error:
             required_netbox_path('4.5.2', '5.0.0', ['v5.0.0'])
+        self.assertIs(error.exception.finding.reason, NetBoxPathReason.INTERMEDIATE_MISSING)
+        self.assertEqual(error.exception.finding.version, 'v4.7.x')
 
     @patch.dict('netbox_ops.upgrade_plan._LAST_MINOR_BEFORE_MAJOR', {4: 7})
     def test_major_boundary_picks_latest_verified_patch(self):
@@ -138,8 +143,10 @@ class PlannerTests(unittest.TestCase):
                          ('5.0.0',))
 
     def test_unreviewed_future_major_fails_closed(self):
-        with self.assertRaisesRegex(UpgradePlanError, 'No reviewed'):
+        with self.assertRaisesRegex(NetBoxPathError, 'No reviewed') as error:
             required_netbox_path('4.7.3', '5.0.0', ('v5.0.0',))
+        self.assertIs(error.exception.finding.reason, NetBoxPathReason.MAJOR_UNREVIEWED)
+        self.assertEqual(error.exception.finding.version, '4')
 
     def test_downgrade_refused_even_if_tag_present(self):
         with self.assertRaisesRegex(UpgradePlanError, 'downgrades'):

@@ -6,11 +6,13 @@ The label and hint are selected from local constants, not subprocess data.
 from __future__ import annotations
 
 import subprocess
+from enum import Enum
 from typing import Callable
 
 from .i18n import Translator
 from .upgrade_discovery import GitWorktreeBlocker, UpgradeDiscoveryError
 from .upgrade_execution import UpgradeExecutionError
+from .upgrade_plan import NetBoxPathFinding, NetBoxPathReason
 from .upgrade_process import ManagedOutputError, ManagedProcessError, UpgradeInterrupted
 
 
@@ -37,6 +39,41 @@ _COMMANDS = {
     'wheel.ldap': ('Isolated python-ldap wheel build', 'check Python headers, C compiler, OpenLDAP and SASL development files and systemd sandbox availability'),
 }
 _UNKNOWN = ('Upgrade command', 'check the operation phase and recovery evidence')
+
+
+class ReleaseCatalogueReason(Enum):
+    TIMEOUT = 'timeout'
+    COMMAND_FAILED = 'command_failed'
+    UNAVAILABLE = 'unavailable'
+    EMPTY = 'empty'
+    INVALID = 'invalid'
+
+
+class ReleaseCatalogueError(UpgradeExecutionError):
+    """Reading the official tag catalogue did not establish release availability."""
+
+    def __init__(self, reason: ReleaseCatalogueReason):
+        self.reason = reason
+        super().__init__('Official NetBox release discovery failed')
+
+
+def release_catalogue_lines(reason: ReleaseCatalogueReason, t: Translator, *,
+                            action: str = 'refresh') -> list[str]:
+    if reason in (ReleaseCatalogueReason.TIMEOUT, ReleaseCatalogueReason.COMMAND_FAILED,
+                  ReleaseCatalogueReason.UNAVAILABLE):
+        action += '_access'
+    return [t('upgrade_catalogue_' + reason.value), t('upgrade_catalogue_' + action)]
+
+
+def netbox_path_lines(finding: NetBoxPathFinding, t: Translator, *, cli: bool = False) -> list[str]:
+    action = {
+        NetBoxPathReason.TARGET_MISSING: 'review_target_cli' if cli else 'review_target',
+        NetBoxPathReason.INTERMEDIATE_MISSING: 'review_intermediate',
+        NetBoxPathReason.MAJOR_UNREVIEWED: 'review_path',
+        NetBoxPathReason.MAJOR_BOUNDARY: 'review_path',
+    }[finding.reason]
+    return [t('upgrade_path_' + finding.reason.value, version=finding.version),
+            t('upgrade_path_' + action)]
 
 
 def inventory_diagnostic_lines(t: Translator, *, blockers: tuple[GitWorktreeBlocker, ...] = (),

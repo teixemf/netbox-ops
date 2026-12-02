@@ -2,22 +2,25 @@
 from __future__ import annotations
 
 import curses
-from queue import SimpleQueue
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextvars import copy_context
+from dataclasses import dataclass, replace
+from queue import SimpleQueue
 from threading import Event
 from typing import TYPE_CHECKING
 
 from .config import ConfigError, load_config
 from .plugin_inventory import PluginInventoryError, configured_plugin_packages, inventory_plugins
 from .tui import move_action_focus, move_selection, safe_text, task_marker
+from .upgrade_diagnostics import (
+    ReleaseCatalogueError, discovery_error_lines, netbox_path_lines, release_catalogue_lines,
+)
+from .upgrade_discovery import LTREE_PREREQUISITE, UpgradeDiscoveryError, inspect_git_installation
+from .upgrade_plan import NetBoxPathError, NetBoxPathReason, UpgradePlanError
 from .upgrade_targets import (
     MAX_PICKER_ROWS, TargetAssessment, TargetCatalogue, TargetModel, TargetRow, TargetSnapshot,
     discover_target_context,
 )
-from .upgrade_diagnostics import discovery_error_lines
-from .upgrade_discovery import LTREE_PREREQUISITE, UpgradeDiscoveryError, inspect_git_installation
-from .upgrade_plan import UpgradePlanError
 from .upgrade_ui import make_plan, summary_lines
 
 if TYPE_CHECKING:
@@ -30,9 +33,26 @@ _ACTIONS = ('suggest', 'reset', 'validate', 'refresh', 'execute')
 _STYLES = {'supported': 'success', 'warning': 'warning', 'conflict': 'failure', 'unchecked': 'muted'}
 
 
+def _calculate_validation(context, operation, target, pins):
+    """Keep the same result contract for the dashboard worker and VM harness."""
+    try:
+        return make_plan(context, operation, target, pins)
+    except (UpgradeDiscoveryError, ReleaseCatalogueError, NetBoxPathError) as exc:
+        return exc
+    except Exception:
+        return None
+
+
 def _clip(value, width):
     value = safe_text(value)
     return value if len(value) <= width else value[:max(0, width - 1)] + '…'
+
+
+@dataclass(frozen=True)
+class _ValidationFailure:
+    reason: str
+    action: str
+    target_availability: str | None = None
 
 
 class UpgradeDashboard:
@@ -56,6 +76,7 @@ class UpgradeDashboard:
         self.positions = []
         self._drawn_actions = _ACTIONS
         self._validation_selection = None
+        self._validation_failure = None
         self._inventory_valid = True
         self._discovery_action = None
         self._discovery_screen = None
@@ -72,6 +93,7 @@ class UpgradeDashboard:
 
     def _invalidate_plan(self):
         self.plan = self.plan_selection = None
+        self._validation_failure = None
 
     def _rows(self):
         if not self._inventory_valid or self.model is None:
@@ -82,13 +104,30 @@ class UpgradeDashboard:
             return (TargetRow(None, context.installation.version, '?', assessment),
                     *(TargetRow(name, version, '?', assessment)
                       for name, version in sorted(context.plugins) if isinstance(version, str)))
-        if self.snapshot is not None and self.snapshot.selection == self.model.selection:
-            return self.snapshot.rows
-        current = dict(self.model.installed.plugins)
         selection = self.model.selection
-        unchecked = TargetAssessment('unchecked', 'unknown', pending=self.future is not None)
-        return (TargetRow(None, self.model.installed.netbox, selection.netbox, unchecked),
-                *(TargetRow(name, current[name], version, unchecked) for name, version in selection.plugins))
+        if self.snapshot is not None and self.snapshot.selection == selection:
+            rows = self.snapshot.rows
+        else:
+            current = dict(self.model.installed.plugins)
+            unchecked = TargetAssessment('unchecked', 'unknown', pending=self.future is not None)
+            rows = (TargetRow(None, self.model.installed.netbox, selection.netbox, unchecked),
+                    *(TargetRow(name, current[name], version, unchecked) for name, version in selection.plugins))
+        core = rows[0]
+        failure = self._validation_failure
+        if failure and failure.target_availability and core.target != core.current:
+            availability = failure.target_availability
+            # A failed lookup supersedes a cached tag finding. Independently
+            # observed prerequisite and compatibility blockers still apply.
+            blocked = (availability != 'unknown'
+                       or any(item.status == 'blocks' for item in core.assessment.evidence)
+                       or any(stage.status == 'conflict' for stage in core.assessment.python_stages))
+            assessment = replace(core.assessment, status='conflict' if blocked else 'warning',
+                                 availability=availability, path_finding=None)
+        elif core.assessment.path_finding and self._plan_matches():
+            assessment = TargetAssessment('unchecked', 'verified')
+        else:
+            return rows
+        return (replace(core, assessment=assessment), *rows[1:])
 
     def _plan_matches(self):
         if (not self._inventory_valid or self.model is None or self.plan is None
@@ -190,14 +229,10 @@ class UpgradeDashboard:
             if self._validation_selection is not None:
                 selection, self._validation_selection = self._validation_selection, None
                 try:
-                    self._accept_validation(future.result(), selection)
-                except UpgradeDiscoveryError as exc:
-                    self._invalidate_plan()
-                    self._discovery_diagnostics = discovery_error_lines(exc, self.t)
-                    self.error = self._discovery_diagnostics[0]
+                    result = future.result()
                 except Exception:
-                    self._invalidate_plan()
-                    self.error = self.t('ut_validation_error')
+                    result = None
+                self._accept_validation(result, selection)
                 continue
             try:
                 result = future.result()
@@ -291,7 +326,9 @@ class UpgradeDashboard:
         if self._validation_selection is not None:
             return self.t('ut_validating'), 'title'
         if self.model is not None and self._inventory_valid:
-            if not self.model.context.can_validate or self._discovery_diagnostics:
+            path = self._rows()[0].assessment.path_finding
+            if (not self.model.context.can_validate or self._discovery_diagnostics
+                    or self._validation_failure or path):
                 return self.t('upgrade_plan_status', status=self.t('upgrade_status_blocked')), 'failure'
             if self._no_changes():
                 return self.t('ut_no_changes'), 'muted'
@@ -302,6 +339,25 @@ class UpgradeDashboard:
                 return (self.t('upgrade_plan_status', status=self.t('upgrade_status_' + status)),
                         {'ready': 'success', 'blocked': 'failure', 'needs_confirmation': 'warning'}[status])
         return self.t('upgrade_plan_status', status=self.t('upgrade_status_not_checked')), 'muted'
+
+    def _catalogue_lines(self):
+        if self._plan_matches() and self.plan.current_netbox != self.plan.target_netbox:
+            return []
+        context = self.model.context if self._inventory_valid and self.model is not None else self._preview_context
+        if context is not None and context.release_failure is not None:
+            reason, action = release_catalogue_lines(context.release_failure, self.t)
+            return [(reason, 'warning'), (action, 'muted')]
+        return []
+
+    def _plan_diagnostic(self, rows):
+        failure = self._validation_failure
+        path = rows[0].assessment.path_finding
+        if failure:
+            return [(failure.reason, 'failure'), (failure.action, 'muted')]
+        if path and not self._plan_matches():
+            reason, action = netbox_path_lines(path, self.t)
+            return [(reason, 'failure'), (action, 'muted')]
+        return []
 
     def _python_stage_line(self, stage, *, compact=False):
         status = stage.feasibility.status
@@ -368,7 +424,9 @@ class UpgradeDashboard:
         """Always expose overall readiness before allocating space to evidence."""
         t = self.t
         lines = [self._readiness()]
-        if self.error:
+        if diagnostic := self._plan_diagnostic(self._rows()):
+            lines.extend(diagnostic)
+        elif self.error:
             if self._discovery_incomplete() and self.error == t('upgrade_discovery_error'):
                 lines.append((t('ut_discovery_failed_retry'), 'failure'))
             else:
@@ -415,12 +473,18 @@ class UpgradeDashboard:
             lines.append((t('ut_discovery_incomplete_retry'), 'warning'))
         elif self._enabled('validate'):
             lines.append((t('ut_validate_next'), 'muted'))
+        if not self._validation_failure:
+            lines.extend(self._catalogue_lines())
         return lines
 
     def _component_lines(self, row):
         stages = row.assessment.python_stages
         finding = self._python_stage_finding(stages)
         actions = [self._python_next(finding)] if finding else []
+        path = row.assessment.path_finding
+        if path:
+            reason, action = netbox_path_lines(path, self.t)
+            actions.extend([(reason, 'failure'), (action, 'muted')])
         return [(self._name(row.component), 'title'),
                 (f'{self.t("ut_col_current")}: {row.current}', 'muted'),
                 (f'{self.t("ut_col_target")}: {row.target}', 'muted'),
@@ -433,6 +497,8 @@ class UpgradeDashboard:
 
     def _primary_reason(self, row, *, include_source=True):
         """Prefer confirmed conflicts, then observed uncertainty, over generic status."""
+        if path := row.assessment.path_finding:
+            return netbox_path_lines(path, self.t)[0], 'failure'
         evidence = row.assessment.evidence
         for status in ('blocks', 'unknown', 'warns'):
             item = next((item for item in evidence if item.status == status), None)
@@ -506,6 +572,14 @@ class UpgradeDashboard:
         reason = None
         next_step = None
         affected_count = 0
+        diagnostic = self._plan_diagnostic(rows) if self.future is None else []
+        if not diagnostic and self.future is None and not self._plan_matches() and not self._inventory_lines():
+            diagnostic = self._catalogue_lines()
+        if diagnostic:
+            lines.extend(diagnostic)
+            if not compact:
+                lines.append((t('ut_plan_review_hint'), 'muted'))
+            return lines
         if self.future is not None and self._validation_selection is None:
             reason = (t('ut_checking'), 'title')
         elif self.error:
@@ -617,8 +691,8 @@ class UpgradeDashboard:
         if self._discovery_incomplete():
             lines.extend([(t('ut_discovery_heading'), 'section'),
                           *self._discovery_lines(100, compact=False)])
-        if self.error:
-            lines.append((self.error, 'failure'))
+        if self._plan_matches():
+            lines.extend(self._catalogue_lines())
         lines.append((t('ut_evidence_next'), 'muted'))
         if self._correctable_pins():
             return self.menu._show_lines(self.title, lines, t('ut_pin_details_hint'), allow_quit=True)
@@ -626,7 +700,9 @@ class UpgradeDashboard:
         return False
 
     def _evidence(self, row):
-        lines = [(self.t('ut_preliminary'), 'section'), *self._component_lines(row), *self._inventory_lines()]
+        diagnostic = self._plan_diagnostic(self._rows()) or self._catalogue_lines()
+        lines = [*diagnostic, (self.t('ut_preliminary'), 'section'),
+                 *self._component_lines(row), *self._inventory_lines()]
         if row.component is not None and not self._plan_matches():
             stages = self._rows()[0].assessment.python_stages
             lines.extend(self._python_stage_line(stage) for stage in stages)
@@ -783,7 +859,8 @@ class UpgradeDashboard:
         action_height = 2 + self.positions[-1][1]
         gap = 1 if h >= 22 else 0
         side_by_side = w >= 100 and h >= 24
-        detail_height = min(16, max(6, (h - 12) // 2)) if side_by_side else 3
+        summary = self._summary_lines(rows, compact=not side_by_side)
+        detail_height = min(16, max(6, (h - 12) // 2)) if side_by_side else max(3, len(summary) + 1)
         # Reserve operations, readiness/evidence and footer before table rows.
         budget = max(1, h - 8 - action_height - detail_height - 2 * gap)
         self.scroll = max(0, min(self.scroll, self.cursor, len(rows) - 1))
@@ -864,8 +941,7 @@ class UpgradeDashboard:
                 available = min(h - 2 - detail_y, 16)
                 component = self._fit_detail_lines(self._compact_component_lines(row, component_width),
                                                    component_width, available - 1, t('ut_evidence_hint'))
-                plan = self._fit_detail_lines(self._summary_lines(rows), plan_width, available - 1,
-                                              t('ut_plan_review_hint'))
+                plan = self._fit_detail_lines(summary, plan_width, available - 1, t('ut_plan_review_hint'))
                 height = max(len(component), len(plan)) + 1
                 menu._paint(detail_y, 2, split - 3, height)
                 menu._paint(detail_y, split + 1, w - split - 3, height)
@@ -882,8 +958,7 @@ class UpgradeDashboard:
                     heading = t('ut_plan')
                     menu._put(detail_y, 3, heading, 'section')
                     menu._put(detail_y, 4 + len(heading), '─' * max(0, width - len(heading) - 2), 'muted')
-                lines = self._summary_lines(rows, compact=True)
-                for i, (line, style) in enumerate(lines[:height - 1]):
+                for i, (line, style) in enumerate(summary[:height - 1]):
                     menu._put(detail_y + 1 + i, 3, _clip(line, width), style)
         menu.stdscr.refresh()
         return True
@@ -895,7 +970,7 @@ class UpgradeDashboard:
 
     def _discovery_result_lines(self, *, full=False):
         if self.future is not None:
-            return [('—', 'muted')]
+            return self._catalogue_lines() or [('—', 'muted')]
         if self.error:
             lines = self._inventory_lines() or [(self._discovery_error_detail or self.error, 'failure')]
             if not self._discovery_error_detail:
@@ -903,7 +978,7 @@ class UpgradeDashboard:
             return lines
         t = self.t
         snapshot = self.snapshot
-        lines = self._inventory_lines()
+        lines = self._inventory_lines() + self._catalogue_lines()
         if snapshot is not None:
             rows = snapshot.rows
             # Core evidence also aggregates final plugin findings. Show those
@@ -922,7 +997,11 @@ class UpgradeDashboard:
                 if full:
                     lines.extend(self._component_lines(row))
                     continue
+                if path := row.assessment.path_finding:
+                    reason, action = netbox_path_lines(path, t)
+                    groups.append((0, [(reason, 'failure'), (action, 'muted')]))
                 if (not evidence and not row.assessment.python_stages
+                        and not row.assessment.path_finding
                         and row.assessment.status in ('warning', 'conflict', 'unchecked')):
                     if row.component is not None or not duplicates:
                         groups.append((1, [(f'{self._name(row.component)} {row.target}: '
@@ -1285,13 +1364,36 @@ class UpgradeDashboard:
             menu.stdscr.timeout(-1)
 
     def _accept_validation(self, plan, selection):
-        self.plan = plan
-        self.plan_selection = selection if plan is not None else None
-        if plan is None:
-            self.error = self.t('ut_validation_error')
-        elif not self._plan_matches():
+        if selection != self.model.selection:
             self._invalidate_plan()
             self.error = self.t('ut_plan_mismatch')
+            return
+        if isinstance(plan, Exception) or plan is None:
+            self._record_validation_failure(plan)
+            return
+        self.plan = plan
+        self.plan_selection = selection
+        if not self._plan_matches():
+            self._record_validation_failure(None, generic_key='ut_plan_mismatch')
+        elif plan.current_netbox != plan.target_netbox and self._discovery_states.get('releases') == 'failed':
+            self._discovery_states['releases'] = 'done'
+
+    def _record_validation_failure(self, error, *, generic_key='ut_validation_error'):
+        self._invalidate_plan()
+        availability = None
+        if isinstance(error, NetBoxPathError):
+            reason, action = netbox_path_lines(error.finding, self.t)
+            availability = 'unavailable' if error.finding.reason is NetBoxPathReason.TARGET_MISSING else 'verified'
+        elif isinstance(error, ReleaseCatalogueError):
+            reason, action = release_catalogue_lines(error.reason, self.t, action='validate')
+            availability = 'unknown'
+        elif isinstance(error, UpgradeDiscoveryError):
+            self._discovery_diagnostics = discovery_error_lines(error, self.t)
+            reason, action = self._discovery_diagnostics[0], self.t('ut_discovery_retry')
+        else:
+            reason, action = self.t(generic_key), self.t('ut_validate_retry')
+        self._validation_failure = _ValidationFailure(reason, action, availability)
+        self.error = reason
 
     def _validate(self, pool=None):
         if not self._enabled('validate'):
@@ -1300,8 +1402,8 @@ class UpgradeDashboard:
         self.error = ''
         try:
             operation, target, pins = self.model.selection.plan_arguments(self.model.installed)
-        except UpgradePlanError as exc:
-            self.error = safe_text(exc)
+        except UpgradePlanError:
+            self._accept_validation(None, self.model.selection)
             return
         if operation is None:
             return
@@ -1309,10 +1411,10 @@ class UpgradeDashboard:
         if pool is None:
             # Synchronous invocation retained for offline tests and the VM harness.
             self._accept_validation(self.menu._upgrade_job(
-                self.title, lambda _: make_plan(context, operation, target, pins)), selection)
+                self.title, lambda _: _calculate_validation(context, operation, target, pins)), selection)
             return
         self._validation_selection = selection
-        self.future = pool.submit(copy_context().run, make_plan, context, operation, target, pins)
+        self.future = pool.submit(copy_context().run, _calculate_validation, context, operation, target, pins)
 
     def run(self):
         menu = self.menu

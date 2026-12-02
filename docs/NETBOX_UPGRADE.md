@@ -235,6 +235,11 @@ readiness. Failed discovery stays on the progress screen with details and retry;
 partial results can continue only with an accepted current inventory and
 snapshot. Choose exact NetBox and/or plugin targets.
 
+Release discovery reports lookup failures separately from empty or unusable
+tag data. Installed versions can still be shown when inventory is trustworthy.
+Check Git access when the lookup fails, and press F5 to request a fresh
+catalogue. A failed lookup leaves release availability unknown.
+
 The preliminary dashboard checks for a common Python version for the selected
 NetBox and plugin releases at each applicable stage. Intermediate stages use
 the installed plugin versions until the final pin change. The dashboard
@@ -266,7 +271,12 @@ with a complete local inventory and an explicit worktree blocker. Partial or
 failed inventory returns a nonzero exit status.
 
 Validate after edits, review the compact plan with D and technical evidence
-with E before approving. Unchanged rows are neutral when no changes are
+with E before approving. If validation cannot verify the selected tag or a
+required intermediate release, the dashboard retains your target and clears
+the previous plan. Use D or E to see the reason and next action. Review the
+target or upgrade guide for confirmed path blockers. For a failed catalogue
+lookup, refresh or retry Validate. A fresh exact plan is required before review
+and execution. Unchanged rows are neutral when no changes are
 planned and no real conflict is known; this does not verify compatibility. An edited
 selection invalidates the previous plan. Execution requires the literal
 `UPGRADE` confirmation and, for uncertain plans, a second `UNCERTAIN`
