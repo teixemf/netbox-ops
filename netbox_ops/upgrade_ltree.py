@@ -14,6 +14,7 @@ from .i18n import Translator
 from .services import ExclusiveLock, upgrade_recovery_pending, write_audit
 from .upgrade_discovery import GitNetBoxInstallation, UpgradeDiscoveryError, inspect_git_installation
 from .upgrade_execution import UpgradeExecutionError
+from .upgrade_messages import render_upgrade_message
 from .upgrade_recovery import _private_directory, _private_file
 from .upgrade_runtime import LtreeEvidence, _IDENTITY_SQL, _ltree_admin_sql, probe_ltree
 
@@ -41,9 +42,11 @@ def build_ltree_review(cfg: Configuration, *, root: Path = Path('/opt/netbox')) 
     return LtreeInstallReview(live, evidence, cfg.database, cfg.backup_directory, fingerprint)
 
 
-def ltree_review_lines(review: LtreeInstallReview, t: Translator) -> list[str]:
-    lines = [t('upgrade_ltree_status', status=t('upgrade_ltree_' + review.evidence.status)),
-             *review.evidence.details]
+def ltree_review_lines(review: LtreeInstallReview, t: Translator, *, localized=False) -> list[str]:
+    details = review.evidence.details
+    if localized:
+        details = tuple(render_upgrade_message(line, t) for line in details)
+    lines = [t('upgrade_ltree_status', status=t('upgrade_ltree_' + review.evidence.status)), *details]
     if review.fingerprint:
         lines.extend((t('upgrade_ltree_admin_review', database=review.database,
                         port=review.evidence.admin_port, backup=review.backup_directory),

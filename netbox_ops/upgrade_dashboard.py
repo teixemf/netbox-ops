@@ -765,8 +765,9 @@ class UpgradeDashboard:
             self.menu._show_lines(self.title, [(self.t('ut_plan_mismatch'), 'failure')])
             self._discover(pool)
             return
-        lines = [(line, '') for line in ltree_review_lines(review, self.t)]
-        if not self.menu._show_lines(self.title, lines, self.t('upgrade_review_hint'), allow_quit=True):
+        lines = [(line, '') for line in ltree_review_lines(review, self.t, localized=True)]
+        hint = self._key_hint('scroll', 'page', 'continue', 'cancel')
+        if not self.menu._show_lines(self.title, lines, hint, allow_quit=True):
             return
         if not self.menu._confirm_token(self.title, self.t('upgrade_ltree_admin_confirm'), 'INSTALL LTREE',
                                         target_names=(review.database,), summary=lines):

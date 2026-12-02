@@ -1359,9 +1359,10 @@ class CursesMenu:
         available = tuple(normalize_name(p.package) for p in proposals)
         if not available:
             review = build_pin_review(inventory, ())
-            self._show_lines(title, [(line, '') for line in pin_review_lines(review, self.t)],
+            self._show_lines(title, [(line, '') for line in pin_review_lines(review, self.t, localized=True)],
                              allow_quit=True)
             return False
+        hint = 'ut_review_hint_short' if self.stdscr.getmaxyx()[1] < 60 else 'upgrade_review_hint'
         selected = set()
         while True:
             entries = [(self.t('upgrade_select_all'), ''), (self.t('upgrade_clear_all'), ''),
@@ -1379,8 +1380,8 @@ class CursesMenu:
                 if not selected:
                     continue
                 review = build_pin_review(inventory, tuple(name for name in available if name in selected))
-                if self._show_lines(title, [(line, '') for line in pin_review_lines(review, self.t)],
-                                    self.t('upgrade_review_hint'), allow_quit=True) is False:
+                if self._show_lines(title, [(line, '') for line in pin_review_lines(review, self.t, localized=True)],
+                                    self.t(hint), allow_quit=True) is False:
                     continue
                 if not self._confirm_token(title, self.t('upgrade_pin_confirm'), 'PIN',
                                            target_names=review.selected):
