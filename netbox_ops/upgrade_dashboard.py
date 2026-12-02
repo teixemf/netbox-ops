@@ -116,7 +116,13 @@ class UpgradeDashboard:
         failure = self._validation_failure
         if failure and failure.target_availability and core.target != core.current:
             availability = failure.target_availability
-            assessment = TargetAssessment('warning' if availability == 'unknown' else 'conflict', availability)
+            # A failed lookup supersedes a cached tag finding. Independently
+            # observed prerequisite and compatibility blockers still apply.
+            blocked = (availability != 'unknown'
+                       or any(item.status == 'blocks' for item in core.assessment.evidence)
+                       or any(stage.status == 'conflict' for stage in core.assessment.python_stages))
+            assessment = replace(core.assessment, status='conflict' if blocked else 'warning',
+                                 availability=availability, path_finding=None)
         elif core.assessment.path_finding and self._plan_matches():
             assessment = TargetAssessment('unchecked', 'verified')
         else:

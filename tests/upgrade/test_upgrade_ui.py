@@ -1638,6 +1638,29 @@ class UpgradeTuiTests(InterfaceFixture):
         self.assertFalse(dashboard._enabled('validate'))
         self.assertFalse(dashboard._enabled('execute'))
 
+    def test_failed_release_lookup_keeps_independent_preliminary_blockers(self):
+        from netbox_ops.plugin_compatibility import CompatibilityEvidence
+
+        dashboard, menu = self._dashboard()
+        model = dashboard.model
+        snapshot = model.evaluate(model.request())
+        self.assertTrue(model.accept(snapshot))
+        core, *plugins = snapshot.rows
+        blocker = CompatibilityEvidence('Runtime', 'Installed interpreter outside the supported range', 'blocks')
+        assessment = replace(core.assessment, status='conflict', evidence=(blocker,))
+        dashboard.snapshot = replace(snapshot, rows=(replace(core, assessment=assessment), *plugins))
+
+        with (patch('netbox_ops.upgrade_dashboard.make_plan',
+                    side_effect=ReleaseCatalogueError(ReleaseCatalogueReason.TIMEOUT)),
+              patch.object(menu, '_upgrade_job', side_effect=lambda title, worker: worker(Mock()))):
+            dashboard._validate()
+        core = dashboard._rows()[0]
+        self.assertEqual(core.assessment.availability, 'unknown')
+        self.assertEqual(core.assessment.status, 'conflict')
+        self.assertIn(blocker, core.assessment.evidence)
+        self.assertIn((menu.t('upgrade_catalogue_timeout'), 'failure'), dashboard._overview_lines())
+        self.assertFalse(dashboard._enabled('execute'))
+
     def test_discovery_retry_retrieves_tags_again_and_preserves_intended_target(self):
         dashboard, menu = self._dashboard()
         dashboard.model.select(None, '4.4.1')
