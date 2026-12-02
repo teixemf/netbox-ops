@@ -16,7 +16,7 @@ from urllib.error import HTTPError, URLError
 from .config import Configuration
 from .plugin_compatibility import (
     CompatibilityError, CompatibilityEvidence, PythonFeasibility, PythonRequirements, ReleaseCatalog,
-    _release_key, assess_python_feasibility, discover_stable_releases, fetch_pypi_json,
+    _published_files, _release_key, assess_python_feasibility, discover_stable_releases, fetch_pypi_json,
     fetch_release_declaration, review_plugin_upgrade,
 )
 from .upgrade_diagnostics import ReleaseCatalogueError
@@ -33,6 +33,7 @@ from .upgrade_ui import UpgradeContext, discover_context, official_tags
 # A documentation lookup may try two release tags.
 MAX_REMOTE_LOOKUPS = 12
 MAX_PICKER_ROWS = 8
+MAX_PICKER_ASSESSMENTS = 128
 
 
 class _BudgetExhausted(Exception):
@@ -45,6 +46,7 @@ class _Budget:
         self.remaining = limit
         self.failed = {}
         self.failed_attempts = 0
+        self.completed_lookups = 0
         self.diagnostics = []
 
     def take(self, cost: int) -> None:
@@ -112,6 +114,8 @@ class TargetRow:
     current: str
     target: str
     assessment: TargetAssessment
+    retryable: bool = False
+    progressed: bool = False
 
 
 @dataclass(frozen=True)
@@ -123,6 +127,8 @@ class TargetRequest:
     component: str | None = None
     offset: int = 0
     limit: int = MAX_PICKER_ROWS
+    focus: str | None = None
+    skip: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -144,6 +150,7 @@ class TargetCatalogue:
     latest: str | None
     warnings: tuple[str, ...]
     partial: bool
+    listing_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -255,6 +262,7 @@ class TargetModel:
         self._assessments = OrderedDict()
         self._catalogues: dict[str, ReleaseCatalog] = {}
         self._suggestions = OrderedDict()
+        self._picker_assessments = OrderedDict()
 
     def refreshed(self, context: UpgradeContext) -> TargetModel:
         return TargetModel(context, fetcher=self._fetcher, docs_fetcher=self._docs_fetcher,
@@ -289,6 +297,9 @@ class TargetModel:
                 raise UpgradePlanError('Select an installed or published newer stable plugin version')
             known = self._assessments.get((component, version, self.selection.netbox,
                                            self.context.installation.python_version))
+            if known is None:
+                cached = self._picker_assessments.get((component, version, self.selection.netbox))
+                known = cached.assessment if cached is not None else None
             if version != current[component] and known is not None and known.availability == 'unavailable':
                 raise UpgradePlanError('Selected plugin release is no longer available')
             targets = dict(self.selection.plugins)
@@ -297,7 +308,8 @@ class TargetModel:
         self._invalidate()
 
     def request(self, action='assess', component: str | None = None,
-                *, offset=0, limit=MAX_PICKER_ROWS) -> TargetRequest:
+                *, offset=0, limit=MAX_PICKER_ROWS, focus: str | None = None,
+                skip: tuple[str, ...] = ()) -> TargetRequest:
         if action not in ('assess', 'suggest', 'listing', 'relist', 'catalogue'):
             raise ValueError('Unknown target request')
         if component is not None and component not in dict(self.installed.plugins):
@@ -306,7 +318,7 @@ class TargetModel:
             raise ValueError('Invalid catalogue window')
         self._revision += 1
         request = TargetRequest(self._session, self._revision, self.selection, action,
-                                component, offset, limit)
+                                component, offset, limit, focus, skip)
         self._active = request
         return request
 
@@ -317,6 +329,10 @@ class TargetModel:
             self.selection = result.selection
         self._active = None
         return True
+
+    def discard(self, request: TargetRequest) -> None:
+        if self._active is request:
+            self._active = None
 
     @staticmethod
     def _cache_put(cache, key, value, limit):
@@ -354,6 +370,7 @@ class TargetModel:
             component = ' '.join(key) if isinstance(key, tuple) else key
             budget.diagnostics.append(f'{component}: {source}: {reason}')
             raise
+        budget.completed_lookups += 1
         return self._cache_put(cache, key, value, limit)
 
     def _fetch(self, package, version, budget):
@@ -394,6 +411,11 @@ class TargetModel:
             return TargetAssessment('warning', 'installed' if version == installed else 'unknown',
                                     (_evidence('Release', 'Installed version cannot be compared safely', 'unknown'),))
         def docs(metadata, selected):
+            # An exact, unpublished alternative has a definitive finding.
+            files = metadata.get('urls')
+            if (version != installed and isinstance(files, list)
+                    and all(isinstance(item, dict) for item in files) and not _published_files(files)):
+                return None
             return self._lookup(self._documents, (package, selected),
                                 lambda: self._docs_fetcher(metadata, selected),
                                 budget, source='Release documentation', limit=32, cost=2)
@@ -659,6 +681,7 @@ class TargetModel:
             self._projects.clear()
             self._catalogues.clear()
             self._suggestions.clear()
+            self._picker_assessments.clear()
         if request.action in ('listing', 'relist', 'catalogue'):
             return self._picker(request, budget, notes)
         partial = False
@@ -700,6 +723,7 @@ class TargetModel:
         selection = request.selection
         current = self.installed.netbox if name is None else dict(self.installed.plugins)[name]
         latest = None
+        listing_failed = False
         if name is None:
             versions = (current, *self.netbox_versions)
             latest = self.netbox_versions[0] if self.netbox_versions else None
@@ -711,22 +735,43 @@ class TargetModel:
                 notes.extend(listing.warnings)
             except _BudgetExhausted:
                 versions = (current,)
+                listing_failed = True
                 notes.append('Release listing not yet checked')
             except (CompatibilityError, OSError, URLError, TimeoutError, ValueError):
                 versions = (current,)
+                listing_failed = True
                 notes.append('Plugin release discovery unavailable')
         if request.action in ('listing', 'relist'):
             rows = tuple(TargetRow(name, current, version, TargetAssessment(
                 'unchecked', 'installed' if version == current else 'verified')) for version in versions)
-            return TargetCatalogue(request, rows, len(rows), latest, tuple(dict.fromkeys(notes)), False)
-        rows = []
-        for version in versions[request.offset:request.offset + request.limit]:
-            if name is None:
-                candidate = replace(selection, netbox=version)
-                assessment = self._rows(candidate, budget)[0].assessment
-            else:
-                assessment = self._plugin(name, version, selection.netbox, budget)
-            rows.append(TargetRow(name, current, version, assessment))
-        return TargetCatalogue(request, tuple(rows), len(versions), latest,
+            return TargetCatalogue(request, rows, len(rows), latest, tuple(dict.fromkeys(notes)),
+                                   False, listing_failed)
+        window = tuple(version for version in versions[request.offset:request.offset + request.limit]
+                       if version not in request.skip)
+        # Spend the fresh request's budget on the operator's focus first.
+        ordered = sorted(window, key=lambda version: version != request.focus)
+        assessed = {version: self._picker_row(name, current, version, selection, budget)
+                    for version in ordered}
+        rows = tuple(assessed[version] for version in window)
+        return TargetCatalogue(request, rows, len(versions), latest,
                                tuple(dict.fromkeys(notes)),
-                               any(row.assessment.pending for row in rows))
+                               any(row.assessment.pending for row in rows), listing_failed)
+
+    def _picker_row(self, name, current, version, selection, budget):
+        candidate = replace(selection, netbox=version) if name is None else selection
+        context = candidate.plugins if name is None else selection.netbox
+        key = (name, version, context)
+        budget.take(0)
+        if key in self._picker_assessments:
+            self._picker_assessments.move_to_end(key)
+            return self._picker_assessments[key]
+        failures = budget.failed_attempts
+        completed = budget.completed_lookups
+        assessment = (self._rows(candidate, budget)[0].assessment if name is None else
+                      self._plugin(name, version, selection.netbox, budget))
+        retryable = budget.failed_attempts > failures and assessment.availability != 'unavailable'
+        progressed = assessment.pending and budget.completed_lookups > completed
+        row = TargetRow(name, current, version, assessment, retryable, progressed)
+        if not assessment.pending and not retryable:
+            self._cache_put(self._picker_assessments, key, row, MAX_PICKER_ASSESSMENTS)
+        return row
