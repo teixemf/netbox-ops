@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Mapping, Sequence
 
+from .upgrade_messages import UpgradeMessage
 from .plugin_compatibility import (
     CompatibilityError, DependencyPreflight, PluginCompatibility, PluginReview,
     review_plugin_upgrade,
@@ -360,22 +361,40 @@ def build_upgrade_plan(
     notes = _release_notes_between(source_release, target_release)
     warnings = list(inventory.warnings)
     if inventory.enabled is None:
-        warnings.append('Enabled PLUGINS could not be read statically; verify them manually')
+        warnings.append(UpgradeMessage(
+            'Enabled PLUGINS could not be read statically; verify them manually',
+            'plan_plugin_configuration'))
     elif any(resolve_plugin_package(inventory.packages, module) is None
              for module in inventory.enabled):
-        warnings.append('Some enabled plugins could not be mapped to installed distributions')
+        warnings.append(UpgradeMessage(
+            'Some enabled plugins could not be mapped to installed distributions',
+            'plan_plugin_mapping'))
     if notes:
-        warnings.append('Review all intervening NetBox release notes before approving the plan')
+        warnings.append(UpgradeMessage(
+            'Review all intervening NetBox release notes before approving the plan',
+            'plan_release_notes'))
     if installation.warnings:
         warnings.extend(installation.warnings)
     if path:
-        warnings.append('Check special migration and plugin instructions in release notes manually')
+        warnings.append(UpgradeMessage(
+            'Check special migration and plugin instructions in release notes manually',
+            'plan_special_instructions'))
     safeguards = (
-        'Create and verify PostgreSQL and media backups before any operation',
-        'Protect configuration, plugin pins and previous Git commit as root-only recovery data',
-        'Recheck target Git tags, requirements, prerequisites and dependencies at execution time',
-        'Check NetBox services and configured plugins after each approved stage',
-        'On failure, stop and provide manual recovery instructions; no automatic full rollback',
+        UpgradeMessage(
+            'Create and verify PostgreSQL and media backups before any operation',
+            'plan_safeguard_backups'),
+        UpgradeMessage(
+            'Protect configuration, plugin pins and previous Git commit as root-only recovery data',
+            'plan_safeguard_config'),
+        UpgradeMessage(
+            'Recheck target Git tags, requirements, prerequisites and dependencies at execution time',
+            'plan_safeguard_recheck'),
+        UpgradeMessage(
+            'Check NetBox services and configured plugins after each approved stage',
+            'plan_safeguard_checks'),
+        UpgradeMessage(
+            'On failure, stop and provide manual recovery instructions; no automatic full rollback',
+            'plan_safeguard_recovery'),
     )
     blockers: list[str] = []
     current_to_target: dict[tuple[str, str], PluginCompatibility] = {}
@@ -398,7 +417,9 @@ def build_upgrade_plan(
                                                         .get((name, target_versions[-1]))])
             except (CompatibilityError, OSError, ValueError) as exc:
                 # No exception details: upstream errors could expose secrets.
-                item_warnings.append(f'{name}: plugin release review unavailable ({type(exc).__name__})')
+                item_warnings.append(UpgradeMessage(
+                    '{name}: plugin release review unavailable ({category})',
+                    'plan_release_unavailable', name=name, category=type(exc).__name__))
                 selection_review = None
             verified = False
             if selection_review is not None:
@@ -415,10 +436,16 @@ def build_upgrade_plan(
                         current_to_target[(name, target_versions[-1])] = check
                         verified = selection_review.release_status == 'verified'
                 if selection_review.release_status == 'unavailable':
-                    blockers.append(f'{name}: selected plugin release is unavailable')
+                    blockers.append(UpgradeMessage(
+                        '{name}: selected plugin release is unavailable',
+                        'plan_release_missing', name=name))
             if not verified:
-                item_warnings.append(f'{name}: selected plugin release is not verified')
-                blockers.append(f'{name}: select a verified plugin release before executing')
+                item_warnings.append(UpgradeMessage(
+                    '{name}: selected plugin release is not verified',
+                    'plan_release_unverified', name=name))
+                blockers.append(UpgradeMessage(
+                    '{name}: select a verified plugin release before executing',
+                    'plan_select_verified', name=name))
         else:
             proposed = original
         # When crossing NetBox versions, the installed plugin remains active
@@ -434,14 +461,18 @@ def build_upgrade_plan(
                                 .get((name, version)) for version in original_stages],
                 )
             except (CompatibilityError, OSError, ValueError) as exc:
-                item_warnings.append(f'{name}: installed plugin compatibility unavailable ({type(exc).__name__})')
+                item_warnings.append(UpgradeMessage(
+                    '{name}: installed plugin compatibility unavailable ({category})',
+                    'plan_installed_unavailable', name=name, category=type(exc).__name__))
             else:
                 item_warnings.extend(active_review.warnings)
                 for stage_version, check in zip(original_stages, active_review.stages):
                     current_to_target[(name, stage_version)] = check
         for stage_version in target_versions:
             if (name, stage_version) not in current_to_target:
-                item_warnings.append(f'{name}: compatibility is unverified for NetBox {stage_version}')
+                item_warnings.append(UpgradeMessage(
+                    '{name}: compatibility is unverified for NetBox {stage_version}',
+                    'plan_stage_unverified', name=name, stage_version=stage_version))
         plugin_changes.append(PlannedPlugin(name, original, proposed, is_enabled,
                                              is_selected, tuple(dict.fromkeys(item_warnings))))
         warnings.extend(item_warnings)
@@ -459,9 +490,13 @@ def build_upgrade_plan(
         stage_blockers = []
         for check in required:
             if check.status == 'blocked':
-                stage_blockers.append(f'{check.name}: {check.detail} ({check.installed}, requires {check.required})')
+                stage_blockers.append(UpgradeMessage(
+                    '{name}: {detail} ({installed}, requires {required})',
+                    'plan_prerequisite_blocked', name=check.name, detail=check.detail, installed=check.installed, required=check.required))
             elif check.status == 'unknown':
-                stage_warnings.append(f'{check.name}: {check.detail} ({check.required})')
+                stage_warnings.append(UpgradeMessage(
+                    '{name}: {detail} ({required})',
+                    'plan_prerequisite_unknown', name=check.name, detail=check.detail, required=check.required))
         checks = []
         active_versions = []
         for plugin in plugin_changes:
@@ -470,24 +505,44 @@ def build_upgrade_plan(
                 active_versions.append((plugin.package, active))
             check = current_to_target.get((plugin.package, version))
             if check is None:
-                stage_warnings.append(f'{plugin.package}: no verified compatibility evidence for NetBox {version}')
+                stage_warnings.append(UpgradeMessage(
+                    '{package}: no verified compatibility evidence for NetBox {version}',
+                    'plan_no_compatibility', package=plugin.package, version=version))
             else:
                 checks.append(check)
                 if check.status == 'blocked':
-                    stage_blockers.append(f'{plugin.package}=={check.version}: confirmed conflict on NetBox {version}')
+                    stage_blockers.append(UpgradeMessage(
+                        '{package}=={plugin_version}: confirmed conflict on NetBox {version}',
+                        'plan_conflict', package=plugin.package, plugin_version=check.version, version=version))
                 elif check.status == 'uncertain':
-                    stage_warnings.append(f'{plugin.package}=={check.version}: compatibility uncertain on NetBox {version}')
+                    stage_warnings.append(UpgradeMessage(
+                        '{package}=={plugin_version}: compatibility uncertain on NetBox {version}',
+                        'plan_uncertain', package=plugin.package, plugin_version=check.version, version=version))
         for plugin in plugin_changes:
             if last and plugin.selected and plugin.proposed_version is None:
-                stage_warnings.append(f'{plugin.package}: selected release cannot be verified')
+                stage_warnings.append(UpgradeMessage(
+                    '{package}: selected release cannot be verified',
+                    'plan_selected_unknown', package=plugin.package))
         instructions = (
-            ('Verify the pre-upgrade database/media backup and protected configuration snapshot',
-             f'Checkout the approved Git tag v{version} and run the official NetBox upgrade script',
-             'Validate HTTP, NetBox services and configured plugin loading')
+            (UpgradeMessage(
+                'Verify the pre-upgrade database/media backup and protected configuration snapshot',
+                'plan_verify_backups'),
+             UpgradeMessage(
+                 'Checkout the approved Git tag v{version} and run the official NetBox upgrade script',
+                 'plan_run_script', version=version),
+             UpgradeMessage(
+                 'Validate HTTP, NetBox services and configured plugin loading',
+                 'plan_verify_services'))
             if kind == 'netbox' else
-            ('Verify database/media backup and protected plugin requirements',
-             'Apply only approved plugin pins and rerun the supported NetBox upgrade process',
-             'Validate HTTP, NetBox services and configured plugin loading')
+            (UpgradeMessage(
+                'Verify database/media backup and protected plugin requirements',
+                'plan_verify_plugin_backups'),
+             UpgradeMessage(
+                 'Apply only approved plugin pins and rerun the supported NetBox upgrade process',
+                 'plan_apply_plugin_pins'),
+             UpgradeMessage(
+                 'Validate HTTP, NetBox services and configured plugin loading',
+                 'plan_verify_services'))
         )
         stages.append(UpgradeStage(kind, previous, version, tuple(active_versions), required,
                                    tuple(checks), instructions, tuple(dict.fromkeys(stage_warnings)),
@@ -497,9 +552,9 @@ def build_upgrade_plan(
         previous = version
 
     if not stages:
-        blockers.append('No NetBox or plugin changes selected')
+        blockers.append(UpgradeMessage('No NetBox or plugin changes selected', 'plan_no_changes'))
     if source_release != target_release and not tag_catalog:
-        blockers.append('No verified target Git tags are available')
+        blockers.append(UpgradeMessage('No verified target Git tags are available', 'plan_tags_unknown'))
     warnings = list(dict.fromkeys(warnings))
     blockers = list(dict.fromkeys(blockers))
     needs_confirmation = bool(warnings or any(

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
 
+from .upgrade_messages import UpgradeMessage
 from .netbox_version import read_netbox_version
 
 DEFAULT_NETBOX_ROOT = Path('/opt/netbox')
@@ -329,7 +330,9 @@ def _inspect_git(root: Path, runner: Callable, *, read_only: bool) -> GitInstall
     except (UpgradeDiscoveryError, OSError, RuntimeError) as exc:
         message = str(exc) if isinstance(exc, UpgradeDiscoveryError) else 'Cannot inspect NetBox Python runtime'
         raise UpgradeDiscoveryError(message, reason='python', blockers=blockers, version=version) from None
-    warnings = () if tag else ('HEAD is not tagged as the installed NetBox release; verify before upgrading',)
+    warnings = () if tag else (UpgradeMessage(
+        'HEAD is not tagged as the installed NetBox release; verify before upgrading',
+        'inventory_untagged'),)
     installation = GitNetBoxInstallation(root, version, commit, tag, reference, origin,
                                          python, python_version, local_paths, warnings)
     return GitInstallationInventory(installation, blockers)
@@ -363,7 +366,7 @@ def reviewed_python_range(netbox_version: str) -> tuple[tuple[int, int], tuple[i
     return requirements[:2] if requirements is not None else None
 
 
-LTREE_PREREQUISITE = 'PostgreSQL ltree/CREATE privilege'
+LTREE_PREREQUISITE = UpgradeMessage('PostgreSQL ltree/CREATE privilege', 'prerequisite_ltree')
 
 
 def check_prerequisites(target_version: str, python_version: str | None,
@@ -375,12 +378,14 @@ def check_prerequisites(target_version: str, python_version: str | None,
         raise ValueError('Target must be a specific stable NetBox release (X.Y.Z)')
     key = (int(match.group(1)), int(match.group(2)))
     if key[0] < 4:
-        return (Prerequisite('NetBox release', '>= 4.0', target_version,
-                             'blocked', 'NetBox versions before 4.0 are unsupported'),)
+        return (Prerequisite(UpgradeMessage('NetBox release', 'prerequisite_release'), '>= 4.0', target_version,
+                             'blocked', UpgradeMessage('NetBox versions before 4.0 are unsupported', 'prerequisite_unsupported')),)
     requirements = _OFFICIAL_REQUIREMENTS.get(key)
     if requirements is None:
-        return (Prerequisite('NetBox release', 'Official requirements review', target_version,
-                             'unknown', f'No reviewed requirements for {target_version}: {REQUIREMENTS_SOURCE}'),)
+        return (Prerequisite(UpgradeMessage('NetBox release', 'prerequisite_release'), UpgradeMessage('Official requirements review', 'prerequisite_review'), target_version,
+                             'unknown', UpgradeMessage(
+                                 'No reviewed requirements for {target_version}: {source}',
+                                 'prerequisite_unreviewed', target_version=target_version, source=REQUIREMENTS_SOURCE)),)
     py_min, py_max, pg_min, redis_min = requirements
 
     def fmt(v: tuple[int, int]) -> str:
@@ -388,21 +393,25 @@ def check_prerequisites(target_version: str, python_version: str | None,
 
     results = []
     for name, observed, minimum, maximum in (
-        ('Python (NetBox venv)', python_version, py_min, py_max),
-        ('PostgreSQL server', postgres_version, pg_min, None),
-        ('Redis server', redis_version, redis_min, None),
+        (UpgradeMessage('Python (NetBox venv)', 'prerequisite_python'), python_version, py_min, py_max),
+        (UpgradeMessage('PostgreSQL server', 'prerequisite_postgres'), postgres_version, pg_min, None),
+        (UpgradeMessage('Redis server', 'prerequisite_redis'), redis_version, redis_min, None),
     ):
         required = f'{fmt(minimum)}–{fmt(maximum)}' if maximum is not None else f'>= {fmt(minimum)}'
         parsed = _parse_version(observed)
         if parsed is None:
             results.append(Prerequisite(name, required, observed, 'unknown',
-                                        'Version not verified against the service used by NetBox'))
+                                        UpgradeMessage(
+                                            'Version not verified against the service used by NetBox',
+                                            'prerequisite_version_unknown')))
             continue
         minor = (parsed[0], parsed[1] if len(parsed) > 1 else 0)
         okay = minor >= minimum and (maximum is None or minor <= maximum)
         results.append(Prerequisite(name, required, observed, 'ok' if okay else 'blocked',
-                                    'Meets official version range' if okay else 'Incompatible version'))
+                                    UpgradeMessage('Meets official version range', 'prerequisite_version_ok') if okay else UpgradeMessage('Incompatible version', 'prerequisite_version_blocked')))
     if key >= (4, 7):
-        results.append(Prerequisite(LTREE_PREREQUISITE, 'ltree available and CREATE privilege',
-                                    None, 'unknown', 'Check extension and database permissions before upgrade'))
+        results.append(Prerequisite(LTREE_PREREQUISITE, UpgradeMessage('ltree available and CREATE privilege', 'prerequisite_ltree_required'),
+                                    None, 'unknown', UpgradeMessage(
+                                        'Check extension and database permissions before upgrade',
+                                        'prerequisite_ltree_check')))
     return tuple(results)

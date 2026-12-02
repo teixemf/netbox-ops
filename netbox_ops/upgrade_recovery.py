@@ -15,6 +15,7 @@ import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .upgrade_messages import UpgradeMessage
 from .backups import BackupManager
 from .config import Configuration
 from .services import SystemdServices
@@ -66,7 +67,7 @@ def _write_private(path: Path, data: bytes) -> None:
 def _read_config(root: Path, relative: str) -> bytes | None:
     path = root / relative
     if path.resolve() != path:
-        raise UpgradeExecutionError('Symlinked upgrade configuration is unsafe')
+        raise UpgradeExecutionError(UpgradeMessage('Symlinked upgrade configuration is unsafe', 'config_symlink'))
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -74,12 +75,12 @@ def _read_config(root: Path, relative: str) -> bytes | None:
     with os.fdopen(fd, 'rb') as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_CONFIG:
-            raise UpgradeExecutionError('Unsupported upgrade configuration file')
+            raise UpgradeExecutionError(UpgradeMessage('Unsupported upgrade configuration file', 'config_unsupported'))
         data = stream.read(_MAX_CONFIG + 1)
         after = os.fstat(stream.fileno())
         if len(data) > _MAX_CONFIG or (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (
                 after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-            raise UpgradeExecutionError('Upgrade configuration changed during capture')
+            raise UpgradeExecutionError(UpgradeMessage('Upgrade configuration changed during capture', 'config_changed'))
         return data
 
 

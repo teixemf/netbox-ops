@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass
 from typing import Callable
 
+from .upgrade_messages import UpgradeMessage
 from .upgrade_execution import UpgradeExecutionError
 from .upgrade_diagnostics import run_checked
 from .upgrade_process import run_managed
@@ -33,7 +34,7 @@ def pin_release_stages(plan: UpgradePlan, *,
     if (not plan.can_execute or not versions or len(set(versions)) != len(versions)
             or any(stage.kind != 'netbox' for stage in plan.stages)
             or any(not _RELEASE.fullmatch(version) for version in versions)):
-        raise UpgradeExecutionError('Invalid NetBox release stages')
+        raise UpgradeExecutionError(UpgradeMessage('Invalid NetBox release stages', 'git_release_stages'))
     refs = [f'refs/tags/v{version}' for version in versions]
     wanted = set(refs) | {ref + '^{}' for ref in refs}
     env = {key: value for key, value in os.environ.items()
@@ -50,9 +51,11 @@ def pin_release_stages(plan: UpgradePlan, *,
         fields = line.split('\t')
         if (len(fields) != 2 or not _SHA.fullmatch(fields[0])
                 or fields[1] not in wanted or fields[1] in found):
-            raise UpgradeExecutionError('Invalid official release reference response')
+            raise UpgradeExecutionError(UpgradeMessage('Invalid official release reference response', 'git_reference_response'))
         found[fields[1]] = fields[0]
     if any(ref not in found for ref in refs):
-        raise UpgradeExecutionError('An approved release is missing from the official remote')
+        raise UpgradeExecutionError(UpgradeMessage(
+            'An approved release is missing from the official remote',
+            'git_approved_missing'))
     return tuple(PinnedStage(version, found.get(ref + '^{}', found[ref]))
                  for version, ref in zip(versions, refs))

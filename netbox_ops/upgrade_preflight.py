@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
+from .upgrade_messages import UpgradeMessage, diagnostic_error_message, diagnostic_prefix
 from .config import Configuration
 from .plugin_compatibility import CompatibilityError, DependencyPreflight, isolated_dependency_preflight
 from .plugin_inventory import normalize_name
@@ -28,7 +29,9 @@ def target_requirements(pinned: PinnedStage, scratch: Path, *, git: Callable = _
     git(scratch, ['fetch', '--depth=1', '--no-tags', '--', OFFICIAL_REMOTE,
                   'refs/tags/v' + pinned.version], timeout=180)
     if git(scratch, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}']) != pinned.commit:
-        raise UpgradeExecutionError('Target release commit changed during dependency review')
+        raise UpgradeExecutionError(UpgradeMessage(
+            'Target release commit changed during dependency review',
+            'preflight_commit_changed'))
     return git(scratch, ['show', pinned.commit + ':requirements.txt']).encode('utf-8')
 
 
@@ -83,26 +86,39 @@ def review_plan_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
                   (PinnedStage(live.version, live.commit),))
         with tempfile.TemporaryDirectory(prefix='netbox-ops-plan-') as temp:
             for index, (stage, pinned) in enumerate(zip(plan.stages, stages, strict=True)):
-                prefix = f'NetBox {stage.netbox_version}: '
+                prefix = f'NetBox {stage.netbox_version}'
                 if pinned.version != stage.netbox_version:
-                    raise UpgradeExecutionError('Dependency review release mismatch')
+                    raise UpgradeExecutionError(UpgradeMessage('Dependency review release mismatch', 'preflight_release_mismatch'))
                 core = (core_reader(pinned, Path(temp) / f'git-{index}') if stage.kind == 'netbox'
                         else _read_config(live.root, 'requirements.txt'))
                 if core is None:
-                    raise UpgradeExecutionError('NetBox core requirements are missing')
+                    raise UpgradeExecutionError(UpgradeMessage('NetBox core requirements are missing', 'preflight_core_missing'))
                 evidence = LtreeEvidence('not-required')
                 if tuple(map(int, stage.netbox_version.split('.')[:2])) >= (4, 7):
                     evidence = ltree_probe(cfg, live) if cfg is not None else LtreeEvidence('unknown')
                     if evidence.status != 'installed' and (evidence.status != 'available' or stage.kind != 'netbox'):
                         guidance = {
-                            'missing': 'extension files unavailable; ask the DBA to install the matching PostgreSQL extension package',
-                            'permission': 'migration role lacks extension creation privileges; ask the DBA',
-                            'unusable': 'extension type or schema/search path unusable; ask the DBA',
-                            'mismatch': 'database or runtime does not match the backup target',
-                            'available': 'extension not installed; plugin-only operation cannot create core extensions',
-                            'unknown': 'extension prerequisites unverified; inspect database connection and permissions',
+                            'missing': UpgradeMessage(
+                                'extension files unavailable; ask the DBA to install the matching PostgreSQL extension package',
+                                'preflight_extension_files'),
+                            'permission': UpgradeMessage(
+                                'migration role lacks extension creation privileges; ask the DBA',
+                                'preflight_extension_privileges'),
+                            'unusable': UpgradeMessage(
+                                'extension type or schema/search path unusable; ask the DBA',
+                                'preflight_extension_schema'),
+                            'mismatch': UpgradeMessage(
+                                'database or runtime does not match the backup target',
+                                'preflight_extension_target'),
+                            'available': UpgradeMessage(
+                                'extension not installed; plugin-only operation cannot create core extensions',
+                                'preflight_extension_plugins'),
+                            'unknown': UpgradeMessage(
+                                'extension prerequisites unverified; inspect database connection and permissions',
+                                'preflight_extension_unknown'),
                         }
-                        blockers.append(prefix + 'PostgreSQL ltree: ' + guidance.get(evidence.status, 'unverified'))
+                        blockers.append(diagnostic_prefix(prefix, diagnostic_prefix(
+                            'PostgreSQL ltree', guidance.get(evidence.status, UpgradeMessage('unverified', 'preflight_unverified')))))
                 ltree = evidence.status
                 ltree_fields = dict(ltree_details=evidence.details, ltree_identity=evidence.identity,
                                     ltree_admin_port=evidence.admin_port)
@@ -112,7 +128,9 @@ def review_plan_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
                 if not plan.can_execute:
                     reviews.append(StageDependencyReview(
                         stage.netbox_version, pinned.commit, hashlib.sha256(core).hexdigest(), (),
-                        DependencyPreflight('not-run', 'Plan has independent compatibility or prerequisite blockers'),
+                        DependencyPreflight('not-run', UpgradeMessage(
+                            'Plan has independent compatibility or prerequisite blockers',
+                            'preflight_plan_blocked')),
                         (), ltree, local_diagnostics=diagnostics, **ltree_fields,
                     ))
                     continue
@@ -120,11 +138,11 @@ def review_plan_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
                     pins = prepare_plugin_upgrade(plan, local, core,
                                                   stage_index=index if stage.kind == 'netbox' else None)
                 except UpgradeExecutionError as exc:
-                    blockers.append(prefix + str(exc))
+                    blockers.append(diagnostic_prefix(prefix, diagnostic_error_message(exc)))
                     overlaps = exc.overlaps if isinstance(exc, RequirementOverlapError) else ()
                     reviews.append(StageDependencyReview(
                         stage.netbox_version, pinned.commit, hashlib.sha256(core).hexdigest(), (),
-                        DependencyPreflight('not-run', 'Requirements could not be safely prepared'),
+                        DependencyPreflight('not-run', UpgradeMessage('Requirements could not be safely prepared', 'preflight_requirements')),
                         (), ltree, overlaps, diagnostics, **ltree_fields,
                     ))
                     continue
@@ -132,14 +150,16 @@ def review_plan_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
                 scratch.mkdir(mode=0o700)
                 result = _review_resolution(pins, live, scratch, resolver, download)
                 if result.status == 'blocked':
-                    blockers.append(prefix + 'Python dependency resolution confirmed a conflict')
+                    blockers.append(diagnostic_prefix(prefix, UpgradeMessage('Python dependency resolution confirmed a conflict', 'preflight_conflict')))
                 elif result.status != 'passed' or not result.checked_core:
-                    warnings.append(prefix + 'Full dependency resolution is uncertain; refresh before executing')
+                    warnings.append(diagnostic_prefix(prefix, UpgradeMessage(
+                        'Full dependency resolution is uncertain; refresh before executing',
+                        'preflight_uncertain')))
                     # No approved full dependency set means execution cannot safely
                     # choose additional versions later, even with compatibility consent.
-                    blockers.append(prefix + 'Cannot verify the complete dependency set')
+                    blockers.append(diagnostic_prefix(prefix, UpgradeMessage('Cannot verify the complete dependency set', 'preflight_incomplete')))
                     if result.detail.startswith('Isolated python-ldap wheel build'):
-                        blockers.append(prefix + result.detail)
+                        blockers.append(diagnostic_prefix(prefix, result.detail))
                 expected = dict(result.packages if result.status == 'passed' and result.checked_core else pins.expected)
                 changes = tuple(sorted((name, previous.get(name), version)
                                        for name, version in expected.items() if previous.get(name) != version))
@@ -150,9 +170,9 @@ def review_plan_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
     except UpgradeExecutionError as exc:
         # These helpers raise fixed local messages; never display arbitrary
         # subprocess output, URLs, or requirements content.
-        blockers.append(str(exc))
+        blockers.append(diagnostic_error_message(exc))
     except (CompatibilityError, OSError, ValueError, TypeError):
-        blockers.append('Cannot complete read-only dependency review')
+        blockers.append(UpgradeMessage('Cannot complete read-only dependency review', 'preflight_failed'))
     draft = replace(plan, dependency_reviews=tuple(reviews), warnings=tuple(dict.fromkeys(warnings)),
                     blockers=tuple(dict.fromkeys(blockers)),
                     requires_strong_confirmation=bool(warnings) or plan.requires_strong_confirmation)

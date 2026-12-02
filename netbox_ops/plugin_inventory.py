@@ -19,6 +19,7 @@ from email.parser import Parser
 from pathlib import Path
 from typing import Sequence
 
+from .upgrade_messages import UpgradeMessage
 from .upgrade_discovery import GitNetBoxInstallation, inspect_git_installation
 from .services import ExclusiveLock, ServiceError, upgrade_recovery_pending, write_audit
 
@@ -290,7 +291,9 @@ def inventory_plugins(installation: GitNetBoxInstallation, *,
     warnings = []
     proposals = []
     if enabled is None:
-        warnings.append('Cannot statically determine enabled PLUGINS; review configuration.py')
+        warnings.append(UpgradeMessage(
+            'Cannot statically determine enabled PLUGINS; review configuration.py',
+            'inventory_configuration'))
     groups = {}
     for item in declared:
         groups.setdefault(normalize_name(item.name), []).append(item)
@@ -304,30 +307,44 @@ def inventory_plugins(installation: GitNetBoxInstallation, *,
     for plugin in enabled or ():
         package = resolve_plugin_package(installed, plugin)
         if package is None:
-            warnings.append('Cannot reliably map an enabled plugin to one installed package')
+            warnings.append(UpgradeMessage(
+                'Cannot reliably map an enabled plugin to one installed package',
+                'inventory_package_unknown'))
             continue
         key = normalize_name(package.name)
         if any(normalize_name(egg) == key for egg in
                re.findall(r'[#&]egg=([A-Za-z0-9_.-]+)', text, flags=re.IGNORECASE)):
-            warnings.append(f'{package.name}: possible VCS requirement needs manual review')
+            warnings.append(UpgradeMessage(
+                '{package}: possible VCS requirement needs manual review',
+                'inventory_vcs', package=package.name))
             continue
         entries = groups.get(key, ())
         if len(entries) > 1:
-            warnings.append(f'Duplicate requirement for {package.name}; manual review needed')
+            warnings.append(UpgradeMessage(
+                'Duplicate requirement for {package}; manual review needed',
+                'inventory_duplicate', package=package.name))
             continue
         if entries and entries[0].kind == 'pinned':
             if entries[0].version != package.version:
-                warnings.append(f'{package.name}: installed version differs from exact requirement')
+                warnings.append(UpgradeMessage(
+                    '{package}: installed version differs from exact requirement',
+                    'inventory_pin_difference', package=package.name))
             continue
         if entries and entries[0].kind != 'bare':
-            warnings.append(f'{package.name}: complex requirement needs manual review')
+            warnings.append(UpgradeMessage(
+                '{package}: complex requirement needs manual review',
+                'inventory_complex', package=package.name))
             continue
         if not _VERSION.fullmatch(package.version):
-            warnings.append(f'{package.name}: installed version cannot be pinned safely')
+            warnings.append(UpgradeMessage(
+                '{package}: installed version cannot be pinned safely',
+                'inventory_pin_unsafe', package=package.name))
             continue
         if not entries:
             if unknown_sources:
-                warnings.append(f'{package.name}: other requirements sources need review before adding a pin')
+                warnings.append(UpgradeMessage(
+                    '{package}: other requirements sources need review before adding a pin',
+                    'inventory_pin_sources', package=package.name))
                 continue
             proposals.append(PinProposal(package.name, package.version, None, '',
                                          f'{package.name}=={package.version}{newline}'))
