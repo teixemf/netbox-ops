@@ -8,7 +8,7 @@ from pathlib import Path
 
 from netbox_ops.plugin_compatibility import (
     CompatibilityDeclaration, CompatibilityError, DependencyPreflight,
-    _check_specifiers, assess_compatibility, assess_upgrade_stages,
+    _check_specifiers, assess_compatibility, assess_python_feasibility, assess_upgrade_stages,
     discover_stable_releases, fetch_pypi_json, isolated_dependency_preflight,
 )
 
@@ -42,6 +42,70 @@ class CompatibilityTests(unittest.TestCase):
         self.assertTrue(_check_specifiers('==4.5.*', '4.5.2'))
         self.assertIsNone(_check_specifiers('>=4.5; extra == "dev"', '4.6.0'))
         self.assertIsNone(_check_specifiers('===abc', '4.6.0'))
+
+    def test_shared_python_checks_patch_intersections(self):
+        def requirements(spec):
+            metadata = {'info': {**META['info'], 'requires_python': spec}}
+            return self.assess(metadata=metadata, published_files=[{}]).python_requirements
+
+        for first, second, status, witness in (
+            ('>=3.12,<3.13', '>=3.13,<3.14', 'disjoint', None),
+            ('>=3.12.2,<3.13', '>=3.12.3,<3.12.4', 'installed', '3.12.3'),
+            ('>=3.12.5,<3.12.9,!=3.12.7', '>=3.12.7,<3.12.9', 'alternative', '3.12.8'),
+            ('>=3.12.5,<3.12.9,!=3.12.7', '>=3.12.7,<3.12.8', 'disjoint', None),
+            ('~=3.12.50,!=3.12.50', '==3.12.51.*', 'alternative', '3.12.51'),
+            ('~=3.12.50.0', '>3.12.50', 'disjoint', None),
+        ):
+            with self.subTest(first=first, second=second):
+                result = assess_python_feasibility('4.7.3', '3.12.3', (requirements(first), requirements(second)))
+                self.assertEqual((result.status, result.witness), (status, witness))
+
+    def test_shared_python_checks_release_and_alternative_files(self):
+        metadata = {'info': {**META['info'], 'requires_python': '>=3.12.5'}}
+        files = [{'requires_python': '<3.12.5'}, {'requires_python': '==3.12.6'},
+                 {'requires_python': '==3.12.3', 'yanked': True}]
+        release = self.assess(metadata=metadata, published_files=files)
+        other = self.assess(published_files=[{'requires_python': '<3.12.7'}])
+        result = assess_python_feasibility('4.7.3', '3.12.3', (release.python_requirements, other.python_requirements))
+        self.assertEqual((result.status, result.witness), ('alternative', '3.12.6'))
+        self.assertEqual(release.status, 'blocked')
+
+    def test_shared_python_keeps_unverified_metadata_explicit(self):
+        unknowns = (
+            {'metadata': None, 'published_files': [{'requires_python': '>=3.13'}]},
+            {'metadata': {'info': {**META['info'], 'version': '2.0.1'}}, 'published_files': [{}]},
+            {'metadata': {'info': {**META['info'], 'requires_python': '>=3.12rc1'}}, 'published_files': [{}]},
+            {'metadata': {'info': {**META['info'], 'requires_python': None}}, 'published_files': None},
+            {'published_files': [{'requires_python': '<3.12'}], 'files_complete': False},
+            {'published_files': [{}, {'requires_python': {'invalid': True}}]},
+        )
+        for options in unknowns:
+            with self.subTest(options=options):
+                uncertain = self.assess(**options).python_requirements
+                result = assess_python_feasibility('4.7.3', '3.12.3', (uncertain,))
+                self.assertEqual(result.status, 'unknown')
+                exact = {'info': {**META['info'], 'requires_python': '>=3.15'}}
+                excluded = self.assess(metadata=exact, published_files=[]).python_requirements
+                result = assess_python_feasibility('4.7.3', '3.12.3', (uncertain, excluded))
+                self.assertEqual(result.status, 'disjoint')
+
+    def test_shared_python_fallback_and_bounded_work(self):
+        info = {**META['info'], 'requires_python': None}
+        fallback = self.assess(metadata={'info': info}, published_files=[{}]).python_requirements
+        self.assertTrue(fallback.fallback)
+        self.assertEqual(assess_python_feasibility('4.5.1', '3.12.3', (fallback,)).status, 'installed')
+        unconfirmed = self.assess(metadata={'info': {**info, 'requires_dist': []}},
+                                  published_files=[{}]).python_requirements
+        self.assertFalse(unconfirmed.fallback)
+        self.assertEqual(assess_python_feasibility('4.5.1', '3.12.3', (unconfirmed,)).status, 'unknown')
+        self.assertEqual(assess_python_feasibility('5.0.0', '3.12.3', (fallback,)).status, 'unreviewed')
+        files = [{'requires_python': f'==3.13.{i}'} for i in range(65)]
+        many_files = self.assess(published_files=files).python_requirements
+        self.assertEqual(assess_python_feasibility('4.7.3', '3.12.3', (many_files,)).status, 'limit')
+        requirement = '!=3.12.3,' + ','.join(f'!=3.13.{i * 3}' for i in range(55))
+        many_clauses = self.assess(metadata={'info': {**info, 'requires_python': requirement}},
+                                   published_files=[{}]).python_requirements
+        self.assertEqual(assess_python_feasibility('4.7.3', '3.12.3', (many_clauses,)).status, 'limit')
 
     def test_pypi_latest_excludes_yanked_prereleases_and_empty(self):
         project = {'releases': {

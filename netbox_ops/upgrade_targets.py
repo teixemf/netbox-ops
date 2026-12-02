@@ -15,8 +15,9 @@ from urllib.error import HTTPError, URLError
 
 from .config import Configuration
 from .plugin_compatibility import (
-    CompatibilityError, CompatibilityEvidence, ReleaseCatalog, _release_key,
-    discover_stable_releases, fetch_pypi_json, fetch_release_declaration, review_plugin_upgrade,
+    CompatibilityError, CompatibilityEvidence, PythonFeasibility, PythonRequirements, ReleaseCatalog,
+    _release_key, assess_python_feasibility, discover_stable_releases, fetch_pypi_json,
+    fetch_release_declaration, review_plugin_upgrade,
 )
 from .upgrade_discovery import LTREE_PREREQUISITE, Prerequisite, check_prerequisites
 from .upgrade_execution import UpgradeExecutionError
@@ -78,6 +79,17 @@ class TargetSelection:
 
 
 @dataclass(frozen=True)
+class StagePythonAssessment:
+    netbox: str
+    installed: str
+    feasibility: PythonFeasibility
+
+    @property
+    def status(self) -> str:
+        return {'installed': 'supported', 'disjoint': 'conflict'}.get(self.feasibility.status, 'warning')
+
+
+@dataclass(frozen=True)
 class TargetAssessment:
     status: str  # supported | warning | conflict | unchecked
     availability: str  # installed | verified | unavailable | unknown
@@ -85,6 +97,8 @@ class TargetAssessment:
     pending: bool = False
     prerequisites: tuple[tuple[str, Prerequisite], ...] = ()
     ltree: LtreeEvidence | None = None
+    python_requirements: PythonRequirements | None = None
+    python_stages: tuple[StagePythonAssessment, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -358,18 +372,18 @@ class TargetModel:
                       if key is not None and _release_key(item.version) > key)
         return (*newer, installed)
 
-    def _plugin(self, package, version, netbox, budget) -> TargetAssessment:
+    def _plugin(self, package, version, netbox, budget, *, assess_baseline=False) -> TargetAssessment:
         installed = dict(self.installed.plugins)[package]
         python = self.context.installation.python_version
-        key = (package, version, netbox, python)
-        if key in self._assessments:
-            self._assessments.move_to_end(key)
-            return self._assessments[key]
-        if version == installed and netbox == self.installed.netbox and not self.runtime_changed:
+        if not assess_baseline and version == installed and netbox == self.installed.netbox and not self.runtime_changed:
             # The observed installed combination is a baseline, not a fresh
             # compatibility certification. Do not spend remote requests on it.
             return TargetAssessment('supported', 'installed', (
                 _evidence('Installed combination', 'Unchanged installed combination; not revalidated', 'supports'),))
+        key = (package, version, netbox, python)
+        if key in self._assessments:
+            self._assessments.move_to_end(key)
+            return self._assessments[key]
         if _release_key(version) is None:
             return TargetAssessment('warning', 'installed' if version == installed else 'unknown',
                                     (_evidence('Release', 'Installed version cannot be compared safely', 'unknown'),))
@@ -393,15 +407,17 @@ class TargetModel:
                                     (_evidence('Discovery', 'Plugin compatibility unavailable', 'unknown'),))
         availability = 'installed' if version == installed else review.release_status
         evidence = [_evidence('Release', warning, 'warns') for warning in review.warnings]
+        requirements = None
         if review.stages:
             stage = review.stages[0]
+            requirements = stage.python_requirements
             evidence.extend(_evidence(item.source, item.detail, item.status) for item in stage.evidence)
             status = stage.preliminary_status
         else:
             status = 'warning'
         if status != 'conflict' and availability not in ('verified', 'installed'):
             status = 'warning'
-        result = TargetAssessment(status, availability, tuple(evidence))
+        result = TargetAssessment(status, availability, tuple(evidence), python_requirements=requirements)
         # Cache completed evidence, but allow network failures to be retried.
         if review.release_status in ('verified', 'unavailable') and not any(
             'Cannot retrieve' in item or 'Cannot verify' in item for item in review.warnings
@@ -445,6 +461,13 @@ class TargetModel:
                  status == 'available' and native_creation else 'blocked')
         return Prerequisite(LTREE_PREREQUISITE, 'installed and usable', status, check, detail)
 
+    def _stage_python(self, stage, plugin_rows, *, incomplete_inventory):
+        installed = self.context.installation.python_version
+        requirements = [row.assessment.python_requirements for row in plugin_rows]
+        if incomplete_inventory:
+            requirements.append(None)
+        return StagePythonAssessment(stage, installed, assess_python_feasibility(stage, installed, requirements))
+
     def _netbox(self, selection, plugin_rows, budget) -> TargetAssessment:
         target = selection.netbox
         availability = ('installed' if target == self.installed.netbox else
@@ -453,6 +476,8 @@ class TargetModel:
         evidence = []
         statuses = []
         prerequisites = []
+        python_stages = []
+        pending = False
         ltree = None
         if availability not in ('installed', 'verified'):
             statuses.append('warning')
@@ -466,6 +491,7 @@ class TargetModel:
                 statuses.append('conflict')
                 evidence.append(_evidence('Upgrade path', str(exc), 'blocks'))
         for stage in path:
+            budget.take(0)
             for item in check_prerequisites(
                 stage, self.context.installation.python_version,
                 postgres_version=self.context.postgres, redis_version=self.context.redis,
@@ -482,31 +508,52 @@ class TargetModel:
             for detail in ltree.details:
                 evidence.append(_evidence('PostgreSQL ltree', detail,
                                           'supports' if ltree.status == 'installed' else 'unknown'))
-        # Earlier stages still run installed plugin versions, not final pins.
-        earlier = [TargetRow(name, version, version, self._plugin(name, version, stage, budget))
-                   for stage in path[:-1] for name, version in self.installed.plugins]
-        for row in (*plugin_rows, *earlier):
-            statuses.append(row.assessment.status)
-            if row.assessment.status != 'supported':
+        assess_python = selection != self.installed or self.runtime_changed
+        incomplete_inventory = self.context.plugin_selection_incomplete
+        unchanged_runtime = target == self.installed.netbox and not self.runtime_changed
+        baseline = tuple(row for row in plugin_rows if unchanged_runtime and row.current == row.target)
+        for stage in path:
+            final = stage == path[-1]
+            # Installed pins stay active until the final stage.
+            rows = plugin_rows if final else tuple(
+                TargetRow(name, version, version, self._plugin(name, version, stage, budget))
+                for name, version in self.installed.plugins)
+            if final and baseline:
+                affected = tuple(row for row in rows if row.current != row.target)
+            else:
+                affected = rows
+            if assess_python:
+                python = self._stage_python(stage, affected, incomplete_inventory=incomplete_inventory)
+                if final and baseline and python.feasibility.status == 'alternative':
+                    # An alternative interpreter would also affect unchanged plugins.
+                    affected += tuple(replace(row, assessment=self._plugin(
+                        row.component, row.target, stage, budget, assess_baseline=True))
+                        for row in baseline)
+                    python = self._stage_python(stage, affected, incomplete_inventory=incomplete_inventory)
+                python_stages.append(python)
+                statuses.append(python.status)
+            for row in affected:
+                pending |= row.assessment.pending
+                statuses.append(row.assessment.status)
+                if row.assessment.status == 'supported':
+                    continue
+                source = row.component if final else f'{stage}: {row.component}'
                 reasons = [item for item in row.assessment.evidence
                            if item.status in ('blocks', 'warns', 'unknown')]
                 for item in reasons:
-                    evidence.append(_evidence(row.component or 'NetBox',
-                                              f'{row.target}: {item.source}: {item.detail}', item.status))
+                    evidence.append(_evidence(source, f'{row.target}: {item.source}: {item.detail}', item.status))
                 if not reasons:
-                    evidence.append(_evidence(row.component or 'NetBox',
-                                              f'{row.target}: {row.assessment.status}',
+                    evidence.append(_evidence(source, f'{row.target}: {row.assessment.status}',
                                               'blocks' if row.assessment.status == 'conflict' else 'warns'))
         inventory_warnings = self.context.inventory.warnings if self.context.inventory else ()
         for finding in (*self.context.installation.warnings, *inventory_warnings):
             statuses.append('warning')
             evidence.append(_evidence('Local inventory', finding, 'warns'))
-        if self.context.plugin_selection_incomplete:
+        if incomplete_inventory:
             statuses.append('warning')
             evidence.append(_evidence('Inventory', 'Some configured plugins could not be reliably mapped', 'unknown'))
-        return TargetAssessment(_status(statuses), availability, tuple(evidence),
-                                any(row.assessment.pending for row in (*plugin_rows, *earlier)),
-                                tuple(prerequisites), ltree)
+        return TargetAssessment(_status(statuses), availability, tuple(evidence), pending,
+                                tuple(prerequisites), ltree, python_stages=tuple(python_stages))
 
     def _rows(self, selection, budget):
         current = dict(self.installed.plugins)

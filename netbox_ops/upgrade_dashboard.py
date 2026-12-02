@@ -303,13 +303,27 @@ class UpgradeDashboard:
                         {'ready': 'success', 'blocked': 'failure', 'needs_confirmation': 'warning'}[status])
         return self.t('upgrade_plan_status', status=self.t('upgrade_status_not_checked')), 'muted'
 
+    def _python_stage_line(self, stage, *, compact=False):
+        status = stage.feasibility.status
+        suffix = '_short' if compact and status in ('installed', 'alternative') else ''
+        return (self.t('ut_python_stage_' + status + suffix, stage=stage.netbox,
+                       installed=stage.installed, witness=stage.feasibility.witness),
+                _STYLES[stage.status])
+
+    def _python_stage_finding(self, stages):
+        return next((stage for status in ('disjoint', 'alternative', 'limit', 'unknown', 'unreviewed')
+                     for stage in stages if stage.feasibility.status == status), None)
+
+    def _python_next(self, stage):
+        status = stage.feasibility.status
+        action = status if status in ('disjoint', 'alternative', 'limit') else 'unknown'
+        return self.t('ut_python_next_' + action), 'muted'
+
     def _plan_lines(self):
         t = self.t
         lines = [self._readiness()]
         if not self._plan_matches():
             lines.extend(self._inventory_lines())
-            if self._enabled('validate'):
-                lines.append((t('ut_validate_next'), 'muted'))
             return lines
         plan = self.plan
         if plan.blockers or plan.warnings:
@@ -373,6 +387,8 @@ class UpgradeDashboard:
             status = self.snapshot.status
             preliminary = (t('ut_preliminary_status', status=t('ut_' + status)), _STYLES[status])
             no_changes = self._no_changes()
+            stages = self.snapshot.rows[0].assessment.python_stages
+            stage_finding = self._python_stage_finding(stages)
             for row in self.snapshot.rows:
                 reasons = [e for e in row.assessment.evidence if e.status == 'blocks']
                 if reasons:
@@ -386,11 +402,14 @@ class UpgradeDashboard:
                                   self._row_status(material)[1]))
                 elif self.snapshot.warnings and not no_changes:
                     lines.append((self.snapshot.warnings[0], 'warning'))
+            lines.extend(self._python_stage_line(stage) for stage in stages)
+            if stage_finding:
+                lines.append(self._python_next(stage_finding))
             if self._discovery_incomplete() or self.snapshot.partial:
                 lines.append((t('ut_discovery_incomplete_retry'), 'warning'))
             if not no_changes:
                 lines.append(preliminary)
-            if self._enabled('validate'):
+            if self._enabled('validate') and stage_finding is None:
                 lines.append((t('ut_validate_next'), 'muted'))
         elif self._discovery_incomplete() and self.future is None:
             lines.append((t('ut_discovery_incomplete_retry'), 'warning'))
@@ -399,10 +418,15 @@ class UpgradeDashboard:
         return lines
 
     def _component_lines(self, row):
+        stages = row.assessment.python_stages
+        finding = self._python_stage_finding(stages)
+        actions = [self._python_next(finding)] if finding else []
         return [(self._name(row.component), 'title'),
                 (f'{self.t("ut_col_current")}: {row.current}', 'muted'),
                 (f'{self.t("ut_col_target")}: {row.target}', 'muted'),
                 (self._status(row.assessment), _STYLES[row.assessment.status]),
+                *(self._python_stage_line(stage) for stage in stages),
+                *actions,
                 *((f'{item.source}: {item.detail}',
                    {'blocks': 'failure', 'warns': 'warning', 'unknown': 'warning'}.get(item.status, 'muted'))
                   for item in row.assessment.evidence)]
@@ -425,8 +449,11 @@ class UpgradeDashboard:
         result = [(f'{name}  {version}', 'title'), (state, style)]
         if row.component is not None and self.model is not None:
             result.append((f'NetBox: {self.model.selection.netbox}', 'muted'))
+        stage_finding = self._python_stage_finding(row.assessment.python_stages)
         reason = self._primary_reason(row) if style in ('warning', 'failure') else None
-        if reason:
+        if stage_finding and (stage_finding.status == 'conflict' or not reason or reason[1] != 'failure'):
+            result.append(self._python_stage_line(stage_finding))
+        elif reason:
             result.append(reason)
         checks = row.assessment.prerequisites
         # Exact validated prerequisites replace preliminary runtime checks only
@@ -510,6 +537,11 @@ class UpgradeDashboard:
                 if detail:
                     reason = (f'{self._name(row.component)}: {detail[0]}', detail[1])
                     break
+            stages = rows[0].assessment.python_stages
+            stage_finding = self._python_stage_finding(stages)
+            if stage_finding and (stage_finding.status == 'conflict' or not reason or reason[1] != 'failure'):
+                reason = self._python_stage_line(stage_finding, compact=compact)
+                next_step = self._python_next(stage_finding)
             if reason is None and self.snapshot.retrieval_diagnostics:
                 reason = (self.snapshot.retrieval_diagnostics[0], 'warning')
             if reason is None and self.snapshot.warnings and (not self._no_changes() or self._discovery_incomplete()):
@@ -517,7 +549,9 @@ class UpgradeDashboard:
             if reason is None and affected:
                 reason = (f'{self._name(affected[0].component)}: {t("ut_discovery_reason_unavailable")}',
                           self._row_status(affected[0])[1])
-            if self._discovery_incomplete() or self.snapshot.partial:
+            if reason is None and stages:
+                reason = self._python_stage_line(stages[-1], compact=compact)
+            if next_step is None and (self._discovery_incomplete() or self.snapshot.partial):
                 next_step = (t('ut_discovery_retry'), 'muted')
         if next_step is None and self._discovery_incomplete() and self.future is None:
             next_step = (t('ut_discovery_retry'), 'muted')
@@ -593,6 +627,12 @@ class UpgradeDashboard:
 
     def _evidence(self, row):
         lines = [(self.t('ut_preliminary'), 'section'), *self._component_lines(row), *self._inventory_lines()]
+        if row.component is not None and not self._plan_matches():
+            stages = self._rows()[0].assessment.python_stages
+            lines.extend(self._python_stage_line(stage) for stage in stages)
+            finding = self._python_stage_finding(stages)
+            if finding:
+                lines.append(self._python_next(finding))
         if self._discovery_incomplete():
             lines.extend([(self.t('ut_discovery_heading'), 'section'),
                           *self._discovery_lines(100, compact=False)])
@@ -871,7 +911,8 @@ class UpgradeDashboard:
             duplicates = {(row.component, f'{row.target}: {item.source}: {item.detail}', item.status)
                           for row in rows if row.component is not None
                           for item in row.assessment.evidence}
-            groups = []
+            groups = [(0 if stage.status == 'conflict' else 1, [self._python_stage_line(stage)])
+                      for stage in rows[0].assessment.python_stages if stage.status != 'supported']
             for row in rows:
                 evidence = [item for item in row.assessment.evidence
                             if full or item.status in ('blocks', 'unknown', 'warns')]
@@ -881,7 +922,8 @@ class UpgradeDashboard:
                 if full:
                     lines.extend(self._component_lines(row))
                     continue
-                if not evidence and row.assessment.status in ('warning', 'conflict', 'unchecked'):
+                if (not evidence and not row.assessment.python_stages
+                        and row.assessment.status in ('warning', 'conflict', 'unchecked')):
                     if row.component is not None or not duplicates:
                         groups.append((1, [(f'{self._name(row.component)} {row.target}: '
                                             + t('ut_discovery_reason_unavailable'), 'warning')]))
@@ -1049,7 +1091,10 @@ class UpgradeDashboard:
         reasons = sorted((item for item in row.assessment.evidence
                           if item.status in ('blocks', 'warns', 'unknown')),
                          key=lambda item: {'blocks': 0, 'warns': 1, 'unknown': 2}[item.status])
-        if reasons:
+        stage_finding = self._python_stage_finding(row.assessment.python_stages)
+        if stage_finding and (stage_finding.status == 'conflict' or not reasons or reasons[0].status != 'blocks'):
+            notes.append(self._python_stage_line(stage_finding, compact=True)[0])
+        elif reasons:
             notes.append(f'{reasons[0].source}: {reasons[0].detail}')
         for name, match in (('latest', row.target == latest),
                             ('suggested', row.target == suggested),

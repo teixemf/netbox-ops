@@ -428,6 +428,45 @@ class UpgradeTuiTests(InterfaceFixture):
                     self.assertTrue(any(attr == curses.A_REVERSE for _, _, _, attr in frame))
                     self.assertEqual(screen.wait_ms, -1)
 
+    def test_stage_python_finding_and_action_render_in_both_languages(self):
+        from netbox_ops.plugin_compatibility import PythonFeasibility
+        from netbox_ops.upgrade_targets import StagePythonAssessment
+
+        for language in LANGUAGES:
+            for finding, status, witness, style in (
+                ('installed', 'supported', '3.12.3', 'success'),
+                ('alternative', 'warning', '3.12.4', 'warning'),
+                ('disjoint', 'conflict', None, 'failure'),
+                ('unknown', 'warning', None, 'warning'),
+                ('limit', 'warning', None, 'warning'),
+            ):
+                with self.subTest(language=language, finding=finding):
+                    dashboard, menu = self._dashboard(language=language)
+                    model = dashboard.model
+                    result = model.evaluate(model.request('suggest'))
+                    self.assertTrue(model.accept(result))
+                    core, plugin = result.rows
+                    stage = StagePythonAssessment(core.target, '3.12.3', PythonFeasibility(finding, witness))
+                    core = replace(core, assessment=replace(core.assessment, status=status, python_stages=(stage,)))
+                    dashboard.snapshot = replace(result, rows=(core, plugin), status=status)
+                    message = menu.t('ut_python_stage_' + finding, stage=core.target, installed='3.12.3',
+                                     witness=witness)
+                    self.assertIn((message, style), dashboard._summary_lines(dashboard._rows()))
+                    self.assertIn((message, style), dashboard._component_lines(core))
+                    self.assertIn((message, style), dashboard._overview_lines())
+                    if finding != 'installed':
+                        next_action = menu.t('ut_python_next_' + finding)
+                        self.assertIn((next_action, 'muted'), dashboard._overview_lines())
+                        self.assertIn((next_action, 'muted'), dashboard._summary_lines(dashboard._rows()))
+                    with patch.object(menu, '_show_lines') as show:
+                        dashboard._evidence(plugin)
+                        self.assertIn((message, style), show.call_args.args[1])
+                        model.reset()
+                        dashboard._evidence(dashboard._rows()[1])
+                        self.assertNotIn((message, style), show.call_args.args[1])
+                    self.assertIsNone(dashboard.plan)
+                    self.assertFalse(dashboard._enabled('execute'))
+
     def test_grouped_dashboard_uses_content_width_and_keeps_group_navigation(self):
         from netbox_ops.upgrade_targets import TargetAssessment, TargetRow
 
