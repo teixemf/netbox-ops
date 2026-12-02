@@ -9,10 +9,16 @@ from typing import Callable
 
 from .config import Configuration
 from .i18n import Translator
-from .plugin_inventory import PluginInventory, inventory_plugins, normalize_name, resolve_plugin_package
+from .plugin_inventory import (
+    PluginInventory, PluginInventoryError, inventory_plugins, normalize_name, resolve_plugin_package,
+)
 from .plugin_compatibility import CompatibilityError, ReleaseChoice, discover_stable_releases, fetch_pypi_json
 from .upgrade_combined import probe_server_versions
-from .upgrade_discovery import GitNetBoxInstallation, inspect_git_installation
+from .upgrade_diagnostics import discovery_error_lines, execution_error_lines, inventory_diagnostic_lines
+from .upgrade_discovery import (
+    GitNetBoxInstallation, GitWorktreeBlocker, UpgradeDiscoveryError,
+    inspect_git_installation, inspect_git_inventory, require_clean_worktree,
+)
 from .upgrade_execution import ExecutionApproval, UpgradeExecutionError
 from .upgrade_git import OFFICIAL_REMOTE
 from .upgrade_health import _validate_url
@@ -49,23 +55,44 @@ def official_tags(*, runner: Callable = subprocess.run) -> tuple[str, ...]:
 @dataclass(frozen=True)
 class UpgradeContext:
     installation: GitNetBoxInstallation
-    inventory: PluginInventory
+    inventory: PluginInventory | None
     tags: tuple[str, ...]
     postgres: str | None
     redis: str | None
     cfg: Configuration | None = None
+    read_only: bool = False
+    worktree_blockers: tuple[GitWorktreeBlocker, ...] = ()
+    inventory_reasons: tuple[str, ...] = ()
 
     @property
     def plugins(self) -> tuple[tuple[str, str | None], ...]:
         """Only reliably mapped installed configured plugins are offered."""
-        return _configured_packages(self.inventory)
+        return _configured_packages(self.inventory) if self.inventory is not None else ()
 
     @property
     def plugin_selection_incomplete(self) -> bool:
-        return self.inventory.enabled is None or any(
+        return self.inventory is None or self.inventory.enabled is None or any(
             resolve_plugin_package(self.inventory.packages, module) is None
             for module in self.inventory.enabled
         )
+
+    @property
+    def inventory_state(self) -> str:
+        if self.plugin_selection_incomplete or 'servers' in self.inventory_reasons:
+            return 'partial'
+        return 'review' if self.worktree_blockers else 'done'
+
+    @property
+    def can_validate(self) -> bool:
+        return not self.worktree_blockers and self.inventory_state == 'done'
+
+    def diagnostic_lines(self, t: Translator) -> list[str]:
+        reasons = self.inventory_reasons
+        if self.inventory is not None and self.plugin_selection_incomplete:
+            reasons += ('plugin_mapping',)
+        if self.inventory_state == 'partial':
+            reasons = ('partial', *reasons)
+        return inventory_diagnostic_lines(t, blockers=self.worktree_blockers, reasons=reasons)
 
     @property
     def targets(self) -> tuple[str, ...]:
@@ -74,15 +101,52 @@ class UpgradeContext:
                      if tuple(map(int, tag[1:].split('.'))) > current)
 
 
-def discover_context(cfg: Configuration, *, releases: bool = True) -> UpgradeContext:
-    installation = inspect_git_installation()
-    inventory = inventory_plugins(installation)
+def discover_context(cfg: Configuration, *, releases: bool = True, read_only: bool = False) -> UpgradeContext:
+    if read_only:
+        observed = inspect_git_inventory()
+        installation, blockers = observed.installation, observed.blockers
+    else:
+        installation, blockers = inspect_git_installation(), ()
+    reasons = []
     try:
-        postgres, redis = probe_server_versions(cfg, installation)
-    except UpgradeExecutionError:
-        postgres = redis = None
-    return UpgradeContext(installation, inventory, official_tags() if releases else (),
-                          postgres, redis, cfg)
+        inventory = inventory_plugins(installation)
+    except (PluginInventoryError, OSError, UnicodeError):
+        if not read_only:
+            raise UpgradeDiscoveryError('Cannot safely read installed plugins', reason='plugins',
+                                        version=installation.version) from None
+        inventory = None
+        reasons.append('plugins')
+    context = UpgradeContext(installation, inventory, (), None, None, cfg, read_only, blockers)
+    postgres = redis = None
+    if blockers or context.plugin_selection_incomplete:
+        reasons.append('servers_skipped')
+    else:
+        try:
+            postgres, redis = probe_server_versions(cfg, installation)
+        except UpgradeExecutionError:
+            if not read_only:
+                raise UpgradeDiscoveryError('Cannot verify live server versions', reason='servers') from None
+            reasons.append('servers')
+    tags = ()
+    if releases:
+        try:
+            tags = official_tags()
+        except UpgradeExecutionError:
+            if not read_only:
+                raise
+            reasons.append('releases')
+    return UpgradeContext(installation, inventory, tags, postgres, redis, cfg, read_only, blockers, tuple(reasons))
+
+
+def require_complete_inventory(context: UpgradeContext) -> PluginInventory:
+    require_clean_worktree(context.worktree_blockers)
+    if context.inventory is None:
+        raise UpgradeDiscoveryError('Cannot safely read installed plugins', reason='plugins')
+    if context.plugin_selection_incomplete:
+        raise UpgradeDiscoveryError('Cannot identify all configured plugins', reason='plugin_mapping')
+    if 'servers' in context.inventory_reasons:
+        raise UpgradeDiscoveryError('Cannot verify live server versions', reason='servers')
+    return context.inventory
 
 
 def alternative_release_choices(context: UpgradeContext, package: str) -> tuple[ReleaseChoice, ...]:
@@ -116,6 +180,7 @@ def make_plan(context: UpgradeContext, operation: str, target: str | None,
               selected: dict[str, str | None]) -> UpgradePlan:
     if operation not in ('netbox', 'plugins', 'stack'):
         raise UpgradeExecutionError('Unknown upgrade operation')
+    inventory = require_complete_inventory(context)
     if operation != 'plugins' and not target:
         raise UpgradeExecutionError('Select a target NetBox version')
     if operation != 'netbox' and not selected:
@@ -124,12 +189,21 @@ def make_plan(context: UpgradeContext, operation: str, target: str | None,
         raise UpgradeExecutionError('Select at least one plugin')
     if (operation == 'netbox' and selected) or (operation == 'plugins' and target):
         raise UpgradeExecutionError('Selection does not match the upgrade operation')
+    if context.read_only:
+        # Preliminary discovery cannot authorize a plan. Reinspect the current
+        # checkout before building one, and require refresh on changed inventory.
+        if context.cfg is None:
+            raise UpgradeDiscoveryError('Missing upgrade configuration', reason='configuration')
+        fresh = discover_context(context.cfg, releases=operation != 'plugins')
+        if (fresh.installation, fresh.inventory) != (context.installation, inventory):
+            raise UpgradeDiscoveryError('Installed inventory changed', reason='stale')
+        context = fresh
     if operation != 'plugins' and target is not None and target.removeprefix('v') == context.installation.version:
         raise UpgradeExecutionError('Select a newer NetBox release')
     if set(selected) - set(dict(context.plugins)):
         raise UpgradeExecutionError('Select only reliably mapped installed configured plugins')
     plan = build_upgrade_plan(
-        context.installation, context.inventory, target_netbox=target,
+        context.installation, inventory, target_netbox=target,
         # Plugin-only plans do not use the NetBox release catalogue. Match
         # CLI preview and locked rebuild even when the TUI has discovered tags.
         selected_plugins=selected, available_tags=() if operation == 'plugins' else context.tags,
@@ -230,15 +304,18 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
         if args.action == 'ltree':
             from .upgrade_ltree import run_ltree_cli
             return run_ltree_cli(args, cfg, t)
-        context = discover_context(cfg, releases=args.action not in ('plugins', 'versions'))
-        if args.action in ('plugins', 'stack', 'versions', 'inspect') and context.plugin_selection_incomplete:
-            print(t('upgrade_plugin_selection_warning'), file=sys.stderr)
+        if args.action in ('inspect', 'versions'):
+            context = discover_context(cfg, releases=args.action == 'inspect', read_only=True)
+            for line in context.diagnostic_lines(t):
+                print(line, file=sys.stderr)
+        else:
+            context = discover_context(cfg, releases=args.action != 'plugins')
         if args.action == 'versions':
             choices = alternative_release_choices(context, args.package)
             print(t('upgrade_alternative_hint'))
             for choice in choices:
                 print(f'{choice.version}: {t("upgrade_python_" + choice.status)}')
-            return 0 if choices else 1
+            return 0 if choices and context.inventory_state != 'partial' else 1
         if args.action == 'inspect':
             print(t('upgrade_versions', current=context.installation.version,
                     target=context.targets[0] if context.targets else '-'))
@@ -248,7 +325,7 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
                 print(f'{name}: {version}')
             for target in context.targets:
                 print(target)
-            return 0
+            return 1 if context.inventory_state == 'partial' or 'releases' in context.inventory_reasons else 0
         selected = parse_plugins(getattr(args, 'plugin', None) or [], getattr(args, 'version', None)
                                  if args.action == 'plugins' else None)
         if getattr(args, 'all', False) or getattr(args, 'plugins', None) == 'all':
@@ -283,8 +360,12 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
         )
         print(t('upgrade_success', recovery=recovery.directory))
         return 0
+    except UpgradeDiscoveryError as exc:
+        for line in discovery_error_lines(exc, t):
+            print(line, file=sys.stderr)
     except UpgradeExecutionError as exc:
-        print(t('upgrade_error', message=str(exc)), file=sys.stderr)
+        for line in execution_error_lines(exc, t):
+            print(line, file=sys.stderr)
     except (KeyboardInterrupt, EOFError, UpgradeInterrupted):
         print(t('upgrade_cancelled'), file=sys.stderr)
     except Exception:

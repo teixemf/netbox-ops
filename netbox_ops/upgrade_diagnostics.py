@@ -8,6 +8,8 @@ from __future__ import annotations
 import subprocess
 from typing import Callable
 
+from .i18n import Translator
+from .upgrade_discovery import GitWorktreeBlocker, UpgradeDiscoveryError
 from .upgrade_execution import UpgradeExecutionError
 from .upgrade_process import ManagedOutputError, ManagedProcessError, UpgradeInterrupted
 
@@ -35,6 +37,37 @@ _COMMANDS = {
     'wheel.ldap': ('Isolated python-ldap wheel build', 'check Python headers, C compiler, OpenLDAP and SASL development files and systemd sandbox availability'),
 }
 _UNKNOWN = ('Upgrade command', 'check the operation phase and recovery evidence')
+
+
+def inventory_diagnostic_lines(t: Translator, *, blockers: tuple[GitWorktreeBlocker, ...] = (),
+                               reasons: tuple[str, ...] = ()) -> list[str]:
+    lines = []
+    if blockers:
+        lines.append(t('upgrade_worktree_blocked'))
+    for blocker in blockers:
+        lines.append(t('upgrade_worktree_' + blocker.kind, count=blocker.count))
+        lines.extend(f'  {path}' for path in blocker.paths)
+        if blocker.count > len(blocker.paths):
+            lines.append(t('upgrade_worktree_omitted', count=blocker.count - len(blocker.paths)))
+    lines.extend(t('upgrade_plugin_selection_warning' if reason == 'plugin_mapping'
+                   else 'upgrade_inventory_' + reason) for reason in reasons)
+    return lines
+
+
+def discovery_error_lines(error: UpgradeDiscoveryError, t: Translator) -> list[str]:
+    lines = []
+    if error.version is not None:
+        lines.append(t('upgrade_inventory_observed_netbox', version=error.version))
+        lines.append(t('upgrade_inventory_partial'))
+    reasons = () if error.reason == 'worktree' else (error.reason,)
+    return lines + inventory_diagnostic_lines(t, blockers=error.blockers, reasons=reasons)
+
+
+def execution_error_lines(error: UpgradeExecutionError, t: Translator) -> list[str]:
+    lines = [t('upgrade_error', message=str(error))]
+    if isinstance(error.__cause__, UpgradeDiscoveryError):
+        lines.extend(discovery_error_lines(error.__cause__, t))
+    return lines
 
 
 class CommandFailure(UpgradeExecutionError):

@@ -1401,11 +1401,14 @@ class CursesMenu:
     def _upgrade_job(self, title: str, worker, *, error_key: str = 'upgrade_discovery_error'):
         """Keep curses in the UI thread and show actual backend stage progress."""
         from contextvars import copy_context
+        from .upgrade_diagnostics import discovery_error_lines, execution_error_lines
+        from .upgrade_discovery import UpgradeDiscoveryError
         from .upgrade_execution import UpgradeExecutionError
         from .upgrade_process import UpgradeInterrupted, upgrade_signals
         events = queue.SimpleQueue()
         phase, done, total = 'preflight', 0, 0
         tick = 0
+        diagnostics = []
         self.stdscr.timeout(150)
         try:
             with upgrade_signals(), concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -1425,14 +1428,18 @@ class CursesMenu:
                 return future.result()
         except UpgradeInterrupted:
             error = self.t('upgrade_cancelled')
+        except UpgradeDiscoveryError as exc:
+            diagnostics = discovery_error_lines(exc, self.t)
+            error = diagnostics[0]
         except UpgradeExecutionError as exc:
-            error = self.t('upgrade_error', message=str(exc))
+            diagnostics = execution_error_lines(exc, self.t)
+            error = diagnostics[0]
         except Exception:
             error = self.t(error_key)
         finally:
             self.stdscr.timeout(-1)
             self._flush_input()
-        self._show_lines(title, [(error, 'failure')])
+        self._show_lines(title, [(line, 'failure') for line in diagnostics or [error]])
         return None
 
     def _self_upgrade(self) -> int | None:

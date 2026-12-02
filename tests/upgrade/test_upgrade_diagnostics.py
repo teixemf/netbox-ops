@@ -4,7 +4,9 @@ import sys
 import unittest
 from unittest.mock import Mock, patch
 
-from netbox_ops.upgrade_diagnostics import CommandFailure, run_checked
+from netbox_ops.i18n import Translator
+from netbox_ops.upgrade_diagnostics import CommandFailure, inventory_diagnostic_lines, run_checked
+from netbox_ops.upgrade_discovery import GitWorktreeBlocker
 from netbox_ops.upgrade_process import ManagedOutputError, run_managed
 
 
@@ -41,3 +43,15 @@ class CommandDiagnosticsTests(unittest.TestCase):
                 run_managed([sys.executable, '-c', "print('secret' * 10000)"],
                             timeout=10, capture_output=True)
         self.assertNotIn('secret', str(failure.exception))
+
+    def test_tracked_paths_and_omitted_count_have_localized_guidance(self):
+        blocker = GitWorktreeBlocker('tracked', 8, tuple(f'"file-{i}"' for i in range(6)))
+        for language, detail, omitted in (
+            ('en', 'Tracked NetBox Git changes (8). Review and resolve them manually before refreshing inventory.',
+             '  Additional paths omitted (2).'),
+            ('pt', 'Alterações em ficheiros seguidos pelo Git no NetBox (8). Reveja-as e resolva-as manualmente '
+                   'antes de atualizar o inventário.', '  Caminhos adicionais omitidos (2).'),
+        ):
+            with self.subTest(language=language):
+                lines = inventory_diagnostic_lines(Translator(language), blockers=(blocker,))
+                self.assertEqual(lines[1:], [detail, *(f'  {path}' for path in blocker.paths), omitted])

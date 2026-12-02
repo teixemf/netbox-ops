@@ -4,12 +4,12 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from netbox_ops.plugin_inventory import (
     PluginInventoryError, apply_approved_pins, configured_plugin_packages, inventory_plugins,
 )
-from netbox_ops.upgrade_discovery import GitNetBoxInstallation
+from netbox_ops.upgrade_discovery import GitNetBoxInstallation, GitWorktreeBlocker, UpgradeDiscoveryError
 
 
 class PluginInventoryTests(unittest.TestCase):
@@ -160,6 +160,27 @@ class PluginInventoryTests(unittest.TestCase):
         original = self.requirements.read_bytes()
         with self.assertRaisesRegex(PluginInventoryError, 'Explicit approval'):
             self._apply(result, approved=False)
+        self.assertEqual(self.requirements.read_bytes(), original)
+
+    def test_worktree_drift_refuses_pin_application_under_lock(self):
+        inventory = self.inventory()
+        original = self.requirements.read_bytes()
+        lock = MagicMock()
+
+        def refresh(root):
+            self.assertEqual(root, self.root)
+            lock.__enter__.assert_called_once()
+            lock.__exit__.assert_not_called()
+            raise UpgradeDiscoveryError('Unrecognized file', reason='worktree', blockers=(
+                GitWorktreeBlocker('untracked', 1, ('"configuration.py.bak"',)),))
+
+        with (patch('netbox_ops.plugin_inventory.ExclusiveLock', return_value=lock),
+              patch('netbox_ops.plugin_inventory.upgrade_recovery_pending', return_value=False),
+              patch('netbox_ops.plugin_inventory.inspect_git_installation', side_effect=refresh),
+              patch('netbox_ops.plugin_inventory._save_pin_backup') as backup,
+              self.assertRaises(UpgradeDiscoveryError)):
+            apply_approved_pins(inventory, ('sample-plugin',), approved=True)
+        backup.assert_not_called()
         self.assertEqual(self.requirements.read_bytes(), original)
 
     def test_pending_recovery_blocks_pin_changes(self):

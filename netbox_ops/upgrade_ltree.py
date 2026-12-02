@@ -12,7 +12,7 @@ from .backups import BackupManager, _sql
 from .config import Configuration
 from .i18n import Translator
 from .services import ExclusiveLock, upgrade_recovery_pending, write_audit
-from .upgrade_discovery import GitNetBoxInstallation, inspect_git_installation
+from .upgrade_discovery import GitNetBoxInstallation, UpgradeDiscoveryError, inspect_git_installation
 from .upgrade_execution import UpgradeExecutionError
 from .upgrade_recovery import _private_directory, _private_file
 from .upgrade_runtime import LtreeEvidence, _IDENTITY_SQL, _ltree_admin_sql, probe_ltree
@@ -112,7 +112,7 @@ def apply_ltree_review(cfg: Configuration, review: LtreeInstallReview, fingerpri
             write_audit(f'LTREE INSTALL OK database={cfg.database} backup={path.name}')
             report('validated', 3)
             return path
-        except (Exception, KeyboardInterrupt):
+        except (Exception, KeyboardInterrupt) as exc:
             # Never remove an extension or grant privileges on failure.
             try:
                 write_audit(f'LTREE INSTALL not verified database={cfg.database}')
@@ -122,7 +122,7 @@ def apply_ltree_review(cfg: Configuration, review: LtreeInstallReview, fingerpri
                 raise UpgradeExecutionError('Cannot prepare verified database backup for ltree installation') from None
             raise UpgradeExecutionError(
                 f'ltree installation not verified; backup: {path}; inspect database; no automatic rollback'
-            ) from None
+            ) from (exc if isinstance(exc, UpgradeDiscoveryError) else None)
 
 
 def run_ltree_cli(args, cfg: Configuration, t: Translator) -> int:

@@ -8,14 +8,15 @@ from contextvars import copy_context
 from threading import Event
 from typing import TYPE_CHECKING
 
-from .config import load_config
+from .config import ConfigError, load_config
 from .plugin_inventory import PluginInventoryError, configured_plugin_packages, inventory_plugins
 from .tui import move_action_focus, move_selection, safe_text, task_marker
 from .upgrade_targets import (
     MAX_PICKER_ROWS, TargetAssessment, TargetCatalogue, TargetModel, TargetRow, TargetSnapshot,
     discover_target_context,
 )
-from .upgrade_discovery import LTREE_PREREQUISITE, UpgradeDiscoveryError
+from .upgrade_diagnostics import discovery_error_lines
+from .upgrade_discovery import LTREE_PREREQUISITE, UpgradeDiscoveryError, inspect_git_installation
 from .upgrade_plan import UpgradePlanError
 from .upgrade_ui import make_plan, summary_lines
 
@@ -66,6 +67,7 @@ class UpgradeDashboard:
         self._discovery_states = {}
         self._discovery_events = SimpleQueue()
         self._preview_context = None
+        self._discovery_diagnostics = []
         self._revalidate_after_pins = False
 
     def _invalidate_plan(self):
@@ -90,6 +92,7 @@ class UpgradeDashboard:
 
     def _plan_matches(self):
         if (not self._inventory_valid or self.model is None or self.plan is None
+                or not self.model.context.can_validate or self._discovery_diagnostics
                 or self.plan_selection != self.model.selection):
             return False
         operation, target, pins = self.model.selection.plan_arguments(self.model.installed)
@@ -116,7 +119,8 @@ class UpgradeDashboard:
         if action == 'ltree':
             return self._ltree_action_review() is not None
         if action == 'validate':
-            return self.model.selection != self.model.installed
+            return (self.model.context.can_validate and not self._discovery_diagnostics
+                    and self.model.selection != self.model.installed)
         return True
 
     def _discover(self, pool, action='assess'):
@@ -130,6 +134,7 @@ class UpgradeDashboard:
         self._discovery_screen = 'full'
         self._discovery_request = action
         self._discovery_error_detail = ''
+        self._discovery_diagnostics = []
         self._discovery_result_offset = 0
         self._discovery_states = {'inventory': 'pending', 'releases': 'pending',
                                   'suggestions': 'pending' if action == 'suggest' else 'not_applicable',
@@ -137,7 +142,10 @@ class UpgradeDashboard:
         self._discovery_events = SimpleQueue()
 
         def worker():
-            cfg = load_config(self.menu.config_path)
+            try:
+                cfg = load_config(self.menu.config_path)
+            except (ConfigError, OSError):
+                raise UpgradeDiscoveryError('Cannot load upgrade configuration', reason='operator_config') from None
             context = discover_target_context(cfg, progress=self._discovery_event,
                                               cancelled=self.cancel.is_set)
             return cfg, context
@@ -183,6 +191,10 @@ class UpgradeDashboard:
                 selection, self._validation_selection = self._validation_selection, None
                 try:
                     self._accept_validation(future.result(), selection)
+                except UpgradeDiscoveryError as exc:
+                    self._invalidate_plan()
+                    self._discovery_diagnostics = discovery_error_lines(exc, self.t)
+                    self.error = self._discovery_diagnostics[0]
                 except Exception:
                     self._invalidate_plan()
                     self.error = self.t('ut_validation_error')
@@ -194,7 +206,7 @@ class UpgradeDashboard:
                     self.cfg, context = result
                     action, self._discovery_action = self._discovery_action, None
                     self._discovery_states.update(
-                        inventory='partial' if context.plugin_selection_incomplete else 'done',
+                        inventory=context.inventory_state,
                         releases='done' if context.tags else 'failed')
                     self.model = self.model.refreshed(context) if self.model else TargetModel(context)
                     self._inventory_valid = True
@@ -231,10 +243,13 @@ class UpgradeDashboard:
                 # Expose known discovery diagnostics, not arbitrary exception
                 # representations that could contain configuration values.
                 if isinstance(exc, UpgradeDiscoveryError):
-                    self._discovery_error_detail = safe_text(exc)[:1024]
+                    self._discovery_diagnostics = discovery_error_lines(exc, self.t)
+                    self._discovery_error_detail = self._discovery_diagnostics[0]
                 running = [task for task, state in self._discovery_states.items() if state == 'running']
                 for task in running or ['inventory' if discovering else 'assessment']:
-                    self._discovery_states[task] = 'failed'
+                    self._discovery_states[task] = ('partial' if task == 'inventory'
+                                                      and isinstance(exc, UpgradeDiscoveryError)
+                                                      and exc.version is not None else 'failed')
                 for task, state in self._discovery_states.items():
                     if state == 'pending':
                         self._discovery_states[task] = 'not_run'
@@ -276,6 +291,8 @@ class UpgradeDashboard:
         if self._validation_selection is not None:
             return self.t('ut_validating'), 'title'
         if self.model is not None and self._inventory_valid:
+            if not self.model.context.can_validate or self._discovery_diagnostics:
+                return self.t('upgrade_plan_status', status=self.t('upgrade_status_blocked')), 'failure'
             if self._no_changes():
                 return self.t('ut_no_changes'), 'muted'
             if self._plan_matches():
@@ -290,6 +307,7 @@ class UpgradeDashboard:
         t = self.t
         lines = [self._readiness()]
         if not self._plan_matches():
+            lines.extend(self._inventory_lines())
             if self._enabled('validate'):
                 lines.append((t('ut_validate_next'), 'muted'))
             return lines
@@ -322,6 +340,15 @@ class UpgradeDashboard:
                 lines.append((t('upgrade_ltree_status', status=t('upgrade_ltree_' + review.ltree)),
                               'success' if review.ltree == 'installed' else 'warning'))
         return lines
+
+    def _inventory_lines(self):
+        if self._discovery_diagnostics:
+            return [(line, 'failure') for line in self._discovery_diagnostics]
+        if not self._inventory_valid or self.model is None:
+            return []
+        context = self.model.context
+        return [(line, 'failure' if context.worktree_blockers else 'warning')
+                for line in context.diagnostic_lines(self.t)]
 
     def _overview_lines(self):
         """Always expose overall readiness before allocating space to evidence."""
@@ -457,6 +484,9 @@ class UpgradeDashboard:
         elif self.error:
             reason = (self._discovery_error_detail or self.error, 'failure')
             next_step = (t('ut_discovery_retry'), 'muted')
+        elif inventory_lines := self._inventory_lines():
+            reason = inventory_lines[0]
+            next_step = (t('ut_discovery_retry'), 'muted')
         elif self._plan_matches():
             if self.plan.blockers:
                 reason = (self.plan.blockers[0], 'failure')
@@ -562,7 +592,7 @@ class UpgradeDashboard:
         return False
 
     def _evidence(self, row):
-        lines = [(self.t('ut_preliminary'), 'section'), *self._component_lines(row)]
+        lines = [(self.t('ut_preliminary'), 'section'), *self._component_lines(row), *self._inventory_lines()]
         if self._discovery_incomplete():
             lines.extend([(self.t('ut_discovery_heading'), 'section'),
                           *self._discovery_lines(100, compact=False)])
@@ -599,8 +629,10 @@ class UpgradeDashboard:
             return
         review = self.menu._upgrade_job(self.title, lambda _: build_ltree_review(self.cfg))
         if review is None:
+            self._invalidate_plan()
             return
-        if (not review.fingerprint or (review.evidence.identity, review.evidence.admin_port, review.evidence.details) !=
+        if (not review.fingerprint or review.installation != self.plan.source.installation
+                or (review.evidence.identity, review.evidence.admin_port, review.evidence.details) !=
                 (planned.ltree_identity, planned.ltree_admin_port, planned.ltree_details)):
             self._invalidate_plan()
             self.menu._show_lines(self.title, [(self.t('ut_plan_mismatch'), 'failure')])
@@ -624,27 +656,36 @@ class UpgradeDashboard:
 
     def _review_plan_pins(self, pool):
         menu = self.menu
-        names = self._correctable_pins()
         context = self.model.context
-        if not names:
-            if self._plan_matches() and any(review.local_diagnostics for review in self.plan.dependency_reviews):
-                menu._show_lines(self.title, [(self.t('upgrade_local_action_manual_review'), 'warning')],
-                                 allow_quit=True)
-                return
-            inventory = context.inventory
-        else:
-            try:
-                inventory = inventory_plugins(context.installation, local_pin_names=tuple(sorted(names)))
-            except (PluginInventoryError, OSError, UnicodeError):
-                menu._show_lines(self.title, [(self.t('upgrade_discovery_error'), 'failure')])
-                return
+        if context.worktree_blockers or context.plugin_selection_incomplete or self._discovery_diagnostics:
+            menu._show_lines(self.title, self._inventory_lines(), allow_quit=True)
+            return
+        names = self._correctable_pins()
+        if (not names and self._plan_matches()
+                and any(review.local_diagnostics for review in self.plan.dependency_reviews)):
+            menu._show_lines(self.title, [(self.t('upgrade_local_action_manual_review'), 'warning')],
+                             allow_quit=True)
+            return
+        try:
+            live = inspect_git_installation(context.installation.root)
+            inventory = (inventory_plugins(live, local_pin_names=tuple(sorted(names))) if names
+                         else inventory_plugins(live))
             if (inventory.requirements_hash, inventory.enabled, inventory.packages) != (
-                    context.inventory.requirements_hash, context.inventory.enabled, context.inventory.packages):
-                self._invalidate_plan()
-                menu._show_lines(self.title, [(self.t('ut_plan_mismatch'), 'failure')])
-                self._discover(pool)
-                return
-        if menu._review_plugin_pins(self.title, inventory, eligible=names or None):
+                    context.inventory.requirements_hash, context.inventory.enabled, context.inventory.packages
+            ) or live != context.installation:
+                raise UpgradeDiscoveryError('Installed inventory changed', reason='stale')
+            applied = menu._review_plugin_pins(self.title, inventory, eligible=names or None)
+        except UpgradeDiscoveryError as exc:
+            self._invalidate_plan()
+            self._discovery_diagnostics = discovery_error_lines(exc, self.t)
+            menu._show_lines(self.title, self._inventory_lines(), allow_quit=True)
+            return
+        except (PluginInventoryError, OSError, UnicodeError):
+            self._invalidate_plan()
+            self._discovery_diagnostics = [self.t('upgrade_inventory_plugins')]
+            menu._show_lines(self.title, self._inventory_lines(), allow_quit=True)
+            return
+        if applied:
             self._revalidate_after_pins = self._plan_matches()
             self._invalidate_plan()
             self._discover(pool)
@@ -816,13 +857,13 @@ class UpgradeDashboard:
         if self.future is not None:
             return [('—', 'muted')]
         if self.error:
-            lines = [(self._discovery_error_detail or self.error, 'failure')]
+            lines = self._inventory_lines() or [(self._discovery_error_detail or self.error, 'failure')]
             if not self._discovery_error_detail:
                 lines.append((self.t('ut_discovery_reason_unavailable'), 'warning'))
             return lines
         t = self.t
         snapshot = self.snapshot
-        lines = []
+        lines = self._inventory_lines()
         if snapshot is not None:
             rows = snapshot.rows
             # Core evidence also aggregates final plugin findings. Show those
@@ -851,7 +892,7 @@ class UpgradeDashboard:
                         (f'{self._name(row.component)} {row.target}: {item.source}: {item.detail}',
                          'failure' if item.status == 'blocks' else 'warning') for item in evidence]))
             if full:
-                lines.insert(0, (f'NetBox {t("ut_col_target")}: {snapshot.selection.netbox}', 'section'))
+                lines.append((f'NetBox {t("ut_col_target")}: {snapshot.selection.netbox}', 'section'))
             else:
                 # Start with conflicts or an observed retrieval failure; do not
                 # bury them under generic warnings on short terminals.
@@ -952,7 +993,7 @@ class UpgradeDashboard:
             else:
                 offset += page if key == curses.KEY_NPAGE else 1
             self._discovery_result_offset = max(0, min(offset, self._discovery_result_limit))
-        elif key == curses.KEY_F5 and self._discovery_incomplete():
+        elif key == curses.KEY_F5 and (self._discovery_incomplete() or self._inventory_lines()):
             # A bounded assessment/suggestion can continue with the current
             # model's caches. Refresh inventory when it or releases failed.
             continue_assessment = (self._discovery_can_continue()
@@ -1208,6 +1249,8 @@ class UpgradeDashboard:
             self.error = self.t('ut_plan_mismatch')
 
     def _validate(self, pool=None):
+        if not self._enabled('validate'):
+            return
         self._invalidate_plan()
         self.error = ''
         try:

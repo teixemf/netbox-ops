@@ -102,7 +102,7 @@ def configured_plugin_packages(inventory: PluginInventory) -> tuple[tuple[str, s
     return tuple(sorted(mapped))
 
 
-def _read_regular(path: Path, limit: int) -> bytes | None:
+def _read_regular(path: Path, limit: int, *, root_controlled: bool = False) -> bytes | None:
     if path.is_symlink():
         raise PluginInventoryError(f'Unsafe symlink: {path.name}')
     try:
@@ -117,6 +117,8 @@ def _read_regular(path: Path, limit: int) -> bytes | None:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise PluginInventoryError(f'Not a supported regular file: {path.name}')
+        if root_controlled and (info.st_uid != 0 or info.st_mode & 0o022):
+            raise PluginInventoryError('Distribution metadata must be root-controlled')
         data = os.read(fd, limit + 1)
         if len(data) > limit:
             raise PluginInventoryError(f'File too large: {path.name}')
@@ -199,7 +201,7 @@ def _enabled_plugins(configuration: Path) -> tuple[str, ...] | None:
 def _record_modules(path: Path) -> tuple[str, ...]:
     """Use bounded wheel file metadata when top_level.txt is absent or empty."""
     try:
-        raw = _read_regular(path, _RECORD_LIMIT)
+        raw = _read_regular(path, _RECORD_LIMIT, root_controlled=True)
         if raw is None:
             return ()
         modules = set()
@@ -242,15 +244,18 @@ def _installed_packages(root: Path, python_version: str) -> tuple[InstalledPacka
         if not directory.exists():
             continue
         resolved = directory.resolve()
-        if venv not in resolved.parents or not resolved.is_dir():
+        if venv not in resolved.parents or not resolved.is_dir() or any(
+                (info := folder.stat()).st_uid != 0 or info.st_mode & 0o022
+                for folder in (resolved, *resolved.parents) if folder.is_relative_to(venv)):
             raise PluginInventoryError('Unsafe site-packages directory')
         if resolved in visited:
             continue
         visited.add(resolved)
         for dist in directory.glob('*.dist-info'):
-            if dist.is_symlink() or not dist.is_dir():
+            if (dist.is_symlink() or not dist.is_dir()
+                    or (info := dist.stat()).st_uid != 0 or info.st_mode & 0o022):
                 raise PluginInventoryError('Unsafe distribution metadata directory')
-            raw = _read_regular(dist / 'METADATA', _METADATA_LIMIT)
+            raw = _read_regular(dist / 'METADATA', _METADATA_LIMIT, root_controlled=True)
             if raw is None:
                 continue
             try:
@@ -260,7 +265,7 @@ def _installed_packages(root: Path, python_version: str) -> tuple[InstalledPacka
             name, version = meta.get('Name', ''), meta.get('Version', '')
             if not _NAME.fullmatch(name) or not _VERSION.fullmatch(version):
                 continue
-            top_level = _read_regular(dist / 'top_level.txt', _METADATA_LIMIT)
+            top_level = _read_regular(dist / 'top_level.txt', _METADATA_LIMIT, root_controlled=True)
             modules = ()
             if top_level is not None:
                 try:
@@ -299,7 +304,7 @@ def inventory_plugins(installation: GitNetBoxInstallation, *,
     for plugin in enabled or ():
         package = resolve_plugin_package(installed, plugin)
         if package is None:
-            warnings.append(f'Cannot reliably map enabled plugin {plugin} to one installed package')
+            warnings.append('Cannot reliably map an enabled plugin to one installed package')
             continue
         key = normalize_name(package.name)
         if any(normalize_name(egg) == key for egg in

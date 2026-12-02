@@ -14,14 +14,19 @@ from netbox_ops.cli import build_parser, dispatch
 from netbox_ops.config import Configuration, DEFAULT_UNITS
 from netbox_ops.i18n import LANGUAGES, Translator
 from netbox_ops.plugin_compatibility import PluginCompatibility, PluginReview
-from netbox_ops.plugin_inventory import DeclaredRequirement, InstalledPackage, PinProposal, PluginInventory
+from netbox_ops.plugin_inventory import (
+    DeclaredRequirement, InstalledPackage, PinProposal, PluginInventory, PluginInventoryError,
+)
 from netbox_ops.tui import CursesMenu
-from netbox_ops.upgrade_discovery import GitNetBoxInstallation, UpgradeDiscoveryError
+from netbox_ops.upgrade_discovery import (
+    GitInstallationInventory, GitNetBoxInstallation, GitWorktreeBlocker, UpgradeDiscoveryError,
+)
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_plan import build_upgrade_plan
 from netbox_ops.upgrade_tui import netbox_overview
 from netbox_ops.upgrade_ui import (
-    UpgradeContext, alternative_release_choices, execute_plan, make_plan, official_tags, parse_plugins, summary_lines,
+    UpgradeContext, alternative_release_choices, discover_context, execute_plan, make_plan, official_tags,
+    parse_plugins, summary_lines,
 )
 from tests.helpers.fake_screen import FakeScreen
 
@@ -44,6 +49,7 @@ class InterfaceFixture(unittest.TestCase):
                                       ('v4.4.2', 'v4.4.1', 'v4.4.0'), '15.2', '7.2')
         self.cfg = Configuration(DEFAULT_UNITS)
         self.t = Translator('en')
+        self.blocker = GitWorktreeBlocker('untracked', 1, ('"netbox/netbox/configuration.py.bak"',))
         self.enterContext(patch('netbox_ops.upgrade_ui.review_plan_dependencies', side_effect=lambda plan, cfg: plan))
 
     def reviewer(self, package, stages, python_versions, *, version, preflights):
@@ -92,8 +98,43 @@ class SharedInterfaceTests(InterfaceFixture):
             context = replace(self.context, inventory=inventory)
             self.assertTrue(context.plugin_selection_incomplete)
             self.assertEqual(context.plugins, ())
-            with self.assertRaisesRegex(UpgradeExecutionError, 'configured plugins'):
+            with self.assertRaisesRegex(UpgradeDiscoveryError, 'configured plugins'):
                 make_plan(context, 'plugins', None, {'example-plugin': None})
+
+    def test_inventory_preserves_installed_versions_and_skips_live_probes_when_blocked(self):
+        with (patch('netbox_ops.upgrade_ui.inspect_git_inventory', return_value=GitInstallationInventory(
+                  self.installation, (self.blocker,))),
+              patch('netbox_ops.upgrade_ui.inventory_plugins', return_value=self.inventory),
+              patch('netbox_ops.upgrade_ui.official_tags', return_value=self.context.tags),
+              patch('netbox_ops.upgrade_ui.probe_server_versions') as probe,
+              patch('netbox_ops.upgrade_ui.build_upgrade_plan') as build):
+            context = discover_context(self.cfg, read_only=True)
+            self.assertEqual(context.targets[0], '4.4.2')
+            self.assertEqual(context.plugins, self.context.plugins)
+            self.assertEqual(context.inventory_state, 'review')
+            for operation, target, plugins in (
+                ('netbox', '4.4.2', {}), ('plugins', None, {'example-plugin': '2.0.0'}),
+                ('stack', '4.4.2', {'example-plugin': '2.0.0'}),
+            ):
+                with self.subTest(operation=operation), self.assertRaises(UpgradeDiscoveryError) as error:
+                    make_plan(context, operation, target, plugins)
+                self.assertEqual(error.exception.blockers, (self.blocker,))
+            probe.assert_not_called()
+            build.assert_not_called()
+
+    def test_clean_preliminary_inventory_needs_fresh_strict_validation(self):
+        context = replace(self.context, cfg=self.cfg, read_only=True)
+        with (patch('netbox_ops.upgrade_ui.discover_context', return_value=self.context) as fresh,
+              patch('netbox_ops.upgrade_ui.build_upgrade_plan', return_value='review') as build):
+            self.assertEqual(make_plan(context, 'netbox', '4.4.2', {}), 'review')
+            fresh.assert_called_once_with(self.cfg, releases=True)
+            self.assertEqual(build.call_args.kwargs['available_tags'], context.tags)
+            build.reset_mock()
+            fresh.return_value = replace(self.context, inventory=replace(self.inventory, requirements_hash='changed'))
+            with self.assertRaises(UpgradeDiscoveryError) as error:
+                make_plan(context, 'netbox', '4.4.2', {})
+            self.assertEqual(error.exception.reason, 'stale')
+            build.assert_not_called()
 
     def test_plugin_plan_fingerprint_matches_locked_rebuild_without_netbox_tags(self):
         selection = {'example-plugin': '2.0.0'}
@@ -210,6 +251,78 @@ class UpgradeCliTests(InterfaceFixture):
                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                     self.assertEqual(dispatch(args, self.t), 0)
                 build.assert_called_once_with(self.context, operation, target, {'example-plugin': None})
+
+    def test_blocked_inspect_succeeds_with_exact_localized_worktree_guidance(self):
+        expected = {
+            'en': 'Unrecognized untracked NetBox paths (1). Review them manually. Move confirmed configuration '
+                  'backups to protected storage outside the checkout, then refresh inventory.',
+            'pt': 'Caminhos do NetBox não seguidos pelo Git e não reconhecidos (1). Reveja-os manualmente. Mova as '
+                  'cópias de segurança de configuração confirmadas para armazenamento protegido fora do checkout '
+                  'e atualize o inventário.',
+        }
+        for language, diagnostic in expected.items():
+            args = build_parser().parse_args(['upgrade', 'inspect'])
+            with (self.subTest(language=language),
+                  patch('netbox_ops.cli.load_config', return_value=self.cfg),
+                  patch('netbox_ops.upgrade_ui.inspect_git_inventory', return_value=GitInstallationInventory(
+                        self.installation, (self.blocker,))),
+                  patch('netbox_ops.upgrade_ui.inventory_plugins', return_value=self.inventory),
+                  patch('netbox_ops.upgrade_ui.official_tags', return_value=self.context.tags),
+                  patch('netbox_ops.upgrade_ui.probe_server_versions') as probe,
+                  redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+                self.assertEqual(dispatch(args, Translator(language)), 0)
+            probe.assert_not_called()
+            self.assertIn('example-plugin: 1.0.0', out.getvalue())
+            self.assertIn('4.4.0 -> 4.4.2', out.getvalue())
+            self.assertIn('PostgreSQL: ?; Redis: ?', out.getvalue())
+            self.assertEqual(err.getvalue().splitlines()[1:3], [diagnostic, '  ' + self.blocker.paths[0]])
+
+    def test_partial_plugin_inventory_is_reported_without_probing_or_leaking_errors(self):
+        args = build_parser().parse_args(['upgrade', 'inspect'])
+        with (patch('netbox_ops.cli.load_config', return_value=self.cfg),
+              patch('netbox_ops.upgrade_ui.inspect_git_inventory', return_value=GitInstallationInventory(
+                    self.installation, ())),
+              patch('netbox_ops.upgrade_ui.inventory_plugins', side_effect=PluginInventoryError('private\x1b[2J')),
+              patch('netbox_ops.upgrade_ui.official_tags', return_value=self.context.tags),
+              patch('netbox_ops.upgrade_ui.probe_server_versions') as probe,
+              redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+            self.assertEqual(dispatch(args, self.t), 1)
+        probe.assert_not_called()
+        self.assertIn('4.4.0 -> 4.4.2', out.getvalue())
+        self.assertIn(self.t('upgrade_inventory_partial'), err.getvalue())
+        self.assertIn(self.t('upgrade_inventory_plugins'), err.getvalue())
+        self.assertNotIn('private', err.getvalue())
+
+    def test_blocked_checkout_cannot_review_or_apply_any_cli_operation(self):
+        cases = (
+            ('netbox', (), ('--execute', '--approve-plan', 'previous')),
+            ('plugins', ('--plugin', 'example-plugin'), ('--execute', '--approve-plan', 'previous')),
+            ('stack', ('--plugin', 'example-plugin'), ('--execute', '--approve-plan', 'previous')),
+            ('pins', ('--all',), ('--apply', '--approve-pins', 'previous')),
+            ('ltree', (), ('--install', '--approve-ltree', 'previous')),
+        )
+        error = UpgradeDiscoveryError('private\x1b[2J', reason='worktree', blockers=(self.blocker,))
+        for action, selected, approval in cases:
+            for flags in ((), approval):
+                args = build_parser().parse_args(['upgrade', action, *selected, *flags])
+                with (self.subTest(action=action, flags=flags),
+                      patch('netbox_ops.cli.load_config', return_value=self.cfg),
+                      patch('netbox_ops.upgrade_ui.inspect_git_installation', side_effect=error),
+                      patch('netbox_ops.plugin_pin_ui.inspect_git_installation', side_effect=error),
+                      patch('netbox_ops.upgrade_ltree.inspect_git_installation', side_effect=error),
+                      patch('netbox_ops.upgrade_ui.probe_server_versions') as servers,
+                      patch('netbox_ops.upgrade_ui.make_plan') as plan,
+                      patch('netbox_ops.upgrade_ui.execute_plan') as execute,
+                      patch('netbox_ops.plugin_pin_ui.apply_pin_review') as pin,
+                      patch('netbox_ops.upgrade_ltree.probe_ltree') as ltree_probe,
+                      patch('netbox_ops.upgrade_ltree.apply_ltree_review') as ltree_apply,
+                      redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+                    self.assertEqual(dispatch(args, self.t), 1)
+                self.assertFalse(out.getvalue())
+                self.assertEqual(err.getvalue().splitlines()[0], self.t('upgrade_worktree_blocked'))
+                self.assertNotIn('private', err.getvalue())
+                for operation in (servers, plan, execute, pin, ltree_probe, ltree_apply):
+                    operation.assert_not_called()
 
     def test_preview_default_and_details_are_read_only(self):
         plan = self.build()
@@ -459,7 +572,7 @@ class UpgradeTuiTests(InterfaceFixture):
         self.assertFalse(dashboard._enabled('validate'))
         self.assertFalse(dashboard._enabled('execute'))
         self.assertTrue(dashboard._draw())
-        self.assertTrue(any('inventory unavailable' in text
+        self.assertTrue(any('Cannot verify the NetBox Git checkout.' in text
                             for _, _, text, _ in menu.stdscr.frames[-1]))
         self.assertFalse(dashboard._discovery_can_continue())
         dashboard._discovery_key(10, pool)
@@ -471,6 +584,52 @@ class UpgradeTuiTests(InterfaceFixture):
         dashboard._discovery_key(curses.KEY_F5, pool)
         self.assertTrue(all(state in ('pending', 'not_applicable')
                             for state in dashboard._discovery_states.values()))
+
+    def test_blocked_dashboard_keeps_targets_and_rejects_stale_approval_until_refresh(self):
+        from concurrent.futures import Future
+
+        for language in LANGUAGES:
+            with self.subTest(language=language):
+                dashboard, menu = self._dashboard(language=language)
+                dashboard.model.select(None, '4.4.1')
+                dashboard.plan = self.build(target='4.4.1')
+                dashboard.plan_selection = dashboard.model.selection
+                self.assertTrue(dashboard._enabled('execute'))
+                blocked = replace(self.context, worktree_blockers=(self.blocker,), postgres=None, redis=None,
+                                  inventory_reasons=('servers_skipped',))
+                pool = Mock()
+                pool.submit.return_value = Future()
+                dashboard._discover(pool)
+                pool.submit.return_value.set_result((self.cfg, blocked))
+                pool.submit.return_value = Future()
+                dashboard._poll(pool)
+                self.assertEqual(dashboard.model.selection.netbox, '4.4.1')
+                self.assertEqual(dashboard._rows()[0].current, '4.4.0')
+                self.assertEqual(dashboard._discovery_states['inventory'], 'review')
+                self.assertIsNone(dashboard.plan)
+                self.assertFalse(dashboard._enabled('execute'))
+                dashboard.future = None
+                self.assertFalse(dashboard._enabled('validate'))
+                self.assertFalse(dashboard._enabled('ltree'))
+                self.assertIn((menu.t('upgrade_worktree_untracked', count=1), 'failure'),
+                              dashboard._plan_lines())
+                self.assertIn(('  ' + self.blocker.paths[0], 'failure'), dashboard._discovery_result_lines(full=True))
+                with (patch.object(menu, '_show_lines') as show,
+                      patch.object(menu, '_review_plugin_pins') as pins,
+                      patch('netbox_ops.upgrade_dashboard.inspect_git_installation') as strict):
+                    dashboard._review_plan_pins(pool)
+                show.assert_called_once()
+                pins.assert_not_called()
+                strict.assert_not_called()
+                pool.submit.return_value = Future()
+                dashboard._discovery_key(curses.KEY_F5, pool)
+                pool.submit.return_value.set_result((self.cfg, self.context))
+                pool.submit.return_value = Future()
+                dashboard._poll(pool)
+                dashboard.future = None
+                self.assertEqual(dashboard.model.selection.netbox, '4.4.1')
+                self.assertTrue(dashboard._enabled('validate'))
+                self.assertFalse(dashboard._enabled('execute'))
 
     def test_completed_discovery_returns_to_plan_with_explicit_partial_continue(self):
         from concurrent.futures import Future
@@ -918,7 +1077,8 @@ class UpgradeTuiTests(InterfaceFixture):
         self.assertTrue(dashboard._enabled('pins'))
         inventory = replace(self.inventory, local_pin_names=('example-plugin',))
         pool = Mock()
-        with (patch('netbox_ops.upgrade_dashboard.inventory_plugins', return_value=inventory) as read,
+        with (patch('netbox_ops.upgrade_dashboard.inspect_git_installation', return_value=self.installation),
+              patch('netbox_ops.upgrade_dashboard.inventory_plugins', return_value=inventory) as read,
               patch.object(menu, '_review_plugin_pins', return_value=False) as review,
               patch.object(dashboard, '_discover') as discover):
             dashboard._review_plan_pins(pool)

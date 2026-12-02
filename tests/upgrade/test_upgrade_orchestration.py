@@ -1,5 +1,5 @@
 """Exercise orchestration without touching systemd, Git or backups."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,6 +8,7 @@ from unittest.mock import Mock, call, patch
 
 from netbox_ops import upgrade_orchestration as orchestration
 from netbox_ops.upgrade_diagnostics import CommandFailure
+from netbox_ops.upgrade_discovery import GitWorktreeBlocker, UpgradeDiscoveryError
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_git import PinnedStage
 from netbox_ops.upgrade_health import NetBoxHealth
@@ -74,6 +75,32 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(indices, sorted(indices))
         self.assertEqual(calls.run_combined_stage.call_count, 2)
         self.assertIs(calls.run_combined_stage.call_args.args[0], self.installation)
+
+    def test_worktree_drift_under_lock_blocks_all_three_operations_before_mutation(self):
+        locked = False
+
+        @contextmanager
+        def lock():
+            nonlocal locked
+            locked = True
+            try:
+                yield
+            finally:
+                locked = False
+
+        def refresh():
+            self.assertTrue(locked)
+            raise UpgradeDiscoveryError('Worktree changed', reason='worktree', blockers=(
+                GitWorktreeBlocker('tracked', 1, ('"netbox/settings.py"',)),))
+
+        for executor in (orchestration.execute_netbox_upgrade, orchestration.execute_plugin_upgrade,
+                         orchestration.execute_combined_upgrade):
+            with (self.subTest(executor=executor.__name__), patch.object(orchestration, 'ExclusiveLock', lock),
+                  self.assertRaises(UpgradeDiscoveryError)):
+                executor(Mock(), self.plan, Mock(), rebuild_plan=refresh, health_url='https://netbox.example/api/status/')
+        for method in ('validate_upgrade_runtime', 'begin_maintenance', 'stop_upgrade_writers',
+                       '_capture_quiesced_recovery', 'run_plugin_stage', 'run_combined_stage'):
+            getattr(self.calls, method).assert_not_called()
 
     def test_failure_never_starts_writers(self):
         for failure in (
