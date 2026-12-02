@@ -14,7 +14,11 @@ from .plugin_inventory import (
 )
 from .plugin_compatibility import CompatibilityError, ReleaseChoice, discover_stable_releases, fetch_pypi_json
 from .upgrade_combined import probe_server_versions
-from .upgrade_diagnostics import discovery_error_lines, execution_error_lines, inventory_diagnostic_lines
+from .upgrade_diagnostics import (
+    CommandFailure, ReleaseCatalogueError, ReleaseCatalogueReason, discovery_error_lines,
+    execution_error_lines, inventory_diagnostic_lines, netbox_path_lines, release_catalogue_lines,
+    run_checked,
+)
 from .upgrade_discovery import (
     GitNetBoxInstallation, GitWorktreeBlocker, UpgradeDiscoveryError,
     inspect_git_installation, inspect_git_inventory, require_clean_worktree,
@@ -25,10 +29,11 @@ from .upgrade_health import _validate_url
 from .upgrade_orchestration import (
     execute_combined_upgrade, execute_netbox_upgrade, execute_plugin_upgrade,
 )
-from .upgrade_plan import UpgradePlan, _configured_packages, build_upgrade_plan
+from .upgrade_plan import NetBoxPathError, UpgradePlan, _configured_packages, build_upgrade_plan
 from .upgrade_preflight import review_plan_dependencies
 
-_TAG = re.compile(r'[0-9a-f]{40}\trefs/tags/(v\d+\.\d+\.\d+)')
+_TAG_REF = re.compile(r'[0-9a-f]{40}\trefs/tags/(\S+)')
+_STABLE_TAG = re.compile(r'v([0-9]+)\.([0-9]+)\.([0-9]+)')
 
 
 def official_tags(*, runner: Callable = subprocess.run) -> tuple[str, ...]:
@@ -37,19 +42,36 @@ def official_tags(*, runner: Callable = subprocess.run) -> tuple[str, ...]:
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                GIT_TERMINAL_PROMPT='0')
     try:
-        response = runner(
+        response = run_checked(
+            'git.release_lookup',
             ['git', '-C', '/', 'ls-remote', '--tags', '--refs', '--', OFFICIAL_REMOTE],
-            cwd='/', env=env, capture_output=True, text=True, check=False, timeout=60,
+            runner=runner, cwd='/', env=env, capture_output=True, text=True, timeout=60,
         )
-        if response.returncode:
-            raise ValueError
-        tags = {match[1] for line in response.stdout.splitlines()
-                if (match := _TAG.fullmatch(line)) and int(match[1][1:].split('.')[0]) >= 4}
-        if not tags:
-            raise ValueError
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        raise UpgradeExecutionError('Official NetBox release discovery failed') from None
-    return tuple(sorted(tags, key=lambda tag: tuple(map(int, tag[1:].split('.'))), reverse=True))
+    except CommandFailure as exc:
+        reason = {
+            'timeout': ReleaseCatalogueReason.TIMEOUT,
+            'exit': ReleaseCatalogueReason.COMMAND_FAILED,
+            'output': ReleaseCatalogueReason.INVALID,
+        }.get(exc.reason, ReleaseCatalogueReason.UNAVAILABLE)
+        raise ReleaseCatalogueError(reason) from None
+    output = getattr(response, 'stdout', None)
+    if not isinstance(output, str):
+        raise ReleaseCatalogueError(ReleaseCatalogueReason.INVALID)
+    tags = {}
+    for line in output.removesuffix('\n').split('\n') if output else ():
+        ref = _TAG_REF.fullmatch(line)
+        if ref is None or not ref[1].isprintable():
+            raise ReleaseCatalogueError(ReleaseCatalogueReason.INVALID)
+        if match := _STABLE_TAG.fullmatch(ref[1]):
+            try:
+                version = tuple(map(int, match.groups()))
+            except ValueError:
+                raise ReleaseCatalogueError(ReleaseCatalogueReason.INVALID) from None
+            if version[0] >= 4:
+                tags[ref[1]] = version
+    if not tags:
+        raise ReleaseCatalogueError(ReleaseCatalogueReason.EMPTY)
+    return tuple(sorted(tags, key=tags.__getitem__, reverse=True))
 
 
 @dataclass(frozen=True)
@@ -63,6 +85,7 @@ class UpgradeContext:
     read_only: bool = False
     worktree_blockers: tuple[GitWorktreeBlocker, ...] = ()
     inventory_reasons: tuple[str, ...] = ()
+    release_failure: ReleaseCatalogueReason | None = None
 
     @property
     def plugins(self) -> tuple[tuple[str, str | None], ...]:
@@ -128,14 +151,16 @@ def discover_context(cfg: Configuration, *, releases: bool = True, read_only: bo
                 raise UpgradeDiscoveryError('Cannot verify live server versions', reason='servers') from None
             reasons.append('servers')
     tags = ()
+    release_failure = None
     if releases:
         try:
             tags = official_tags()
-        except UpgradeExecutionError:
+        except ReleaseCatalogueError as exc:
             if not read_only:
                 raise
-            reasons.append('releases')
-    return UpgradeContext(installation, inventory, tags, postgres, redis, cfg, read_only, blockers, tuple(reasons))
+            release_failure = exc.reason
+    return UpgradeContext(installation, inventory, tags, postgres, redis, cfg, read_only, blockers,
+                          tuple(reasons), release_failure)
 
 
 def require_complete_inventory(context: UpgradeContext) -> PluginInventory:
@@ -202,6 +227,8 @@ def make_plan(context: UpgradeContext, operation: str, target: str | None,
         raise UpgradeExecutionError('Select a newer NetBox release')
     if set(selected) - set(dict(context.plugins)):
         raise UpgradeExecutionError('Select only reliably mapped installed configured plugins')
+    if operation != 'plugins' and not context.tags:
+        raise ReleaseCatalogueError(context.release_failure or ReleaseCatalogueReason.EMPTY)
     plan = build_upgrade_plan(
         context.installation, inventory, target_netbox=target,
         # Plugin-only plans do not use the NetBox release catalogue. Match
@@ -308,6 +335,9 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
             context = discover_context(cfg, releases=args.action == 'inspect', read_only=True)
             for line in context.diagnostic_lines(t):
                 print(line, file=sys.stderr)
+            if context.release_failure is not None:
+                for line in release_catalogue_lines(context.release_failure, t, action='cli'):
+                    print(line, file=sys.stderr)
         else:
             context = discover_context(cfg, releases=args.action != 'plugins')
         if args.action == 'versions':
@@ -325,7 +355,7 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
                 print(f'{name}: {version}')
             for target in context.targets:
                 print(target)
-            return 1 if context.inventory_state == 'partial' or 'releases' in context.inventory_reasons else 0
+            return 1 if context.inventory_state == 'partial' or context.release_failure is not None else 0
         selected = parse_plugins(getattr(args, 'plugin', None) or [], getattr(args, 'version', None)
                                  if args.action == 'plugins' else None)
         if getattr(args, 'all', False) or getattr(args, 'plugins', None) == 'all':
@@ -362,6 +392,12 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
         return 0
     except UpgradeDiscoveryError as exc:
         for line in discovery_error_lines(exc, t):
+            print(line, file=sys.stderr)
+    except ReleaseCatalogueError as exc:
+        for line in release_catalogue_lines(exc.reason, t, action='cli'):
+            print(line, file=sys.stderr)
+    except NetBoxPathError as exc:
+        for line in netbox_path_lines(exc.finding, t, cli=True):
             print(line, file=sys.stderr)
     except UpgradeExecutionError as exc:
         for line in execution_error_lines(exc, t):

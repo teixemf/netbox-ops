@@ -8,9 +8,10 @@ from unittest.mock import Mock, patch
 
 from netbox_ops.plugin_compatibility import DependencyPreflight, assess_compatibility
 from netbox_ops.plugin_inventory import InstalledPackage, PluginInventory
+from netbox_ops.upgrade_diagnostics import ReleaseCatalogueError, ReleaseCatalogueReason
 from netbox_ops.upgrade_discovery import GitNetBoxInstallation
 from netbox_ops.upgrade_execution import UpgradeExecutionError
-from netbox_ops.upgrade_plan import UpgradePlanError
+from netbox_ops.upgrade_plan import NetBoxPathReason, UpgradePlanError
 from netbox_ops.upgrade_targets import (
     MAX_PICKER_ROWS, TargetModel, TargetSelection, discover_target_context,
 )
@@ -466,7 +467,8 @@ class TargetModelTests(unittest.TestCase):
         self.assertEqual(refreshed.selection.netbox, '4.5.0')
         fresh = self.run_request(refreshed)
         self.assertEqual(fresh.rows[0].assessment.availability, 'unavailable')
-        self.assertEqual(fresh.rows[0].assessment.status, 'warning')
+        self.assertEqual(fresh.rows[0].assessment.status, 'conflict')
+        self.assertIs(fresh.rows[0].assessment.path_finding.reason, NetBoxPathReason.TARGET_MISSING)
 
     def test_bounded_queries_cache_and_partial_continuation(self):
         model = self.model(max_remote_lookups=3)
@@ -609,14 +611,15 @@ class TargetModelTests(unittest.TestCase):
     def test_discovery_failure_keeps_installed_inventory(self):
         with (patch('netbox_ops.upgrade_targets.discover_context', return_value=self.context),
               patch('netbox_ops.upgrade_targets.official_tags',
-                    side_effect=UpgradeExecutionError('discovery failed'))):
+                    side_effect=ReleaseCatalogueError(ReleaseCatalogueReason.TIMEOUT))):
             context = discover_target_context(Mock())
         self.assertEqual(context.tags, ())
         self.assertEqual(context.plugins, self.context.plugins)
         model = TargetModel(context, fetcher=self.fetcher, docs_fetcher=self.docs)
         result = self.run_request(model)
         self.assertEqual(model.selection.netbox, model.installed.netbox)
-        self.assertTrue(any('Official NetBox' in note for note in result.warnings))
+        self.assertEqual(result.rows[0].assessment.availability, 'installed')
+        self.assertIs(context.release_failure, ReleaseCatalogueReason.TIMEOUT)
 
     def test_discovery_events_publish_inventory_before_release_lookup(self):
         events = []
@@ -626,7 +629,7 @@ class TargetModelTests(unittest.TestCase):
             self.assertEqual(events[-2][:2], ('inventory', 'done'))
             self.assertEqual(events[-2][2].plugins, self.context.plugins)
             self.assertEqual(events[-1][:2], ('releases', 'running'))
-            raise UpgradeExecutionError('remote unavailable')
+            raise ReleaseCatalogueError(ReleaseCatalogueReason.COMMAND_FAILED)
         with (patch('netbox_ops.upgrade_targets.discover_context', return_value=self.context),
               patch('netbox_ops.upgrade_targets.official_tags', side_effect=releases)):
             context = discover_target_context(Mock(), progress=notify)
@@ -634,6 +637,7 @@ class TargetModelTests(unittest.TestCase):
         self.assertEqual([event[:2] for event in events],
                          [('inventory', 'running'), ('inventory', 'done'),
                           ('releases', 'running'), ('releases', 'failed')])
+        self.assertIs(events[-1][2].release_failure, ReleaseCatalogueReason.COMMAND_FAILED)
 
     def test_discovery_cancellation_before_remote_lookup(self):
         from concurrent.futures import CancelledError

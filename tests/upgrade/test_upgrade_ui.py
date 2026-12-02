@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import curses
 import io
+import os
+import subprocess
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout, redirect_stderr
 from dataclasses import replace
 from pathlib import Path
@@ -18,10 +21,12 @@ from netbox_ops.plugin_inventory import (
     DeclaredRequirement, InstalledPackage, PinProposal, PluginInventory, PluginInventoryError,
 )
 from netbox_ops.tui import CursesMenu
+from netbox_ops.upgrade_diagnostics import ReleaseCatalogueError, ReleaseCatalogueReason
 from netbox_ops.upgrade_discovery import (
     GitInstallationInventory, GitNetBoxInstallation, GitWorktreeBlocker, UpgradeDiscoveryError,
 )
 from netbox_ops.upgrade_execution import UpgradeExecutionError
+from netbox_ops.upgrade_git import OFFICIAL_REMOTE
 from netbox_ops.upgrade_plan import build_upgrade_plan
 from netbox_ops.upgrade_tui import netbox_overview
 from netbox_ops.upgrade_ui import (
@@ -74,6 +79,77 @@ class SharedInterfaceTests(InterfaceFixture):
         )))
         self.assertEqual(official_tags(runner=runner), ('v4.4.10', 'v4.4.2'))
         self.assertIn('ls-remote', runner.call_args.args[0])
+
+    def test_release_lookup_failure_categories_and_safe_command(self):
+        private = 'token=https://user:secret@example.invalid/\x1b[2J'
+        tag = f'{"a" * 40}\trefs/tags/v4.4.2\n'
+        cases = (
+            (ReleaseCatalogueReason.TIMEOUT, subprocess.TimeoutExpired(private, 60, stderr=private)),
+            (ReleaseCatalogueReason.UNAVAILABLE, FileNotFoundError(private)),
+            (ReleaseCatalogueReason.COMMAND_FAILED, subprocess.CompletedProcess([], 128, tag, private)),
+            (ReleaseCatalogueReason.EMPTY, subprocess.CompletedProcess([], 0, '', private)),
+            (ReleaseCatalogueReason.EMPTY,
+             subprocess.CompletedProcess([], 0, tag.replace('v4.4.2', 'v4.4.2-beta1'), private)),
+            (ReleaseCatalogueReason.INVALID, subprocess.CompletedProcess([], 0, tag + private, private)),
+            (ReleaseCatalogueReason.INVALID, subprocess.CompletedProcess([], 0, None, private)),
+            (ReleaseCatalogueReason.INVALID, UnicodeDecodeError('utf-8', b'\xff', 0, 1, private)),
+        )
+        for reason, result in cases:
+            with self.subTest(reason=reason, result_type=type(result)):
+                runner = Mock(side_effect=result) if isinstance(result, Exception) else Mock(return_value=result)
+                with patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1', 'GIT_DIR': private}):
+                    with self.assertRaises(ReleaseCatalogueError) as error:
+                        official_tags(runner=runner)
+                self.assertIs(error.exception.reason, reason)
+                self.assertNotIn(private, str(error.exception))
+                (command,), options = runner.call_args
+                self.assertEqual(command, ['git', '-C', '/', 'ls-remote', '--tags', '--refs', '--', OFFICIAL_REMOTE])
+                self.assertEqual(options['timeout'], 60)
+                self.assertEqual(options['cwd'], '/')
+                self.assertFalse(options['check'])
+                self.assertEqual({key: value for key, value in options['env'].items() if key.startswith('GIT_')},
+                                 {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
+                                  'GIT_TERMINAL_PROMPT': '0'})
+
+    def test_cli_inspect_preserves_inventory_and_strict_preview_stops_on_failed_catalogue(self):
+        error = ReleaseCatalogueError(ReleaseCatalogueReason.INVALID)
+        with (patch('netbox_ops.cli.load_config', return_value=self.cfg),
+              patch('netbox_ops.upgrade_ui.inspect_git_inventory',
+                    return_value=GitInstallationInventory(self.installation, ())),
+              patch('netbox_ops.upgrade_ui.inspect_git_installation', return_value=self.installation),
+              patch('netbox_ops.upgrade_ui.inventory_plugins', return_value=self.inventory),
+              patch('netbox_ops.upgrade_ui.probe_server_versions', return_value=('15.2', '7.2')),
+              patch('netbox_ops.upgrade_ui.official_tags', side_effect=error),
+              patch('netbox_ops.upgrade_ui.build_upgrade_plan') as build):
+            context = discover_context(self.cfg, read_only=True)
+            self.assertEqual(context.inventory_state, 'done')
+            self.assertEqual(context.release_failure, error.reason)
+            self.assertEqual(context.tags, ())
+            with self.assertRaises(ReleaseCatalogueError) as strict:
+                discover_context(self.cfg)
+            self.assertIs(strict.exception.reason, error.reason)
+            for action in ('inspect', 'netbox'):
+                with (self.subTest(action=action), redirect_stdout(io.StringIO()) as out,
+                      redirect_stderr(io.StringIO()) as err):
+                    args = build_parser().parse_args(['upgrade', action])
+                    self.assertEqual(dispatch(args, self.t), 1)
+                    self.assertEqual(err.getvalue().splitlines(), [
+                        self.t('upgrade_catalogue_invalid'), self.t('upgrade_catalogue_cli')])
+                    if action == 'inspect':
+                        self.assertIn('example-plugin: 1.0.0', out.getvalue())
+                    else:
+                        self.assertEqual(out.getvalue(), '')
+            build.assert_not_called()
+
+    def test_cli_verified_missing_target_has_actionable_nonzero_result(self):
+        args = build_parser().parse_args(['upgrade', 'netbox', '--version', '4.4.9'])
+        with (patch('netbox_ops.cli.load_config', return_value=self.cfg),
+              patch('netbox_ops.upgrade_ui.discover_context', return_value=self.context),
+              redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+            self.assertEqual(dispatch(args, self.t), 1)
+        self.assertEqual(out.getvalue(), '')
+        self.assertEqual(err.getvalue().splitlines(), [
+            self.t('upgrade_path_target_missing', version='v4.4.9'), self.t('upgrade_path_review_target_cli')])
 
     def test_plugin_selection_excludes_unrelated_installed_packages(self):
         self.assertEqual(self.context.plugins, (('example-plugin', '1.0.0'),))
@@ -1452,6 +1528,148 @@ class UpgradeTuiTests(InterfaceFixture):
         self.assertIsNone(dashboard.plan)
         self.assertFalse(dashboard._enabled('execute'))
         self.assertEqual(dashboard.error, menu.t('ut_plan_mismatch'))
+
+    def test_exact_validation_failure_replaces_preliminary_success_and_retry_recovers(self):
+        private = 'config=https://user:secret@example.invalid/\x1b[2J'
+        ready = self.build()
+        for language in LANGUAGES:
+            for dimensions in ((16, 50), (30, 120)):
+                for tags, availability, reason_key, action_key, tokens in (
+                    (('v4.4.1',), 'unavailable', 'upgrade_path_target_missing',
+                     'upgrade_path_review_target', {'version': 'v4.4.2'}),
+                    (ReleaseCatalogueError(ReleaseCatalogueReason.TIMEOUT), 'unknown',
+                     'upgrade_catalogue_timeout', 'upgrade_catalogue_validate_access', {}),
+                    (RuntimeError(private), 'verified', 'ut_validation_error', 'ut_validate_retry', {}),
+                ):
+                    with self.subTest(language=language, dimensions=dimensions, reason=reason_key):
+                        dashboard, menu = self._dashboard(dimensions=dimensions, language=language)
+                        model = dashboard.model
+                        model.context = replace(model.context, cfg=self.cfg, read_only=True)
+                        dashboard.snapshot = model.evaluate(model.request())
+                        self.assertTrue(model.accept(dashboard.snapshot))
+                        wanted = model.selection
+                        self.assertEqual(dashboard._rows()[0].assessment.status, 'supported')
+                        dashboard._accept_validation(ready, wanted)
+                        self.assertTrue(dashboard._enabled('execute'))
+
+                        with (patch('netbox_ops.upgrade_ui.inspect_git_installation',
+                                    return_value=self.installation),
+                              patch('netbox_ops.upgrade_ui.inventory_plugins', return_value=self.inventory),
+                              patch('netbox_ops.upgrade_ui.probe_server_versions', return_value=('15.2', '7.2')),
+                              patch('netbox_ops.upgrade_ui.official_tags', side_effect=[tags, self.context.tags]),
+                              patch('netbox_ops.upgrade_ui.build_upgrade_plan',
+                                    side_effect=lambda *args, **kwargs: build_upgrade_plan(
+                                        *args, **kwargs, reviewer=self.reviewer)),
+                              ThreadPoolExecutor(max_workers=1) as pool):
+                            dashboard._validate(pool)
+                            dashboard.future.result()
+                            dashboard._poll(pool)
+                            self.assertIsNone(dashboard.plan)
+                            self.assertIsNone(dashboard.plan_selection)
+                            self.assertFalse(dashboard._enabled('execute'))
+                            self.assertEqual(model.selection, wanted)
+                            self.assertEqual(dashboard._rows()[0].assessment.availability, availability)
+                            reason, action = menu.t(reason_key, **tokens), menu.t(action_key)
+                            self.assertEqual(dashboard._readiness()[0], menu.t(
+                                'upgrade_plan_status', status=menu.t('upgrade_status_blocked')))
+                            self.assertTrue(dashboard._draw())
+                            lines = '\n'.join(text for _, _, text, _ in menu.stdscr.frames[-1])
+                            self.assertIn(reason, lines)
+                            self.assertIn(action, lines)
+                            self.assertNotIn('secret', lines)
+                            for details in (dashboard._details, dashboard._evidence):
+                                with patch.object(menu, '_show_lines') as show:
+                                    details(dashboard._rows()[0])
+                                detail_lines = [text for text, _ in show.call_args.args[1]]
+                                self.assertIn(reason, detail_lines)
+                                self.assertIn(action, detail_lines)
+                                self.assertNotIn('secret', '\n'.join(detail_lines))
+
+                            dashboard._validate(pool)
+                            dashboard.future.result()
+                            dashboard._poll(pool)
+                        self.assertEqual(model.selection, wanted)
+                        self.assertTrue(dashboard._enabled('execute'))
+                        self.assertNotIn(reason, str(dashboard._summary_lines(dashboard._rows())))
+
+    def test_missing_intermediate_has_same_stage_diagnostic_in_async_and_sync_validation(self):
+        from netbox_ops.upgrade_targets import TargetModel
+
+        for synchronous in (False, True):
+            with self.subTest(synchronous=synchronous):
+                dashboard, menu = self._dashboard()
+                catalogue = ('v5.0.0', 'v4.7.3', 'v4.4.0')
+                context = replace(self.context, tags=catalogue, cfg=self.cfg, read_only=True)
+                dashboard.model = TargetModel(context)
+                with (patch.dict('netbox_ops.upgrade_plan._LAST_MINOR_BEFORE_MAJOR', {4: 7}),
+                      patch('netbox_ops.upgrade_ui.inspect_git_installation', return_value=self.installation),
+                      patch('netbox_ops.upgrade_ui.inventory_plugins', return_value=self.inventory),
+                      patch('netbox_ops.upgrade_ui.probe_server_versions', return_value=('15.2', '7.2')),
+                      patch('netbox_ops.upgrade_ui.official_tags', return_value=('v5.0.0', 'v4.4.0')),
+                      patch.object(menu, '_upgrade_job', side_effect=lambda title, worker: worker(Mock())),
+                      ThreadPoolExecutor(max_workers=1) as pool):
+                    dashboard._validate(None if synchronous else pool)
+                    if not synchronous:
+                        dashboard.future.result()
+                        dashboard._poll(pool)
+                self.assertEqual(dashboard.model.selection.netbox, '5.0.0')
+                self.assertFalse(dashboard._enabled('execute'))
+                self.assertIn((menu.t('upgrade_path_intermediate_missing', version='v4.7.x'), 'failure'),
+                              dashboard._overview_lines())
+                self.assertIn((menu.t('upgrade_path_review_intermediate'), 'muted'),
+                              dashboard._overview_lines())
+
+    def test_edit_clears_previous_validation_failure_and_keeps_noop_neutral(self):
+        dashboard, menu = self._dashboard()
+        error = ReleaseCatalogueError(ReleaseCatalogueReason.TIMEOUT)
+        with (patch('netbox_ops.upgrade_dashboard.make_plan', side_effect=error),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            dashboard._validate(pool)
+            dashboard.future.result()
+            dashboard._poll(pool)
+            self.assertIn((menu.t('upgrade_catalogue_timeout'), 'failure'),
+                          dashboard._overview_lines())
+            dashboard.model.reset()
+            dashboard._start(pool, 'assess')
+            dashboard.future.result()
+            dashboard._poll(pool)
+        self.assertIn((menu.t('ut_no_changes'), 'muted'), dashboard._overview_lines())
+        self.assertNotIn(menu.t('upgrade_catalogue_timeout'), str(dashboard._overview_lines()))
+        self.assertFalse(dashboard._enabled('validate'))
+        self.assertFalse(dashboard._enabled('execute'))
+
+    def test_discovery_retry_retrieves_tags_again_and_preserves_intended_target(self):
+        dashboard, menu = self._dashboard()
+        dashboard.model.select(None, '4.4.1')
+        previous = dashboard.model.selection
+
+        def finish(pool):
+            while dashboard.future is not None:
+                dashboard.future.result()
+                dashboard._poll(pool)
+
+        with (ThreadPoolExecutor(max_workers=1) as pool,
+              patch('netbox_ops.upgrade_dashboard.load_config', return_value=self.cfg),
+              patch('netbox_ops.upgrade_targets.discover_context', return_value=self.context),
+              patch('netbox_ops.upgrade_targets.official_tags', side_effect=[
+                  ReleaseCatalogueError(ReleaseCatalogueReason.COMMAND_FAILED), self.context.tags]) as tags):
+            dashboard._discover(pool)
+            finish(pool)
+            self.assertEqual(dashboard._discovery_states['releases'], 'failed')
+            self.assertEqual(dashboard.model.selection, previous)
+            self.assertEqual(dashboard._rows()[0].assessment.availability, 'unknown')
+            self.assertTrue(dashboard._discovery_can_continue())
+            expected = (menu.t('upgrade_catalogue_command_failed'), 'warning')
+            self.assertIn(expected, dashboard._discovery_result_lines(full=True))
+            self.assertFalse(dashboard._discovery_key(curses.KEY_F5, pool))
+            finish(pool)
+
+        self.assertEqual(tags.call_count, 2)
+        self.assertEqual(dashboard.model.selection, previous)
+        self.assertEqual(dashboard._rows()[0].assessment.availability, 'verified')
+        self.assertNotIn(expected, dashboard._overview_lines())
+        self.assertIsNone(dashboard._discovery_screen)
+        self.assertFalse(dashboard._enabled('execute'))
 
     def test_failed_recalculation_does_not_reuse_previous_review(self):
         dashboard, menu = self._dashboard()

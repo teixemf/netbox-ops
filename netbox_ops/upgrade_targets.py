@@ -19,9 +19,13 @@ from .plugin_compatibility import (
     _release_key, assess_python_feasibility, discover_stable_releases, fetch_pypi_json,
     fetch_release_declaration, review_plugin_upgrade,
 )
+from .upgrade_diagnostics import ReleaseCatalogueError
 from .upgrade_discovery import LTREE_PREREQUISITE, Prerequisite, check_prerequisites
 from .upgrade_execution import UpgradeExecutionError
-from .upgrade_plan import UpgradePlanError, _number, required_netbox_path
+from .upgrade_plan import (
+    NetBoxPathError, NetBoxPathFinding, NetBoxPathReason, UpgradePlanError, _number,
+    required_netbox_path,
+)
 from .upgrade_runtime import LtreeEvidence, probe_ltree
 from .upgrade_ui import UpgradeContext, discover_context, official_tags
 
@@ -99,6 +103,7 @@ class TargetAssessment:
     ltree: LtreeEvidence | None = None
     python_requirements: PythonRequirements | None = None
     python_stages: tuple[StagePythonAssessment, ...] = ()
+    path_finding: NetBoxPathFinding | None = None
 
 
 @dataclass(frozen=True)
@@ -168,10 +173,11 @@ def discover_target_context(cfg: Configuration, *, progress=None,
     notify('releases', 'running')
     try:
         tags = official_tags()
-    except UpgradeExecutionError:
-        tags = ()
-    context = replace(context, tags=tags)
-    notify('releases', 'done' if tags else 'failed', context)
+    except ReleaseCatalogueError as exc:
+        context = replace(context, tags=(), release_failure=exc.reason)
+    else:
+        context = replace(context, tags=tags, release_failure=None)
+    notify('releases', 'done' if context.tags else 'failed', context)
     check_cancelled()
     return context
 
@@ -479,17 +485,24 @@ class TargetModel:
         python_stages = []
         pending = False
         ltree = None
+        path_finding = None
         if availability not in ('installed', 'verified'):
-            statuses.append('warning')
-            evidence.append(_evidence('Release', 'Target release availability is unverified', 'unknown'))
+            if availability == 'unavailable':
+                statuses.append('conflict')
+                path_finding = NetBoxPathFinding(NetBoxPathReason.TARGET_MISSING, f'v{target}')
+            else:
+                statuses.append('warning')
             path = (target,)
         else:
             try:
                 path = required_netbox_path(self.installed.netbox, target, self.context.tags) or (target,)
-            except UpgradePlanError as exc:
+            except NetBoxPathError as exc:
                 path = (target,)
                 statuses.append('conflict')
-                evidence.append(_evidence('Upgrade path', str(exc), 'blocks'))
+                path_finding = exc.finding
+            except UpgradePlanError:
+                path = (target,)
+                statuses.append('conflict')
         for stage in path:
             budget.take(0)
             for item in check_prerequisites(
@@ -553,7 +566,8 @@ class TargetModel:
             statuses.append('warning')
             evidence.append(_evidence('Inventory', 'Some configured plugins could not be reliably mapped', 'unknown'))
         return TargetAssessment(_status(statuses), availability, tuple(evidence), pending,
-                                tuple(prerequisites), ltree, python_stages=tuple(python_stages))
+                                tuple(prerequisites), ltree, python_stages=tuple(python_stages),
+                                path_finding=path_finding)
 
     def _rows(self, selection, budget):
         current = dict(self.installed.plugins)
@@ -634,8 +648,6 @@ class TargetModel:
         budget.take(0)
         selection = request.selection
         notes = list(self._refresh_warnings)
-        if not self.context.tags:
-            notes.append('Official NetBox release discovery unavailable')
         if self.context.plugin_selection_incomplete:
             notes.append('Some configured plugins could not be reliably mapped')
         if request.action == 'relist':
