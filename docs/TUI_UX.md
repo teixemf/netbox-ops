@@ -113,9 +113,10 @@ runtime limits. Downloads use the fixed PyPI file host without redirects; no
 installation, build hooks or on-disk archive extraction is performed. Other
 artifact layouts, missing, ambiguous or dynamic declarations remain uncertain. The core-aware dependency
 resolver and execution-time review remain mandatory.
-D opens complete evidence, F5 retries release metadata and assessments within
-the inventory session (dashboard F5 refreshes official NetBox releases), Enter
-selects and Esc cancels. Cancellation may wait for a bounded in-flight lookup
+D opens complete evidence, F5 refreshes the picker listing and retries
+assessments within the inventory session, Enter selects and Esc cancels.
+Dashboard F5 refreshes the inventory and official NetBox releases. The
+footer lists the shortcuts available in the current state. Cancellation may wait for a bounded in-flight lookup
 to finish before reusing the model. Discovery failure still permits retaining
 the installed version. Incomplete evidence is not approval.
 Upgrade NetBox opens directly into the planned changes dashboard. Operations
@@ -140,7 +141,13 @@ Dynamic
 pin actions retain focus by identity, never implicitly move focus to execution.
 With no changed targets, use neutral Unchanged labels unless there is a real
 compatibility, runtime or inventory problem; this is not verification. Raw
-evidence stays available on E. Entry, refresh and explicit suggestions use a
+evidence stays available on E. Application-owned upgrade diagnostics render
+in EN or PT-PT. Versions, package names, source URLs, configuration paths,
+fingerprints, technical fields such as `Requires-Dist` and `search_path`, and
+literal confirmation tokens retain their original values. Evidence supplied
+without a local diagnostic category is shown as technical data in PT-PT.
+The CLI and plan fingerprints retain their existing English text representation.
+Entry, refresh and explicit suggestions use a
 separate discovery progress view with PROGRESS, TASKS / STATUS and RESULT.
 Show observed inventory, release lookup, suggestions and assessment states,
 with a completed-task count and no invented progress. Discovery without findings

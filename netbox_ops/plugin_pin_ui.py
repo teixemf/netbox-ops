@@ -14,6 +14,7 @@ from .plugin_inventory import (
 )
 from .upgrade_diagnostics import discovery_error_lines
 from .upgrade_discovery import UpgradeDiscoveryError, inspect_git_installation
+from .upgrade_messages import render_upgrade_message
 
 
 @dataclass(frozen=True)
@@ -39,7 +40,7 @@ def build_pin_review(inventory: PluginInventory, selected: Sequence[str]) -> Pin
     return PinReview(inventory, names, proposals, fingerprint)
 
 
-def pin_review_lines(review: PinReview, t: Translator) -> list[str]:
+def pin_review_lines(review: PinReview, t: Translator, *, localized=False) -> list[str]:
     lines = []
     if not review.proposals:
         lines.append(t('upgrade_no_pins'))
@@ -51,8 +52,9 @@ def pin_review_lines(review: PinReview, t: Translator) -> list[str]:
         if item.line is not None:
             lines.append('- ' + json.dumps(item.before, ensure_ascii=True))
         lines.append('+ ' + json.dumps(item.after, ensure_ascii=True))
-    lines.extend(t('upgrade_warning', message=''.join(c if c.isprintable() else ' ' for c in warning))
-                 for warning in review.inventory.warnings)
+    for warning in review.inventory.warnings:
+        message = render_upgrade_message(warning, t) if localized else warning
+        lines.append(t('upgrade_warning', message=''.join(c if c.isprintable() else ' ' for c in message)))
     if review.proposals:
         lines.append(t('upgrade_pin_fingerprint', fingerprint=review.fingerprint))
     return lines

@@ -13,6 +13,7 @@ from functools import partial
 from typing import Callable
 from urllib.error import HTTPError, URLError
 
+from .upgrade_messages import UpgradeMessage, diagnostic_prefix
 from .config import Configuration
 from .plugin_compatibility import (
     CompatibilityError, CompatibilityEvidence, PythonFeasibility, PythonRequirements, ReleaseCatalog,
@@ -192,7 +193,8 @@ def discover_target_context(cfg: Configuration, *, progress=None,
 def _evidence(source: str, detail: str, status: str) -> CompatibilityEvidence:
     # Evidence is untrusted text, not terminal markup or an instruction.
     def clean(value):
-        return ''.join(c if c.isprintable() else ' ' for c in str(value))[:512]
+        sanitized = ''.join(c if c.isprintable() else ' ' for c in value)[:512]
+        return value if sanitized == value else sanitized
     return CompatibilityEvidence(clean(source), clean(detail), status)
 
 
@@ -204,8 +206,8 @@ def _status(items) -> str:
     return 'supported'
 
 
-def _unchecked(detail='Metadata lookup budget reached; continue or retry') -> TargetAssessment:
-    return TargetAssessment('unchecked', 'unknown', (_evidence('Discovery', detail, 'unknown'),), True)
+def _unchecked(detail=UpgradeMessage('Metadata lookup budget reached; continue or retry', 'lookup_budget')) -> TargetAssessment:
+    return TargetAssessment('unchecked', 'unknown', (_evidence(UpgradeMessage('Discovery', 'discovery_source'), detail, 'unknown'),), True)
 
 
 class TargetModel:
@@ -236,7 +238,9 @@ class TargetModel:
             target = previous.netbox
             if _number(target) < _number(self.installed.netbox):
                 target = self.installed.netbox
-                self._refresh_warnings.append('Previous NetBox target is older than the installed version')
+                self._refresh_warnings.append(UpgradeMessage(
+                    'Previous NetBox target is older than the installed version',
+                    'previous_netbox'))
             old = dict(previous.plugins)
             plugins = []
             for name, installed in self.installed.plugins:
@@ -244,10 +248,10 @@ class TargetModel:
                 original_key, target_key = _release_key(installed), _release_key(version)
                 if version != installed and (original_key is None or target_key is None or target_key <= original_key):
                     version = installed
-                    self._refresh_warnings.append(f'{name}: previous target no longer valid')
+                    self._refresh_warnings.append(UpgradeMessage('{name}: previous target no longer valid', 'previous_plugin', name=name))
                 plugins.append((name, version))
             if set(old) - set(dict(plugins)):
-                self._refresh_warnings.append('Previously selected plugins are no longer eligible')
+                self._refresh_warnings.append(UpgradeMessage('Previously selected plugins are no longer eligible', 'previous_ineligible'))
             self.selection = TargetSelection(target, tuple(plugins))
         self._fetcher, self._docs_fetcher = fetcher, docs_fetcher
         self._ltree_probe = ltree_probe
@@ -284,24 +288,24 @@ class TargetModel:
     def select(self, component: str | None, version: str) -> None:
         if component is None:
             if version not in (*self.netbox_versions, self.installed.netbox):
-                raise UpgradePlanError('Select an installed or discovered stable NetBox version')
+                raise UpgradePlanError(UpgradeMessage('Select an installed or discovered stable NetBox version', 'target_select_netbox'))
             self.selection = replace(self.selection, netbox=version)
         else:
             current = dict(self.installed.plugins)
             if component not in current:
-                raise UpgradePlanError('Select an eligible configured plugin')
+                raise UpgradePlanError(UpgradeMessage('Select an eligible configured plugin', 'target_select_plugin'))
             listing = self._catalogues.get(component)
             if version != current[component] and (
                 listing is None or version not in self._plugin_versions(component, listing)
             ):
-                raise UpgradePlanError('Select an installed or published newer stable plugin version')
+                raise UpgradePlanError(UpgradeMessage('Select an installed or published newer stable plugin version', 'target_select_plugin_version'))
             known = self._assessments.get((component, version, self.selection.netbox,
                                            self.context.installation.python_version))
             if known is None:
                 cached = self._picker_assessments.get((component, version, self.selection.netbox))
                 known = cached.assessment if cached is not None else None
             if version != current[component] and known is not None and known.availability == 'unavailable':
-                raise UpgradePlanError('Selected plugin release is no longer available')
+                raise UpgradePlanError(UpgradeMessage('Selected plugin release is no longer available', 'target_plugin_unavailable'))
             targets = dict(self.selection.plugins)
             targets[component] = version
             self.selection = replace(self.selection, plugins=tuple(sorted(targets.items())))
@@ -313,7 +317,7 @@ class TargetModel:
         if action not in ('assess', 'suggest', 'listing', 'relist', 'catalogue'):
             raise ValueError('Unknown target request')
         if component is not None and component not in dict(self.installed.plugins):
-            raise UpgradePlanError('Select an eligible configured plugin')
+            raise UpgradePlanError(UpgradeMessage('Select an eligible configured plugin', 'target_select_plugin'))
         if not 0 <= offset or not 1 <= limit <= MAX_PICKER_ROWS:
             raise ValueError('Invalid catalogue window')
         self._revision += 1
@@ -362,13 +366,13 @@ class TargetModel:
                 reason = f'HTTP {exc.code}'
             elif isinstance(exc, TimeoutError) or (isinstance(exc, URLError)
                                                    and isinstance(exc.reason, TimeoutError)):
-                reason = 'request timed out'
+                reason = UpgradeMessage('request timed out', 'lookup_timeout')
             elif isinstance(exc, (CompatibilityError, ValueError)):
-                reason = 'metadata retrieval or validation failed'
+                reason = UpgradeMessage('metadata retrieval or validation failed', 'lookup_metadata')
             else:
-                reason = 'connection or retrieval failed'
+                reason = UpgradeMessage('connection or retrieval failed', 'lookup_connection')
             component = ' '.join(key) if isinstance(key, tuple) else key
-            budget.diagnostics.append(f'{component}: {source}: {reason}')
+            budget.diagnostics.append(diagnostic_prefix(component, diagnostic_prefix(source, reason)))
             raise
         budget.completed_lookups += 1
         return self._cache_put(cache, key, value, limit)
@@ -376,10 +380,10 @@ class TargetModel:
     def _fetch(self, package, version, budget):
         if version is None:
             return self._lookup(self._projects, package, lambda: self._fetcher(package),
-                                budget, source='PyPI release listing', limit=6)
+                                budget, source=UpgradeMessage('PyPI release listing', 'pypi_listing_source'), limit=6)
         return self._lookup(self._releases, (package, version),
                             lambda: self._fetcher(package, version), budget,
-                            source='PyPI release metadata', limit=12)
+                            source=UpgradeMessage('PyPI release metadata', 'pypi_metadata_source'), limit=12)
 
     def _catalogue(self, package, budget) -> ReleaseCatalog:
         if package not in self._catalogues:
@@ -402,14 +406,14 @@ class TargetModel:
             # The observed installed combination is a baseline, not a fresh
             # compatibility certification. Do not spend remote requests on it.
             return TargetAssessment('supported', 'installed', (
-                _evidence('Installed combination', 'Unchanged installed combination; not revalidated', 'supports'),))
+                _evidence(UpgradeMessage('Installed combination', 'combination_source'), UpgradeMessage('Unchanged installed combination; not revalidated', 'combination_unchanged'), 'supports'),))
         key = (package, version, netbox, python)
         if key in self._assessments:
             self._assessments.move_to_end(key)
             return self._assessments[key]
         if _release_key(version) is None:
             return TargetAssessment('warning', 'installed' if version == installed else 'unknown',
-                                    (_evidence('Release', 'Installed version cannot be compared safely', 'unknown'),))
+                                    (_evidence(UpgradeMessage('Release', 'release_source'), UpgradeMessage('Installed version cannot be compared safely', 'installed_compare'), 'unknown'),))
         def docs(metadata, selected):
             # An exact, unpublished alternative has a definitive finding.
             files = metadata.get('urls')
@@ -418,7 +422,7 @@ class TargetModel:
                 return None
             return self._lookup(self._documents, (package, selected),
                                 lambda: self._docs_fetcher(metadata, selected),
-                                budget, source='Release documentation', limit=32, cost=2)
+                                budget, source=UpgradeMessage('Release documentation', 'release_docs_source'), limit=32, cost=2)
         try:
             review = review_plugin_upgrade(
                 package, [netbox], [python], version=version,
@@ -432,9 +436,9 @@ class TargetModel:
             return _unchecked()
         except (CompatibilityError, OSError, URLError, TimeoutError, ValueError):
             return TargetAssessment('warning', 'unknown',
-                                    (_evidence('Discovery', 'Plugin compatibility unavailable', 'unknown'),))
+                                    (_evidence(UpgradeMessage('Discovery', 'discovery_source'), UpgradeMessage('Plugin compatibility unavailable', 'plugin_unavailable'), 'unknown'),))
         availability = 'installed' if version == installed else review.release_status
-        evidence = [_evidence('Release', warning, 'warns') for warning in review.warnings]
+        evidence = [_evidence(UpgradeMessage('Release', 'release_source'), warning, 'warns') for warning in review.warnings]
         requirements = None
         if review.stages:
             stage = review.stages[0]
@@ -448,7 +452,9 @@ class TargetModel:
         result = TargetAssessment(status, availability, tuple(evidence), python_requirements=requirements)
         # Cache completed evidence, but allow network failures to be retried.
         if review.release_status in ('verified', 'unavailable') and not any(
-            'Cannot retrieve' in item or 'Cannot verify' in item for item in review.warnings
+            isinstance(item, UpgradeMessage)
+            and item.key in ('listing_retrieval', 'metadata_retrieval', 'docs_retrieval')
+            for item in review.warnings
         ):
             self._cache_put(self._assessments, key, result, 128)
         return result
@@ -465,9 +471,10 @@ class TargetModel:
                 return self._ltree_evidence
             try:
                 self._ltree_evidence = (self._ltree_probe(self.context.cfg, self.context.installation)
-                                        if self.context.cfg is not None else LtreeEvidence('unknown', ('Database configuration unavailable',)))
+                                        if self.context.cfg is not None else LtreeEvidence('unknown', (
+                                            UpgradeMessage('Database configuration unavailable', 'probe_configuration'),)))
             except (UpgradeExecutionError, OSError, ValueError):
-                self._ltree_evidence = LtreeEvidence('unknown', ('Read-only database/runtime probe failed',))
+                self._ltree_evidence = LtreeEvidence('unknown', (UpgradeMessage('Read-only database/runtime probe failed', 'probe_failed'),))
             budget.take(0)
         return self._ltree_evidence
 
@@ -475,19 +482,35 @@ class TargetModel:
         observed = self._observed_ltree(budget)
         status = observed.status
         detail = {
-            'installed': 'Extension installed and usable by the service and migration roles',
-            'available': ('Extension not installed; native NetBox migration can create it' if native_creation else
-                          'Extension not installed; plugin-only operations cannot create core extensions'),
-            'missing': 'Extension files unavailable; ask the DBA to install the matching PostgreSQL extension package',
-            'permission': ('Migration role lacks creation privileges; local administrative path available after validation'
-                           if observed.admin_port is not None else 'Migration role lacks creation privileges; ask the DBA'),
-            'unusable': 'Extension type or schema/search path unusable; ask the DBA',
-            'mismatch': 'Database or runtime does not match the backup target',
-            'unknown': 'Extension prerequisites unverified; inspect database connection and permissions',
-        }.get(status, 'Extension prerequisites unverified')
+            'installed': UpgradeMessage(
+                'Extension installed and usable by the service and migration roles',
+                'extension_installed'),
+            'available': (UpgradeMessage(
+                'Extension not installed; native NetBox migration can create it',
+                'extension_native') if native_creation else
+                          UpgradeMessage(
+                              'Extension not installed; plugin-only operations cannot create core extensions',
+                              'extension_plugin_only')),
+            'missing': UpgradeMessage(
+                'Extension files unavailable; ask the DBA to install the matching PostgreSQL extension package',
+                'extension_missing'),
+            'permission': (UpgradeMessage(
+                'Migration role lacks creation privileges; local administrative path available after validation',
+                'extension_local_admin')
+                           if observed.admin_port is not None else UpgradeMessage(
+                               'Migration role lacks creation privileges; ask the DBA',
+                               'extension_permission')),
+            'unusable': UpgradeMessage(
+                'Extension type or schema/search path unusable; ask the DBA',
+                'extension_unusable'),
+            'mismatch': UpgradeMessage('Database or runtime does not match the backup target', 'extension_mismatch'),
+            'unknown': UpgradeMessage(
+                'Extension prerequisites unverified; inspect database connection and permissions',
+                'extension_unknown_action'),
+        }.get(status, UpgradeMessage('Extension prerequisites unverified', 'extension_unknown'))
         check = ('ok' if status == 'installed' else 'unknown' if status == 'unknown' or
                  status == 'available' and native_creation else 'blocked')
-        return Prerequisite(LTREE_PREREQUISITE, 'installed and usable', status, check, detail)
+        return Prerequisite(LTREE_PREREQUISITE, UpgradeMessage('installed and usable', 'extension_required'), status, check, detail)
 
     def _stage_python(self, stage, plugin_rows, *, incomplete_inventory):
         installed = self.context.installation.python_version
@@ -536,9 +559,11 @@ class TargetModel:
                     ltree = self._ltree_evidence
                 prerequisites.append((stage, item))
                 statuses.append({'ok': 'supported', 'blocked': 'conflict', 'unknown': 'warning'}[item.status])
-                evidence.append(_evidence(f'{stage}: {item.name}',
-                                          f'{item.detail} ({item.installed or "?"}; {item.required})',
-                                          {'ok': 'supports', 'blocked': 'blocks', 'unknown': 'unknown'}[item.status]))
+                detail = UpgradeMessage('{detail} ({installed}; {required})', 'prerequisite_observation',
+                                        detail=item.detail, installed=item.installed or '?', required=item.required)
+                source = diagnostic_prefix(stage, item.name)
+                status = {'ok': 'supports', 'blocked': 'blocks', 'unknown': 'unknown'}[item.status]
+                evidence.append(_evidence(source, detail, status))
         if ltree is not None:
             for detail in ltree.details:
                 evidence.append(_evidence('PostgreSQL ltree', detail,
@@ -576,17 +601,19 @@ class TargetModel:
                 reasons = [item for item in row.assessment.evidence
                            if item.status in ('blocks', 'warns', 'unknown')]
                 for item in reasons:
-                    evidence.append(_evidence(source, f'{row.target}: {item.source}: {item.detail}', item.status))
+                    detail = diagnostic_prefix(row.target, diagnostic_prefix(item.source, item.detail))
+                    evidence.append(_evidence(source, detail, item.status))
                 if not reasons:
-                    evidence.append(_evidence(source, f'{row.target}: {row.assessment.status}',
+                    evidence.append(_evidence(source, diagnostic_prefix(row.target, UpgradeMessage(
+                        row.assessment.status, 'target_state_' + row.assessment.status)),
                                               'blocks' if row.assessment.status == 'conflict' else 'warns'))
         inventory_warnings = self.context.inventory.warnings if self.context.inventory else ()
         for finding in (*self.context.installation.warnings, *inventory_warnings):
             statuses.append('warning')
-            evidence.append(_evidence('Local inventory', finding, 'warns'))
+            evidence.append(_evidence(UpgradeMessage('Local inventory', 'local_inventory_source'), finding, 'warns'))
         if incomplete_inventory:
             statuses.append('warning')
-            evidence.append(_evidence('Inventory', 'Some configured plugins could not be reliably mapped', 'unknown'))
+            evidence.append(_evidence(UpgradeMessage('Inventory', 'inventory_source'), UpgradeMessage('Some configured plugins could not be reliably mapped', 'inventory_unmapped'), 'unknown'))
         return TargetAssessment(_status(statuses), availability, tuple(evidence), pending,
                                 tuple(prerequisites), ltree, python_stages=tuple(python_stages),
                                 path_finding=path_finding)
@@ -608,12 +635,16 @@ class TargetModel:
                 listing = self._catalogue(name, budget)
             except _BudgetExhausted:
                 partial = True
-                notes.append(f'{name}: release listing not yet checked')
+                notes.append(UpgradeMessage(
+                    '{name}: release listing not yet checked',
+                    'listing_unchecked_plugin', name=name))
                 continue
             except (CompatibilityError, OSError, URLError, TimeoutError, ValueError):
-                notes.append(f'{name}: release discovery unavailable; target unchanged')
+                notes.append(UpgradeMessage(
+                    '{name}: release discovery unavailable; target unchanged',
+                    'listing_unavailable_plugin', name=name))
                 continue
-            notes.extend(f'{name}: {note}' for note in listing.warnings)
+            notes.extend(diagnostic_prefix(name, note) for note in listing.warnings)
             versions = self._plugin_versions(name, listing)
             key = (name, selection.netbox)
             progress = self._suggestions.get(key, _SuggestionProgress(unresolved_newer=bool(listing.warnings)))
@@ -638,7 +669,9 @@ class TargetModel:
             if progress.choice is None:
                 self._cache_put(self._suggestions, key, progress, 64)
                 partial = True
-                notes.append(f'{name}: suggestion incomplete; target unchanged, continue to assess more releases')
+                notes.append(UpgradeMessage(
+                    '{name}: suggestion incomplete; target unchanged, continue to assess more releases',
+                    'suggestion_incomplete', name=name))
             else:
                 # Retain completed searches until the entire suggestion request
                 # finishes. Otherwise a later plugin can force an evicted long
@@ -652,13 +685,19 @@ class TargetModel:
                 ):
                     if not selected.pending:
                         self._suggestions.pop(key, None)
-                    notes.append(f'{name}: suggested release could not be reconfirmed; target unchanged')
+                    notes.append(UpgradeMessage(
+                        '{name}: suggested release could not be reconfirmed; target unchanged',
+                        'suggestion_unconfirmed', name=name))
                     continue
                 proposed[name] = progress.choice
                 if selected.status == 'supported' and progress.unresolved_newer:
-                    notes.append(f'{name}: supported target found, but newer releases were not fully assessed')
+                    notes.append(UpgradeMessage(
+                        '{name}: supported target found, but newer releases were not fully assessed',
+                        'suggestion_supported', name=name))
                 elif selected.status == 'warning' and progress.choice != installed:
-                    notes.append(f'{name}: no supported target found; suggested release remains uncertain')
+                    notes.append(UpgradeMessage(
+                        '{name}: no supported target found; suggested release remains uncertain',
+                        'suggestion_uncertain', name=name))
         return replace(selection, plugins=tuple(sorted(proposed.items()))), notes, partial
 
     def evaluate(self, request: TargetRequest, *, cancelled: Callable[[], bool] | None = None,
@@ -671,7 +710,7 @@ class TargetModel:
         selection = request.selection
         notes = list(self._refresh_warnings)
         if self.context.plugin_selection_incomplete:
-            notes.append('Some configured plugins could not be reliably mapped')
+            notes.append(UpgradeMessage('Some configured plugins could not be reliably mapped', 'inventory_unmapped'))
         if request.action == 'relist':
             # F5 explicitly retries remote metadata inside this inventory
             # session; official NetBox tags are refreshed by dashboard F5.
@@ -736,11 +775,11 @@ class TargetModel:
             except _BudgetExhausted:
                 versions = (current,)
                 listing_failed = True
-                notes.append('Release listing not yet checked')
+                notes.append(UpgradeMessage('Release listing not yet checked', 'listing_unchecked'))
             except (CompatibilityError, OSError, URLError, TimeoutError, ValueError):
                 versions = (current,)
                 listing_failed = True
-                notes.append('Plugin release discovery unavailable')
+                notes.append(UpgradeMessage('Plugin release discovery unavailable', 'plugin_listing_unavailable'))
         if request.action in ('listing', 'relist'):
             rows = tuple(TargetRow(name, current, version, TargetAssessment(
                 'unchecked', 'installed' if version == current else 'verified')) for version in versions)

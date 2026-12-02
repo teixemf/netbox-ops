@@ -26,6 +26,7 @@ from typing import Callable, Sequence
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
+from .upgrade_messages import UpgradeMessage
 from .plugin_inventory import normalize_name
 from .upgrade_discovery import reviewed_python_range
 from .upgrade_process import ManagedOutputError, run_managed
@@ -265,9 +266,11 @@ def discover_stable_releases(package: str, project: dict, python_version: str) -
     output.sort(key=lambda release: _release_key(release.version), reverse=True)
     warnings = []
     if skipped:
-        warnings.append('Some release identifiers could not be classified; verify the latest stable release')
+        warnings.append(UpgradeMessage(
+            'Some release identifiers could not be classified; verify the latest stable release',
+            'catalogue_identifiers'))
     if not output:
-        warnings.append('No published non-yanked stable PyPI release found')
+        warnings.append(UpgradeMessage('No published non-yanked stable PyPI release found', 'catalogue_no_stable'))
     return ReleaseCatalog(package, tuple(output), output[0].version if output else None,
                           tuple(warnings))
 
@@ -278,7 +281,7 @@ def _netbox_requirements(requires_dist: object, target: str) -> tuple[list[Compa
     if requires_dist is None:
         return evidence, False
     if not isinstance(requires_dist, list):
-        return [CompatibilityEvidence('PyPI Requires-Dist', 'Malformed dependency metadata', 'unknown')], False
+        return [CompatibilityEvidence('PyPI Requires-Dist', UpgradeMessage('Malformed dependency metadata', 'dependency_malformed'), 'unknown')], False
     for requirement in requires_dist:
         if not isinstance(requirement, str):
             continue
@@ -288,19 +291,25 @@ def _netbox_requirements(requires_dist: object, target: str) -> tuple[list[Compa
         spec = (match.group(2) or match.group(3) or '').strip()
         if match.group(4):
             evidence.append(CompatibilityEvidence('PyPI Requires-Dist',
-                             'Conditional NetBox dependency requires marker evaluation', 'unknown'))
+                             UpgradeMessage(
+                                 'Conditional NetBox dependency requires marker evaluation',
+                                 'dependency_conditional'), 'unknown'))
             continue
         check = _check_specifiers(spec, target)
         if check is True:
             supported = True
             evidence.append(CompatibilityEvidence('PyPI Requires-Dist',
-                             f'NetBox {target} satisfies declared dependency {spec}', 'supports'))
+                             UpgradeMessage(
+                                 'NetBox {target} satisfies declared dependency {spec}',
+                                 'dependency_satisfies', target=target, spec=spec), 'supports'))
         elif check is False:
             evidence.append(CompatibilityEvidence('PyPI Requires-Dist',
-                             f'NetBox {target} violates declared dependency {spec}', 'blocks'))
+                             UpgradeMessage(
+                                 'NetBox {target} violates declared dependency {spec}',
+                                 'dependency_conflicts', target=target, spec=spec), 'blocks'))
         else:
             evidence.append(CompatibilityEvidence('PyPI Requires-Dist',
-                             'NetBox dependency cannot be evaluated safely', 'unknown'))
+                             UpgradeMessage('NetBox dependency cannot be evaluated safely', 'dependency_unknown'), 'unknown'))
     return evidence, supported
 
 
@@ -451,37 +460,57 @@ def _python_compatibility(requirements, netbox_version, python_version, *, poten
     release = requirements.release
     # Retain exact interpreter rejection even without usable file metadata.
     if not potential and not requirements.fallback and _check_specifiers(release, python_version) is False:
-        return CompatibilityEvidence(source, f'Python {python_version} violates release requirement {release}', 'blocks')
+        return CompatibilityEvidence(source, UpgradeMessage(
+            'Python {python_version} violates release requirement {release}',
+            'python_release_conflict', python_version=python_version, release=release), 'blocks')
     if requirements.files == ():
-        return CompatibilityEvidence(source, 'No eligible distribution files verified', 'unknown')
+        return CompatibilityEvidence(source, UpgradeMessage('No eligible distribution files verified', 'python_files_unverified'), 'unknown')
     specs = requirements.specifiers
     if not specs:
-        return CompatibilityEvidence(source, 'Python requirement could not be established', 'unknown')
+        return CompatibilityEvidence(source, UpgradeMessage('Python requirement could not be established', 'python_requirement_unknown'), 'unknown')
 
     if not potential:
         matches = {value: _check_specifiers(value, python_version) for value in specs}
         actual = requirements.check(matches.get)
         if actual is False:
-            return CompatibilityEvidence(source, f'Python {python_version} is rejected by all eligible distribution files', 'blocks')
+            return CompatibilityEvidence(source, UpgradeMessage(
+                'Python {python_version} is rejected by all eligible distribution files',
+                'python_files_conflict', python_version=python_version), 'blocks')
         if actual is True and all(value is not None for value in matches.values()):
-            detail = (f'Python {python_version} meets the NetBox minimum (no plugin Python declaration)'
+            detail = (UpgradeMessage(
+                'Python {python_version} meets the NetBox minimum (no plugin Python declaration)',
+                'python_minimum', python_version=python_version)
                       if requirements.fallback else
-                      f'Python {python_version} satisfies the combined release/file requirements')
+                      UpgradeMessage(
+                          'Python {python_version} satisfies the combined release/file requirements',
+                          'python_combined', python_version=python_version))
             return CompatibilityEvidence(source, detail, 'supports')
-        return CompatibilityEvidence(source, 'Python requirements are malformed or not fully verifiable', 'unknown')
+        return CompatibilityEvidence(source, UpgradeMessage(
+            'Python requirements are malformed or not fully verifiable',
+            'python_malformed'), 'unknown')
 
     assessment = assess_python_feasibility(netbox_version, python_version, (requirements,))
     if assessment.status in ('installed', 'alternative'):
-        detail = ('Uses the reviewed NetBox Python minimum (no plugin Python declaration)' if requirements.fallback else
-                  f'Installed Python {python_version} satisfies the combined requirements' if assessment.status == 'installed' else
-                  'A Python version in the reviewed NetBox range satisfies the release/file requirements')
+        detail = (UpgradeMessage(
+            'Uses the reviewed NetBox Python minimum (no plugin Python declaration)',
+            'python_reviewed_minimum') if requirements.fallback else
+                  UpgradeMessage(
+                      'Installed Python {python_version} satisfies the combined requirements',
+                      'python_installed_satisfies', python_version=python_version) if assessment.status == 'installed' else
+                  UpgradeMessage(
+                      'A Python version in the reviewed NetBox range satisfies the release/file requirements',
+                      'python_alternative'))
         return CompatibilityEvidence(source, detail, 'supports')
     if assessment.status == 'disjoint':
-        return CompatibilityEvidence(source, 'No common Python version in the reviewed NetBox range satisfies the release/file requirements', 'blocks')
+        return CompatibilityEvidence(source, UpgradeMessage(
+            'No common Python version in the reviewed NetBox range satisfies the release/file requirements',
+            'python_disjoint'), 'blocks')
     detail = {
-        'unreviewed': 'Target NetBox Python range is not reviewed',
-        'limit': 'Python requirements exceed the evaluation limit',
-        'unknown': 'Python requirements are not fully verifiable in the NetBox range',
+        'unreviewed': UpgradeMessage('Target NetBox Python range is not reviewed', 'python_range_unreviewed'),
+        'limit': UpgradeMessage('Python requirements exceed the evaluation limit', 'python_limit'),
+        'unknown': UpgradeMessage(
+            'Python requirements are not fully verifiable in the NetBox range',
+            'python_range_unknown'),
     }[assessment.status]
     return CompatibilityEvidence(source, detail, 'unknown')
 
@@ -506,14 +535,14 @@ def assess_compatibility(package: str, version: str, netbox_version: str,
     netbox_evidence = False
     info = metadata.get('info') if isinstance(metadata, dict) else None
     if not isinstance(info, dict):
-        evidence.append(CompatibilityEvidence('PyPI', 'Release metadata unavailable', 'unknown'))
+        evidence.append(CompatibilityEvidence('PyPI', UpgradeMessage('Release metadata unavailable', 'release_metadata_unavailable'), 'unknown'))
     else:
         actual_package = info.get('name', '')
         actual_version = info.get('version', '')
         if (not isinstance(actual_package, str) or not isinstance(actual_version, str)
                 or normalize_name(actual_package) != normalize_name(package)
                 or actual_version != version):
-            evidence.append(CompatibilityEvidence('PyPI', 'Metadata identity does not match selection', 'unknown'))
+            evidence.append(CompatibilityEvidence('PyPI', UpgradeMessage('Metadata identity does not match selection', 'release_identity_mismatch'), 'unknown'))
         else:
             identity_matches = True
             requirement = info.get('requires_python')
@@ -522,46 +551,61 @@ def assess_compatibility(package: str, version: str, netbox_version: str,
             evidence.extend(dependency_evidence)
             confirmed_netbox = supported
             netbox_evidence = bool(dependency_evidence)
-    for label, item in (('Plugin release documentation', declaration),
-                        ('PluginConfig runtime gate', declaration.runtime_gate if declaration else None),
-                        ('NetBox Labs plugin catalog', catalog)):
+    unbounded = UpgradeMessage('unbounded', 'range_unbounded')
+    catalogue_label = UpgradeMessage('NetBox Labs plugin catalog', 'plugin_catalogue_source')
+    ambiguous = UpgradeMessage('Ambiguous compatibility range', 'range_ambiguous')
+    declarations = (
+        (UpgradeMessage('Plugin release documentation', 'plugin_docs_source'), declaration),
+        (UpgradeMessage('PluginConfig runtime gate', 'plugin_runtime_source'),
+         declaration.runtime_gate if declaration else None),
+        (catalogue_label, catalog),
+    )
+    for label, item in declarations:
         if item is None:
             continue
         netbox_evidence = True
         if not item.source.startswith('https://'):
-            evidence.append(CompatibilityEvidence(label, 'Unverified source', 'unknown'))
+            evidence.append(CompatibilityEvidence(
+                label, UpgradeMessage('Unverified source', 'source_unknown'), 'unknown'))
             continue
         actual = _number_version(netbox_version.removeprefix('v'))
         if not (item.min_netbox or item.max_netbox):
-            evidence.append(CompatibilityEvidence(label, 'Ambiguous compatibility range', 'unknown'))
+            evidence.append(CompatibilityEvidence(label, ambiguous, 'unknown'))
             continue
         try:
             lower_ok = _range_contains(item.min_netbox, actual, upper=False)
             upper_ok = _range_contains(item.max_netbox, actual, upper=True)
         except ValueError:
-            evidence.append(CompatibilityEvidence(label, 'Ambiguous compatibility range', 'unknown'))
+            evidence.append(CompatibilityEvidence(label, ambiguous, 'unknown'))
             continue
+        minimum, maximum = item.min_netbox or unbounded, item.max_netbox or unbounded
         in_range = lower_ok is not False and upper_ok is not False
+        authoritative = not item.advisory and label != catalogue_label
         if in_range:
-            evidence.append(CompatibilityEvidence(item.source,
-                             f'NetBox {netbox_version} is within declared range '
-                             f'{item.min_netbox or "unbounded"} – {item.max_netbox or "unbounded"}', 'supports'))
-            if not item.advisory and label != 'NetBox Labs plugin catalog':
+            detail = UpgradeMessage(
+                'NetBox {netbox_version} is within declared range {minimum} – {maximum}',
+                'netbox_in_range', netbox_version=netbox_version, minimum=minimum, maximum=maximum)
+            evidence.append(CompatibilityEvidence(item.source, detail, 'supports'))
+            if authoritative:
                 confirmed_netbox = True
-        elif item.enforced and not item.advisory and label != 'NetBox Labs plugin catalog':
-            evidence.append(CompatibilityEvidence(item.source,
-                             f'PluginConfig rejects NetBox {netbox_version}: '
-                             f'minimum {item.min_netbox or "unbounded"}, maximum {item.max_netbox or "unbounded"}', 'blocks'))
+        elif item.enforced and authoritative:
+            detail = UpgradeMessage(
+                'PluginConfig rejects NetBox {netbox_version}: minimum {minimum}, maximum {maximum}',
+                'netbox_runtime_conflict', netbox_version=netbox_version, minimum=minimum, maximum=maximum)
+            evidence.append(CompatibilityEvidence(item.source, detail, 'blocks'))
         else:
-            evidence.append(CompatibilityEvidence(item.source,
-                             f'NetBox {netbox_version} outside declared range '
-                             f'{item.min_netbox or "unbounded"} – {item.max_netbox or "unbounded"}; '
-                             'not proof of a technical conflict', 'warns'))
+            detail = UpgradeMessage(
+                'NetBox {netbox_version} outside declared range {minimum} – {maximum}; '
+                'not proof of a technical conflict',
+                'netbox_outside_range', netbox_version=netbox_version, minimum=minimum, maximum=maximum)
+            evidence.append(CompatibilityEvidence(item.source, detail, 'warns'))
     # Record the same preliminary checks without changing the existing
     # full-compatibility contract. A missing resolver is never a pass.
     if not confirmed_netbox and not netbox_evidence:
-        evidence.append(CompatibilityEvidence('NetBox compatibility',
-                                             f'No source establishes support for NetBox {netbox_version}', 'unknown'))
+        evidence.append(CompatibilityEvidence(UpgradeMessage('NetBox compatibility', 'netbox_compatibility_source'),
+                                             UpgradeMessage(
+                                                 'No source establishes support for NetBox {netbox_version}',
+                                                 'netbox_support_unknown', netbox_version=netbox_version), 'unknown'))
     requirements = _python_requirements(requirement, published_files, netbox_version,
                                         identity_matches=identity_matches, confirmed_netbox=confirmed_netbox,
                                         files_complete=files_complete)
@@ -574,7 +618,7 @@ def assess_compatibility(package: str, version: str, netbox_version: str,
                    else 'warning')
     if preflight:
         outcome = {'passed': 'supports', 'blocked': 'blocks', 'unknown': 'unknown'}.get(preflight.status, 'unknown')
-        evidence.append(CompatibilityEvidence('Isolated pip resolver', preflight.detail, outcome))
+        evidence.append(CompatibilityEvidence(UpgradeMessage('Isolated pip resolver', 'resolver_source'), preflight.detail, outcome))
     blocked = any(record.status == 'blocks' for record in evidence)
     preflight_passed = bool(not potential_python and preflight and preflight.status == 'passed' and preflight.checked_core)
     status = 'blocked' if blocked else ('compatible' if confirmed_python and confirmed_netbox
@@ -644,14 +688,14 @@ def isolated_dependency_preflight(plugin_pins: Sequence[str], core_pins: Sequenc
             completed = runner(command, cwd=temp, env=env, text=True, capture_output=True,
                                timeout=120, check=False)
         except (ManagedOutputError, UnicodeError):
-            return DependencyPreflight('unknown', 'Isolated resolver output exceeds safety limit')
+            return DependencyPreflight('unknown', UpgradeMessage('Isolated resolver output exceeds safety limit', 'resolver_output'))
         except (OSError, subprocess.TimeoutExpired):
-            return DependencyPreflight('unknown', 'Isolated resolver unavailable or timed out')
+            return DependencyPreflight('unknown', UpgradeMessage('Isolated resolver unavailable or timed out', 'resolver_unavailable'))
         if completed.returncode:
             error = (completed.stderr or '')[-65536:] + '\n' + (completed.stdout or '')[-65536:]
             if 'ResolutionImpossible' in error or 'conflicting dependencies' in error.lower():
-                return DependencyPreflight('blocked', 'pip confirmed conflicting Python dependencies', bool(core_pins))
-            return DependencyPreflight('unknown', 'pip could not complete a wheel-only dependency check')
+                return DependencyPreflight('blocked', UpgradeMessage('pip confirmed conflicting Python dependencies', 'resolver_conflict'), bool(core_pins))
+            return DependencyPreflight('unknown', UpgradeMessage('pip could not complete a wheel-only dependency check', 'resolver_incomplete'))
         try:
             with report.open('rb') as stream:
                 raw = stream.read(_MAX_JSON_BYTES + 1)
@@ -676,10 +720,10 @@ def isolated_dependency_preflight(plugin_pins: Sequence[str], core_pins: Sequenc
                 if resolved is None or (separator and resolved != version):
                     raise ValueError
         except (OSError, UnicodeError, ValueError, KeyError, TypeError):
-            return DependencyPreflight('unknown', 'No valid isolated resolver report')
+            return DependencyPreflight('unknown', UpgradeMessage('No valid isolated resolver report', 'resolver_report'))
         if not core_pins:
-            return DependencyPreflight('unknown', 'Resolver ran without NetBox core dependency pins')
-        return DependencyPreflight('passed', 'Wheel-only dependency resolution completed',
+            return DependencyPreflight('unknown', UpgradeMessage('Resolver ran without NetBox core dependency pins', 'resolver_no_core'))
+        return DependencyPreflight('passed', UpgradeMessage('Wheel-only dependency resolution completed', 'resolver_complete'),
                                    checked_core=True, packages=tuple(sorted(packages.items())))
 
 
@@ -1131,7 +1175,9 @@ def review_plugin_upgrade(package: str, netbox_steps: Sequence[str],
         listing = discover_stable_releases(package, project, python_versions[-1])
         warnings.extend(listing.warnings)
     except (CompatibilityError, OSError, URLError, TimeoutError, ValueError):
-        warnings.append('Cannot retrieve the PyPI release listing; check it manually')
+        warnings.append(UpgradeMessage(
+            'Cannot retrieve the PyPI release listing; check it manually',
+            'listing_retrieval'))
     selected = version or (listing.latest if listing else None)
     if selected is None:
         return PluginReview(package, None, listing, (), tuple(warnings))
@@ -1158,9 +1204,13 @@ def review_plugin_upgrade(package: str, netbox_steps: Sequence[str],
     except HTTPError as exc:
         if exc.code == 404:
             release_status = 'unavailable' if release_status != 'verified' else 'unknown'
-        warnings.append('Cannot retrieve selected plugin metadata; compatibility remains uncertain')
+        warnings.append(UpgradeMessage(
+            'Cannot retrieve selected plugin metadata; compatibility remains uncertain',
+            'metadata_retrieval'))
     except (CompatibilityError, OSError, URLError, TimeoutError, ValueError):
-        warnings.append('Cannot retrieve selected plugin metadata; compatibility remains uncertain')
+        warnings.append(UpgradeMessage(
+            'Cannot retrieve selected plugin metadata; compatibility remains uncertain',
+            'metadata_retrieval'))
     info = metadata.get('info') if isinstance(metadata, dict) else None
     identity_matches = (isinstance(info, dict) and isinstance(info.get('name'), str)
                         and normalize_name(info['name']) == normalize_name(package)
@@ -1176,15 +1226,17 @@ def review_plugin_upgrade(package: str, netbox_steps: Sequence[str],
         else:
             release_status = 'unknown'
     if release_status == 'unavailable':
-        warnings.append('Selected version was not found among published non-yanked releases')
+        warnings.append(UpgradeMessage(
+            'Selected version was not found among published non-yanked releases',
+            'release_missing'))
     elif release_status == 'unknown':
-        warnings.append('Selected release availability could not be verified')
+        warnings.append(UpgradeMessage('Selected release availability could not be verified', 'release_unverified'))
     declaration = None
     if identity_matches:
         try:
             declaration = docs_fetcher(metadata, selected)
         except (CompatibilityError, OSError, URLError, TimeoutError, ValueError):
-            warnings.append('Cannot verify plugin release documentation')
+            warnings.append(UpgradeMessage('Cannot verify plugin release documentation', 'docs_retrieval'))
     alternatives = [item.version for item in listing.stable if item.version != selected] if listing else []
     files_complete = file_entries is not None and all(
         isinstance(item, dict) and isinstance(item.get('packagetype'), str)

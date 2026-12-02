@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
+from .upgrade_messages import UpgradeMessage, join_diagnostics
 from .plugin_compatibility import PYPI_INDEX, isolated_dependency_preflight
 from .plugin_inventory import configured_plugin_packages, inventory_plugins, normalize_name, resolve_plugin_package
 from .upgrade_discovery import GitNetBoxInstallation, inspect_git_installation
@@ -54,17 +55,23 @@ class RequirementOverlapError(UpgradeExecutionError):
 
     def __init__(self, overlaps: tuple[RequirementOverlap, ...]):
         self.overlaps = overlaps
-        details = '; '.join(f'{o.name}: local {o.local_pin}, core {o.core_pin} ({o.status})'
-                            for o in overlaps if o.status in ('conflict', 'ambiguous'))
-        super().__init__('Local/core requirement overlap: ' + details +
-                         '. Review local purpose and pins or choose another target; no files changed.')
+        details = tuple(
+            UpgradeMessage('{name}: local {local}, core {core} ({status})', 'pins_overlap_item',
+                           name=item.name, local=item.local_pin, core=item.core_pin,
+                           status=UpgradeMessage(item.status, 'pins_overlap_' + item.status))
+            for item in overlaps if item.status in ('conflict', 'ambiguous')
+        )
+        super().__init__(UpgradeMessage(
+            'Local/core requirement overlap: {details}. Review local purpose and pins or choose another target; no files changed.',
+            'pins_overlap', details=join_diagnostics(details)))
+
 
 
 def _parse(raw: bytes) -> tuple[list[str], dict[str, tuple[int, re.Match]]]:
     try:
         lines = raw.decode('utf-8').splitlines(keepends=True)
     except UnicodeError:
-        raise UpgradeExecutionError('Requirements must be valid UTF-8') from None
+        raise UpgradeExecutionError(UpgradeMessage('Requirements must be valid UTF-8', 'pins_encoding')) from None
     result = {}
     for index, line in enumerate(lines):
         body = line.rstrip('\r\n')
@@ -72,10 +79,10 @@ def _parse(raw: bytes) -> tuple[list[str], dict[str, tuple[int, re.Match]]]:
             continue
         match = _LINE.fullmatch(body)
         if match is None:
-            raise UpgradeExecutionError('Review complex requirements before upgrading plugins')
+            raise UpgradeExecutionError(UpgradeMessage('Review complex requirements before upgrading plugins', 'pins_complex'))
         name = normalize_name(match[2])
         if name in result:
-            raise UpgradeExecutionError('Duplicate package requirement needs manual review')
+            raise UpgradeExecutionError(UpgradeMessage('Duplicate package requirement needs manual review', 'pins_duplicate'))
         result[name] = (index, match)
     return lines, result
 
@@ -167,30 +174,32 @@ def prepare_plugin_upgrade(plan: UpgradePlan, local: bytes | None,
     inventory = plan.source.inventory
     digest = None if local is None else hashlib.sha256(local).hexdigest()
     if digest != inventory.requirements_hash or inventory.enabled is None:
-        raise UpgradeExecutionError('Plugin requirements or configuration changed after planning')
+        raise UpgradeExecutionError(UpgradeMessage('Plugin requirements or configuration changed after planning', 'pins_changed'))
     combined = stage_index is not None
     if not plan.can_execute:
-        raise UpgradeExecutionError('Upgrade plan is blocked')
+        raise UpgradeExecutionError(UpgradeMessage('Upgrade plan is blocked', 'pins_plan_blocked'))
     if combined:
         if (not 0 <= stage_index < len(plan.stages)
                 or plan.current_netbox == plan.target_netbox
                 or any(s.kind != 'netbox' for s in plan.stages)):
-            raise UpgradeExecutionError('Invalid combined upgrade stage')
+            raise UpgradeExecutionError(UpgradeMessage('Invalid combined upgrade stage', 'pins_stage_invalid'))
     elif (len(plan.stages) != 1 or plan.stages[0].kind != 'plugins'
           or plan.current_netbox != plan.target_netbox):
-        raise UpgradeExecutionError('Only one plugin-only stage is supported')
+        raise UpgradeExecutionError(UpgradeMessage('Only one plugin-only stage is supported', 'pins_stage_single'))
     installed = {}
     for package in inventory.packages:
         key = normalize_name(package.name)
         if key in installed:
-            raise UpgradeExecutionError('Duplicate installed package metadata')
+            raise UpgradeExecutionError(UpgradeMessage('Duplicate installed package metadata', 'pins_metadata_duplicate'))
         installed[key] = package.version
     selection = dict(plan.selected_plugins)
     if set(selection) - set(dict(configured_plugin_packages(inventory))):
-        raise UpgradeExecutionError('Selected packages are not reliably mapped configured plugins')
+        raise UpgradeExecutionError(UpgradeMessage(
+            'Selected packages are not reliably mapped configured plugins',
+            'pins_mapping'))
     planned = {p.package: p for p in plan.plugins if p.selected}
     if (not combined and not selection) or len(selection) != len(plan.selected_plugins) or set(selection) != set(planned):
-        raise UpgradeExecutionError('Invalid selected plugin packages')
+        raise UpgradeExecutionError(UpgradeMessage('Invalid selected plugin packages', 'pins_packages_invalid'))
     selected = {}
     for name, requested in selection.items():
         item = planned[name]
@@ -198,30 +207,34 @@ def prepare_plugin_upgrade(plan: UpgradePlan, local: bytes | None,
         if (not isinstance(version, str) or not _STABLE.fullmatch(version)
                 or installed.get(name) != item.installed_version or name not in installed
                 or (requested is not None and requested != version)):
-            raise UpgradeExecutionError('Selected plugin version is not verified')
+            raise UpgradeExecutionError(UpgradeMessage('Selected plugin version is not verified', 'pins_version_unverified'))
         selected[name] = version
     if selected and all(installed[name] == version for name, version in selected.items()):
-        raise UpgradeExecutionError('No plugin version change was approved')
+        raise UpgradeExecutionError(UpgradeMessage('No plugin version change was approved', 'pins_change_unapproved'))
     stage = plan.stages[stage_index if combined else 0]
     if combined and stage_index != len(plan.stages) - 1:
         selected = {}
     expected_stage = dict(stage.plugin_versions)
     if any(expected_stage.get(name) != version for name, version in selected.items()):
-        raise UpgradeExecutionError('Selected pins differ from the approved stage')
+        raise UpgradeExecutionError(UpgradeMessage('Selected pins differ from the approved stage', 'pins_selected_mismatch'))
     for check in stage.plugin_checks:
         if (check.status == 'blocked' or check.netbox_version != stage.netbox_version
                 or check.python_version != plan.source.installation.python_version
                 or expected_stage.get(normalize_name(check.package)) != check.version):
-            raise UpgradeExecutionError('Plugin compatibility evidence does not match the approved stage')
+            raise UpgradeExecutionError(UpgradeMessage(
+                'Plugin compatibility evidence does not match the approved stage',
+                'pins_evidence_mismatch'))
 
     _, core_entries = _parse(core)
     if not core_entries or set(selection) & set(core_entries):
-        raise UpgradeExecutionError('Cannot select NetBox core dependencies as plugins')
+        raise UpgradeExecutionError(UpgradeMessage('Cannot select NetBox core dependencies as plugins', 'pins_core_selection'))
     core_pins = []
     expected = {}
     for name, (_, match) in core_entries.items():
         if not match[4] or (not combined and installed.get(name) != match[4]):
-            raise UpgradeExecutionError('Installed NetBox core dependencies must match exact release pins')
+            raise UpgradeExecutionError(UpgradeMessage(
+                'Installed NetBox core dependencies must match exact release pins',
+                'pins_core_mismatch'))
         core_pins.append(f'{match[2]}{match[3] or ""}=={match[4]}')
         expected[name] = match[4]
 
@@ -251,17 +264,21 @@ def prepare_plugin_upgrade(plan: UpgradePlan, local: bytes | None,
     for module in inventory.enabled:
         package = resolve_plugin_package(inventory.packages, module)
         if package is None:
-            raise UpgradeExecutionError('Cannot map a configured plugin to an installed distribution')
+            raise UpgradeExecutionError(UpgradeMessage(
+                'Cannot map a configured plugin to an installed distribution',
+                'pins_distribution'))
         name = normalize_name(package.name)
         if name not in selected and name not in entries:
-            raise UpgradeExecutionError('Pin unselected configured plugins before upgrading')
+            raise UpgradeExecutionError(UpgradeMessage('Pin unselected configured plugins before upgrading', 'pins_unselected'))
     local_pins = []
     preferred = []
     for name, (index, match) in entries.items():
         version = selected.get(name, match[4])
         declaration = match[2] + (match[3] or '')
         if name in configured and (not version or (name not in selected and installed.get(name) != version)):
-            raise UpgradeExecutionError('Pin unselected configured plugins to their installed versions')
+            raise UpgradeExecutionError(UpgradeMessage(
+                'Pin unselected configured plugins to their installed versions',
+                'pins_unselected_installed'))
         if name in selected:
             ending = lines[index][len(lines[index].rstrip('\r\n')):]
             lines[index] = f'{match[1]}{declaration}=={version}{match[5]}{ending}'
@@ -284,7 +301,9 @@ def prepare_plugin_upgrade(plan: UpgradePlan, local: bytes | None,
         local_pins.append(pin)
         expected[name] = version
     if any(expected.get(name) != version for name, version in expected_stage.items()):
-        raise UpgradeExecutionError('Prepared pins differ from the approved plugin versions')
+        raise UpgradeExecutionError(UpgradeMessage(
+            'Prepared pins differ from the approved plugin versions',
+            'pins_prepared_mismatch'))
     # python-ldap publishes source distributions. Restrict the exception to an
     # explicitly declared LDAP dependency and a known exact version. This is
     # temporary build input, never a permanent local pin.

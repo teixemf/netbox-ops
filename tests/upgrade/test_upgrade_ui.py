@@ -872,6 +872,44 @@ class UpgradeTuiTests(InterfaceFixture):
                                         for frame in frames for _, _, text, attr in frame if attr == 101))
                     self.assertGreaterEqual(pool.submit.call_count, 3)
 
+    def test_contextual_footer_uses_active_controls_in_both_sizes_and_languages(self):
+        from concurrent.futures import Future
+
+        for language in LANGUAGES:
+            for dimensions in ((16, 50), (45, 160)):
+                with self.subTest(language=language, dimensions=dimensions):
+                    dashboard, menu = self._dashboard(dimensions=dimensions, language=language)
+                    t = menu.t
+
+                    def footer():
+                        frame = menu.stdscr.frames[-1]
+                        return ' '.join(text for y, _, text, _ in frame if y == dimensions[0] - 1).split()
+
+                    dashboard._draw()
+                    self.assertTrue({'D', 'E', 'P', 'F5', 'Enter', 'Home/End', 'Pg↑↓'} <= set(footer()))
+                    dashboard.future = Future()
+                    dashboard._draw()
+                    self.assertFalse({'D', 'E', 'P', 'F5', 'Enter'} & set(footer()))
+                    dashboard.future = None
+                    dashboard.actions_focused = True
+                    dashboard.action = dashboard._actions().index('validate')
+                    dashboard.model.reset()
+                    dashboard._draw()
+                    self.assertNotIn('Enter', footer())
+
+                    rows = dashboard._rows()
+                    arguments = (t('ut_picker', component='NetBox'), [rows[0]], 0, 0,
+                                 None, None, None, True, ())
+                    dashboard._draw_picker(*arguments, refresh=False)
+                    self.assertIn('D', footer())
+                    self.assertNotIn('E', footer())
+                    self.assertNotIn('F5', footer())
+                    dashboard._draw_picker(*arguments, details=False)
+                    self.assertFalse({'D', 'E', 'Enter'} & set(footer()))
+                    self.assertIn('F5', footer())
+                    dashboard._draw_picker(*arguments, leaving=True)
+                    self.assertEqual(' '.join(footer()), t('ut_picker_returning'))
+
     def test_picker_notes_prioritize_real_blocking_reason(self):
         from netbox_ops.plugin_compatibility import CompatibilityEvidence
         from netbox_ops.upgrade_targets import TargetAssessment, TargetRow

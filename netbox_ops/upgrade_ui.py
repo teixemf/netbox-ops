@@ -14,6 +14,7 @@ from .plugin_inventory import (
 )
 from .plugin_compatibility import CompatibilityError, ReleaseChoice, discover_stable_releases, fetch_pypi_json
 from .upgrade_combined import probe_server_versions
+from .upgrade_messages import render_upgrade_evidence, render_upgrade_message
 from .upgrade_diagnostics import (
     CommandFailure, ReleaseCatalogueError, ReleaseCatalogueReason, discovery_error_lines,
     execution_error_lines, inventory_diagnostic_lines, netbox_path_lines, release_catalogue_lines,
@@ -239,7 +240,10 @@ def make_plan(context: UpgradeContext, operation: str, target: str | None,
     return review_plan_dependencies(plan, context.cfg)
 
 
-def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False) -> list[str]:
+def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False, localized: bool = False) -> list[str]:
+    def present(message):
+        return render_upgrade_message(message, t) if localized else message
+
     lines = [
         t('upgrade_versions', current=plan.current_netbox, target=plan.target_netbox),
         t('upgrade_plan_status', status=t('upgrade_status_' + plan.status)),
@@ -253,15 +257,16 @@ def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False) ->
         lines.append(t('upgrade_stage', index=index, total=len(plan.stages),
                        version=stage.netbox_version))
         if details:
-            lines.extend(f'  {item.name}: {item.installed or "?"} / {item.required} '
-                         f'[{item.status}]' for item in stage.prerequisites)
+            lines.extend(f'  {present(item.name)}: {item.installed or "?"} / {present(item.required)} '
+                         f'[{t("ut_check_" + item.status) if localized else item.status}]' for item in stage.prerequisites)
             for check in stage.plugin_checks:
-                lines.append(f'  {check.package}=={check.version}: {check.status}')
-                lines.extend(f'    {e.source}: {e.detail}' for e in check.evidence)
+                lines.append(f'  {check.package}=={check.version}: {t("ut_plan_plugin_" + check.status) if localized else check.status}')
+                lines.extend('    ' + (render_upgrade_evidence(e.source, e.detail, t) if localized
+                                        else f'{e.source}: {e.detail}') for e in check.evidence)
                 if check.alternatives:
                     lines.append('    ' + t('upgrade_alternative_hint'))
                     lines.extend(f'      {version}' for version in check.alternatives)
-            lines.extend('  ' + instruction for instruction in stage.instructions)
+            lines.extend('  ' + present(instruction) for instruction in stage.instructions)
     for review in plan.dependency_reviews:
         lines.append(t('upgrade_dependency_status', version=review.version,
                        status=t('upgrade_dependency_' + review.resolution.status)))
@@ -270,7 +275,7 @@ def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False) ->
             if review.ltree_admin_port is not None:
                 lines.append(t('ut_ltree_review_from_plan'))
             if details:
-                lines.extend(review.ltree_details)
+                lines.extend(map(present, review.ltree_details))
         for overlap in review.overlaps:
             lines.append(t('upgrade_overlap_' + overlap.status, name=overlap.name,
                            local=overlap.local_pin, core=overlap.core_pin))
@@ -282,13 +287,13 @@ def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False) ->
         for name, before, after in review.changes:
             lines.append(f'  {name}: {before or "-"} -> {after}')
         if details:
-            lines.append('  ' + review.resolution.detail)
+            lines.append('  ' + present(review.resolution.detail))
             lines.extend(f'  {name}=={version}' for name, version in review.exact_pins)
-    lines.extend(t('upgrade_warning', message=warning) for warning in plan.warnings)
-    lines.extend(t('upgrade_blocker', message=blocker) for blocker in plan.blockers)
+    lines.extend(t('upgrade_warning', message=present(warning)) for warning in plan.warnings)
+    lines.extend(t('upgrade_blocker', message=present(blocker)) for blocker in plan.blockers)
     if details:
         lines.extend(plan.release_notes)
-        lines.extend(plan.safeguards)
+        lines.extend(map(present, plan.safeguards))
     lines.append(t('upgrade_fingerprint', fingerprint=plan.fingerprint))
     # External metadata and error details must never inject terminal controls.
     return [''.join(c if c.isprintable() else ' ' for c in line) for line in lines]

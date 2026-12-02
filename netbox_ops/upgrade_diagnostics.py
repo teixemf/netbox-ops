@@ -5,6 +5,7 @@ The label and hint are selected from local constants, not subprocess data.
 """
 from __future__ import annotations
 
+import re
 import subprocess
 from enum import Enum
 from typing import Callable
@@ -12,6 +13,7 @@ from typing import Callable
 from .i18n import Translator
 from .upgrade_discovery import GitWorktreeBlocker, UpgradeDiscoveryError
 from .upgrade_execution import UpgradeExecutionError
+from .upgrade_messages import UpgradeMessage, diagnostic_error_message, render_upgrade_message
 from .upgrade_plan import NetBoxPathFinding, NetBoxPathReason
 from .upgrade_process import ManagedOutputError, ManagedProcessError, UpgradeInterrupted
 
@@ -100,8 +102,9 @@ def discovery_error_lines(error: UpgradeDiscoveryError, t: Translator) -> list[s
     return lines + inventory_diagnostic_lines(t, blockers=error.blockers, reasons=reasons)
 
 
-def execution_error_lines(error: UpgradeExecutionError, t: Translator) -> list[str]:
-    lines = [t('upgrade_error', message=str(error))]
+def execution_error_lines(error: UpgradeExecutionError, t: Translator, *, localized=False) -> list[str]:
+    message = render_upgrade_message(diagnostic_error_message(error), t) if localized else str(error)
+    lines = [t('upgrade_error', message=message)]
     if isinstance(error.__cause__, UpgradeDiscoveryError):
         lines.extend(discovery_error_lines(error.__cause__, t))
     return lines
@@ -122,27 +125,30 @@ class CommandFailure(UpgradeExecutionError):
 
     def safe_message(self) -> str:
         label, hint = _COMMANDS.get(self.command_id, _UNKNOWN)
+        key = re.sub(r'[^a-z0-9]+', '_', self.command_id.lower()) or 'unknown'
         if self.reason == 'exit':
             if type(self.code) is int and -255 <= self.code < 0:
-                outcome = f'failed (terminated by signal {-self.code})'
+                outcome = UpgradeMessage('failed (terminated by signal {signal})', 'command_signal', signal=-self.code)
             elif type(self.code) is int and 0 <= self.code <= 255:
-                outcome = f'failed (exit status {self.code})'
+                outcome = UpgradeMessage('failed (exit status {code})', 'command_exit', code=self.code)
             else:
-                outcome = 'failed (exit status unavailable)'
-        elif self.reason == 'timeout':
-            outcome = (f'timed out after {self.timeout}s'
-                       if type(self.timeout) is int and 0 < self.timeout <= 86400 else 'timed out')
-        elif self.reason == 'interrupted':
-            outcome = 'interruption requested'
-        elif self.reason == 'descendants':
-            outcome = 'left active descendants; managed group stopped'
-        elif self.reason == 'output':
-            outcome = 'failed (captured output exceeded safety limits or was invalid)'
-        elif self.reason == 'artifacts':
-            outcome = 'failed (no usable wheel artifacts)'
+                outcome = UpgradeMessage('failed (exit status unavailable)', 'command_exit_unknown')
+        elif self.reason == 'timeout' and type(self.timeout) is int and 0 < self.timeout <= 86400:
+            outcome = UpgradeMessage('timed out after {seconds}s', 'command_timeout_duration', seconds=self.timeout)
         else:
-            outcome = 'unavailable'
-        return f'{label} {outcome}; {hint}'
+            outcomes = {
+                'timeout': 'timed out',
+                'interrupted': 'interruption requested',
+                'descendants': 'left active descendants; managed group stopped',
+                'output': 'failed (captured output exceeded safety limits or was invalid)',
+                'artifacts': 'failed (no usable wheel artifacts)',
+                'unavailable': 'unavailable',
+            }
+            reason = self.reason if self.reason in outcomes else 'unavailable'
+            outcome = UpgradeMessage(outcomes[reason], 'command_' + reason)
+        return UpgradeMessage('{label} {outcome}; {hint}', 'command_message', outcome=outcome,
+                              label=UpgradeMessage(label, f'command_{key}_label'),
+                              hint=UpgradeMessage(hint, f'command_{key}_hint'))
 
 
 def run_checked(command_id: str, command, *, runner: Callable, timeout: int, **kwargs):
