@@ -148,8 +148,8 @@ def discover_target_context(cfg: Configuration, *, progress=None,
 
     check_cancelled()
     notify('inventory', 'running')
-    context = discover_context(cfg, releases=False)
-    notify('inventory', 'done', context)
+    context = discover_context(cfg, releases=False, read_only=True)
+    notify('inventory', context.inventory_state, context)
     check_cancelled()
     notify('releases', 'running')
     try:
@@ -414,6 +414,11 @@ class TargetModel:
         # model. Never reuse this preliminary observation to authorize DDL.
         if self._ltree_evidence is None:
             budget.take(0)
+            if not self.context.can_validate:
+                # The shared discovery diagnostic explains why this live check
+                # was skipped. No application or database probe is safe here.
+                self._ltree_evidence = LtreeEvidence('unknown')
+                return self._ltree_evidence
             try:
                 self._ltree_evidence = (self._ltree_probe(self.context.cfg, self.context.installation)
                                         if self.context.cfg is not None else LtreeEvidence('unknown', ('Database configuration unavailable',)))
@@ -492,7 +497,8 @@ class TargetModel:
                     evidence.append(_evidence(row.component or 'NetBox',
                                               f'{row.target}: {row.assessment.status}',
                                               'blocks' if row.assessment.status == 'conflict' else 'warns'))
-        for finding in (*self.context.installation.warnings, *self.context.inventory.warnings):
+        inventory_warnings = self.context.inventory.warnings if self.context.inventory else ()
+        for finding in (*self.context.installation.warnings, *inventory_warnings):
             statuses.append('warning')
             evidence.append(_evidence('Local inventory', finding, 'warns'))
         if self.context.plugin_selection_incomplete:

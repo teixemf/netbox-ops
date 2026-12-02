@@ -6,6 +6,7 @@ Unknown future releases and unverified external services remain unknown, never O
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -45,6 +46,26 @@ _LOCAL_DIRECTORIES = ('netbox/media', 'netbox/scripts', 'netbox/reports')
 class UpgradeDiscoveryError(Exception):
     """An installation cannot be treated as a safe, supported Git checkout."""
 
+    def __init__(self, message: str, *, reason: str = 'identity',
+                 blockers: tuple[GitWorktreeBlocker, ...] = (), version: str | None = None):
+        super().__init__(message)
+        self.reason = reason
+        self.blockers = blockers
+        self.version = version
+
+
+@dataclass(frozen=True)
+class GitWorktreeBlocker:
+    kind: str  # tracked | untracked
+    count: int
+    paths: tuple[str, ...]  # bounded, escaped display paths
+
+
+@dataclass(frozen=True)
+class GitInstallationInventory:
+    installation: GitNetBoxInstallation
+    blockers: tuple[GitWorktreeBlocker, ...]
+
 
 @dataclass(frozen=True)
 class GitNetBoxInstallation:
@@ -73,10 +94,10 @@ def _run(args: list[str], *, cwd: Path, runner: Callable = subprocess.run) -> st
     # Disable optional index writes and fsmonitor hooks. No shell or network.
     environment = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     environment.update(GIT_OPTIONAL_LOCKS='0', GIT_CONFIG_NOSYSTEM='1',
-                       GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0')
+                       GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1')
     try:
-        result = runner(args, cwd=cwd, capture_output=True, text=True, check=False,
-                        timeout=8, env=environment)
+        result = runner(args, cwd=cwd, capture_output=True, text=True, errors='surrogateescape',
+                        check=False, timeout=8, env=environment)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise UpgradeDiscoveryError(f'Cannot inspect NetBox: {args[0]} unavailable or timed out') from exc
     if result.returncode:
@@ -99,11 +120,12 @@ def _trusted_origin(origin: str) -> bool:
     else:
         try:
             parsed = urlsplit(origin)
+            port = parsed.port
         except ValueError:
             return False
         if parsed.scheme not in ('https', 'ssh', 'git') or parsed.hostname != 'github.com':
             return False
-        if parsed.username not in (None, 'git') or parsed.password or parsed.port:
+        if parsed.username not in (None, 'git') or parsed.password is not None or port is not None:
             return False
         if parsed.query or parsed.fragment:
             return False
@@ -124,7 +146,18 @@ def _check_root(root: Path) -> Path:
         info = folder.stat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise UpgradeDiscoveryError('NetBox Git directories must be root-owned and not group/other writable')
+    _check_metadata_file(root / '.git/config', reason='identity')
     return root
+
+
+def _check_metadata_file(path: Path, *, reason: str, limit: int | None = None) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+            or limit is not None and info.st_size > limit):
+        raise UpgradeDiscoveryError('Unsafe NetBox metadata or configuration file', reason=reason)
 
 
 def _inspect_local_paths(root: Path) -> tuple[str, ...]:
@@ -134,19 +167,21 @@ def _inspect_local_paths(root: Path) -> tuple[str, ...]:
         for component in Path(relative).parts:
             path = path / component
             if path.is_symlink():
-                raise UpgradeDiscoveryError(f'Unsafe local symlink: {relative}')
+                raise UpgradeDiscoveryError(f'Unsafe local symlink: {relative}', reason='configuration')
         if not path.exists():
             continue
         info = path.lstat()
         if relative in _LOCAL_FILES and not stat.S_ISREG(info.st_mode):
-            raise UpgradeDiscoveryError(f'Local configuration is not a regular file: {relative}')
+            raise UpgradeDiscoveryError(f'Local configuration is not a regular file: {relative}', reason='configuration')
         if relative in _LOCAL_DIRECTORIES and not stat.S_ISDIR(info.st_mode):
-            raise UpgradeDiscoveryError(f'Local directory has an unexpected type: {relative}')
+            raise UpgradeDiscoveryError(f'Local directory has an unexpected type: {relative}', reason='configuration')
+        if relative in _LOCAL_FILES:
+            _check_metadata_file(path, reason='configuration')
         seen.append(relative)
     return tuple(seen)
 
 
-def _inspect_python(root: Path, runner: Callable) -> tuple[Path, str]:
+def _inspect_python(root: Path, runner: Callable, *, isolated_inventory: bool) -> tuple[Path, str]:
     python = root / 'venv/bin/python'
     venv_config = root / 'venv/pyvenv.cfg'
     for directory in (root / 'venv', root / 'venv/bin'):
@@ -160,21 +195,79 @@ def _inspect_python(root: Path, runner: Callable) -> tuple[Path, str]:
     if not python.exists() or not python.is_file():
         raise UpgradeDiscoveryError('NetBox virtualenv Python interpreter is missing')
     real_python = python.resolve()
+    if isolated_inventory:
+        if real_python.is_relative_to(root) or any(
+                (info := folder.stat()).st_uid != 0 or info.st_mode & 0o022
+                for folder in real_python.parents):
+            raise UpgradeDiscoveryError('Cannot verify an isolated system Python interpreter with worktree changes')
     for candidate in (real_python, venv_config):
         info = candidate.stat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise UpgradeDiscoveryError('NetBox Python runtime is not root-controlled')
-    version = _run([str(python), '-I', '-S', '-c',
+    version = _run([str(real_python if isolated_inventory else python), '-I', '-S', '-c',
                     'import sys; print("{}.{}.{}".format(*sys.version_info[:3]))'],
-                   cwd=root, runner=runner)
+                   cwd=Path('/') if isolated_inventory else root, runner=runner)
     if not _VERSION.fullmatch(version):
         raise UpgradeDiscoveryError('Cannot verify NetBox virtualenv Python version')
     return python, version
 
 
-def inspect_git_installation(root: Path = DEFAULT_NETBOX_ROOT,
-                             *, runner: Callable = subprocess.run) -> GitNetBoxInstallation:
-    """Inspect without changing the installation or executing application code."""
+def _display_git_path(path: str) -> str:
+    if (not path or path.startswith('/') or '..' in path.split('/')
+            or re.search(r'(?i)://|:/[^/]*@|(?:token|secret|password|api[_-]?key)[=:]', path)):
+        return '[redacted]'
+    quoted = json.dumps(path[:128], ensure_ascii=True)
+    if len(quoted) > 160 or len(path) > 128:
+        return quoted[:min(159, len(quoted) - 1)] + '…"'
+    return quoted
+
+
+def _worktree_blockers(status: str) -> tuple[tuple[GitWorktreeBlocker, ...], frozenset[str]]:
+    if not status:
+        return (), frozenset()
+    if not status.endswith('\0'):
+        raise UpgradeDiscoveryError('Invalid NetBox Git status')
+    records = iter(status[:-1].split('\0'))
+    samples: dict[str, list[str]] = {'tracked': [], 'untracked': []}
+    counts = dict.fromkeys(samples, 0)
+    changed = set()
+    for record in records:
+        if len(record) < 4 or record[2] != ' ':
+            raise UpgradeDiscoveryError('Invalid NetBox Git status')
+        code, path = record[:2], record[3:].rstrip('/')
+        if code == '??':
+            if any(path == candidate or candidate.startswith(path + '/') or path.startswith(candidate + '/')
+                   for candidate in (*_LOCAL_FILES, *_LOCAL_DIRECTORIES)):
+                continue
+            kind = 'untracked'
+            previous = None
+        else:
+            if code == '  ' or any(letter not in ' MADRCUT' for letter in code):
+                raise UpgradeDiscoveryError('Invalid NetBox Git status')
+            kind = 'tracked'
+            previous = next(records, '') if 'R' in code or 'C' in code else None
+            if previous == '':
+                raise UpgradeDiscoveryError('Invalid NetBox Git rename/copy record')
+            changed.update(candidate for candidate in (path, previous)
+                           if candidate in ('netbox/release.yaml', 'netbox/netbox/settings.py'))
+        counts[kind] += 1
+        if len(samples[kind]) < 6:
+            display = _display_git_path(path)
+            if previous is not None:
+                display = f'{_display_git_path(previous)} -> {display}'
+            samples[kind].append(display)
+    return (tuple(GitWorktreeBlocker(kind, counts[kind], tuple(paths))
+                  for kind, paths in samples.items() if counts[kind]), frozenset(changed))
+
+
+def require_clean_worktree(blockers: tuple[GitWorktreeBlocker, ...]) -> None:
+    if blockers:
+        message = ('Tracked NetBox Git changes must be resolved before upgrading' if blockers[0].kind == 'tracked'
+                   else 'Unrecognized untracked NetBox files require manual review')
+        raise UpgradeDiscoveryError(message, reason='worktree', blockers=blockers)
+
+
+def _inspect_git(root: Path, runner: Callable, *, read_only: bool) -> GitInstallationInventory:
     root = _check_root(root)
     actual_root = _git(root, 'rev-parse', '--show-toplevel', runner=runner)
     if actual_root != str(root):
@@ -185,34 +278,73 @@ def inspect_git_installation(root: Path = DEFAULT_NETBOX_ROOT,
     commit = _git(root, 'rev-parse', '--verify', 'HEAD', runner=runner)
     if not _SHA.fullmatch(commit):
         raise UpgradeDiscoveryError('Invalid NetBox Git commit')
-    status = _git(root, 'status', '--porcelain=v1', '--untracked-files=normal', '-z', runner=runner)
-    for entry in status.split('\x00'):
-        if not entry:
-            continue
-        if not entry.startswith('?? '):
-            raise UpgradeDiscoveryError('Tracked NetBox Git changes must be resolved before upgrading')
-        path = entry[3:].rstrip('/')
-        if not any(path == candidate or candidate.startswith(path + '/') or path.startswith(candidate + '/')
-                   for candidate in (*_LOCAL_FILES, *_LOCAL_DIRECTORIES)):
-            raise UpgradeDiscoveryError('Unrecognized untracked NetBox files require manual review')
-    local_paths = _inspect_local_paths(root)
-    version = read_netbox_version(root / 'netbox/release.yaml')
+    # Git status can invoke an external clean filter on a modified tracked file.
+    config = _git(root, 'config', '--null', '--name-only', '--list', runner=runner)
+    if any(re.fullmatch(r'filter\..+\.(?:clean|process)', key) for key in config.split('\0')):
+        raise UpgradeDiscoveryError('Cannot safely inspect a Git checkout with external clean filters',
+                                    reason='git_filters')
+    status = _git(root, 'status', '--porcelain=v1', '--untracked-files=all', '-z', runner=runner)
+    blockers, changed = _worktree_blockers(status)
+    if not read_only:
+        require_clean_worktree(blockers)
+
+    # Never follow an unsafe parent into release, configuration or plugin data.
+    for directory in (root / 'netbox', root / 'netbox/netbox'):
+        if directory.is_symlink() or (directory.exists() and (
+                not directory.is_dir() or directory.stat().st_uid != 0 or directory.stat().st_mode & 0o022)):
+            raise UpgradeDiscoveryError('Unsafe NetBox application directory', reason='configuration', blockers=blockers)
+    release = root / 'netbox/release.yaml'
+    version_source = release if release.is_symlink() or release.exists() else root / 'netbox/netbox/settings.py'
+    try:
+        _check_metadata_file(version_source, reason='release', limit=1024 * 1024)
+        # A local edit or replacement can no longer identify the installed release.
+        # A version source from an untracked/ignored file is not release evidence.
+        relative = version_source.relative_to(root).as_posix()
+        entry = _git(root, 'ls-tree', '--full-tree', commit, '--', relative, runner=runner)
+        match = re.fullmatch(r'100(?:644|755) blob ([0-9a-f]{40})\t' + re.escape(relative), entry)
+        if (relative in changed or match is None or not version_source.is_file() or
+                _git(root, 'hash-object', '--no-filters', '--', relative, runner=runner) != match[1]):
+            raise UpgradeDiscoveryError('Cannot verify installed NetBox release metadata', reason='release')
+    except UpgradeDiscoveryError as exc:
+        raise UpgradeDiscoveryError(str(exc), reason=exc.reason, blockers=blockers) from None
+    version = read_netbox_version(release)
     if not _RELEASE.fullmatch(version):
-        raise UpgradeDiscoveryError('Cannot identify NetBox release version')
+        raise UpgradeDiscoveryError('Cannot identify NetBox release version', reason='release', blockers=blockers)
     if int(version.removeprefix('v').split('.')[0]) < 4:
-        raise UpgradeDiscoveryError('NetBox 4.0 or newer is required')
+        raise UpgradeDiscoveryError('NetBox 4.0 or newer is required', reason='release', blockers=blockers)
     tags = _git(root, 'tag', '--points-at', 'HEAD', '--list', 'v*', runner=runner).splitlines()
     matching_tags = [tag for tag in tags if _RELEASE.fullmatch(tag)]
     expected_tag = 'v' + version
     if matching_tags and expected_tag not in matching_tags:
-        raise UpgradeDiscoveryError('Git release tag does not match release.yaml')
+        raise UpgradeDiscoveryError('Git release tag does not match release.yaml', reason='release', blockers=blockers)
     tag = expected_tag if expected_tag in matching_tags else None
     # rev-parse returns HEAD for a normal detached-tag checkout.
     reference = _git(root, 'rev-parse', '--abbrev-ref', 'HEAD', runner=runner)
-    python, python_version = _inspect_python(root, runner)
+    try:
+        local_paths = _inspect_local_paths(root)
+    except UpgradeDiscoveryError as exc:
+        raise UpgradeDiscoveryError(str(exc), reason=exc.reason, blockers=blockers, version=version) from None
+    try:
+        python, python_version = _inspect_python(root, runner, isolated_inventory=bool(blockers))
+    except (UpgradeDiscoveryError, OSError, RuntimeError) as exc:
+        message = str(exc) if isinstance(exc, UpgradeDiscoveryError) else 'Cannot inspect NetBox Python runtime'
+        raise UpgradeDiscoveryError(message, reason='python', blockers=blockers, version=version) from None
     warnings = () if tag else ('HEAD is not tagged as the installed NetBox release; verify before upgrading',)
-    return GitNetBoxInstallation(root, version, commit, tag, reference, origin,
-                                 python, python_version, local_paths, warnings)
+    installation = GitNetBoxInstallation(root, version, commit, tag, reference, origin,
+                                         python, python_version, local_paths, warnings)
+    return GitInstallationInventory(installation, blockers)
+
+
+def inspect_git_installation(root: Path = DEFAULT_NETBOX_ROOT,
+                             *, runner: Callable = subprocess.run) -> GitNetBoxInstallation:
+    """Strict checkout inspection for plans and operations that can write."""
+    return _inspect_git(root, runner, read_only=False).installation
+
+
+def inspect_git_inventory(root: Path = DEFAULT_NETBOX_ROOT,
+                          *, runner: Callable = subprocess.run) -> GitInstallationInventory:
+    """Observe installed metadata and isolated Python even if Git blocks upgrades."""
+    return _inspect_git(root, runner, read_only=True)
 
 
 def _parse_version(value: str | None) -> tuple[int, ...] | None:

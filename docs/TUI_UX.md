@@ -153,6 +153,11 @@ available only for an accepted current inventory and snapshot. Esc returns to
 the menu. Local target edits and reset retain the dashboard; no discovery panel
 replaces plan details.
 A failed inventory refresh invalidates the previous review and hides stale rows.
+When safe local inventory is available with Git worktree blockers, the result
+shows the blockers and manual actions and allows read-only target selection.
+Keep the blocked readiness and the full diagnostic available through D and E.
+Validation, execution, pin review and ltree review require fresh strict
+inspection. F5 clears the prior review and retains valid target selections.
 The worker uses the
 existing bounded requests and cooperative cancellation on exit, not forced
 termination of a running external command.

@@ -517,6 +517,17 @@ class TargetModelTests(unittest.TestCase):
         self.assertTrue(checks)
         self.assertTrue(all(item.status == 'blocked' and 'plugin-only' in item.detail for item in checks))
 
+    def test_worktree_blocker_skips_preliminary_ltree_probe(self):
+        from netbox_ops.upgrade_discovery import GitWorktreeBlocker
+
+        self.context = replace(self.context, tags=('v4.7.3',), cfg=Mock(),
+                               worktree_blockers=(GitWorktreeBlocker('tracked', 1, ('"script.py"',)),))
+        probe = Mock()
+        result = self.run_request(self.model(ltree_probe=probe))
+        self.assertEqual(result.rows[0].target, '4.7.3')
+        self.assertEqual(result.rows[0].assessment.ltree.status, 'unknown')
+        probe.assert_not_called()
+
     def test_discovery_failure_keeps_installed_inventory(self):
         with (patch('netbox_ops.upgrade_targets.discover_context', return_value=self.context),
               patch('netbox_ops.upgrade_targets.official_tags',

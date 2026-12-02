@@ -235,6 +235,23 @@ opens a single editable dashboard with planned changes, operations and overall
 readiness. Failed discovery stays on the progress screen with details and retry;
 partial results can continue only with an accepted current inventory and
 snapshot. Choose exact NetBox and/or plugin targets.
+
+A Git worktree blocker can coexist with a verified installed inventory. The
+dashboard and `upgrade inspect` show the verified NetBox, Python and configured
+plugin versions they can establish safely. They also show a bounded list and
+count of tracked changes and unrecognized untracked paths. Review each finding
+manually. Move confirmed configuration backups such as `configuration.py.bak`
+and timestamped variants to protected storage outside the checkout. Then press
+F5 or rerun `upgrade inspect`. netbox-ops leaves local files untouched.
+
+While the worktree is blocked, target selection is preliminary. Live PostgreSQL,
+Redis and ltree checks are skipped. Validation, execution, pin review and ltree
+review require a strict local inspection. A refresh clears any prior review and
+keeps target selections that are still valid. Configuration, Python or plugin
+inventory failures have separate diagnostics. `upgrade inspect` can succeed
+with a complete local inventory and an explicit worktree blocker. Partial or
+failed inventory returns a nonzero exit status.
+
 Validate after edits, review the compact plan with D and technical evidence
 with E before approving. Unchanged rows are neutral when no changes are
 planned and no real conflict is known; this does not verify compatibility. An edited

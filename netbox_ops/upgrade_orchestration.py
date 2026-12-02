@@ -14,6 +14,7 @@ from .upgrade_execution import (
     validate_netbox_only_pins,
 )
 from .upgrade_combined import download_stage_wheels, prepare_combined_stages, recheck_combined_stage, run_combined_stage
+from .upgrade_discovery import UpgradeDiscoveryError
 from .upgrade_git import PinnedStage, pin_release_stages
 from .upgrade_health import read_netbox_health, wait_for_netbox_health
 from .plugin_inventory import inventory_plugins
@@ -276,4 +277,4 @@ def _execute_upgrade(
                 f'completed stages: {completed}/{len(stages)}; last completed release: {last}; '
                 f'target stage release: {target}; {diagnostic}'
                 'inspect service state and recovery.json before manual recovery; no automatic rollback'
-            ) from None
+            ) from (exc if isinstance(exc, UpgradeDiscoveryError) else None)

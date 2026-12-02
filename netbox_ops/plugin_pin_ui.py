@@ -12,7 +12,8 @@ from .plugin_inventory import (
     PinProposal, PluginInventory, PluginInventoryError, apply_approved_pins,
     inventory_plugins, normalize_name,
 )
-from .upgrade_discovery import inspect_git_installation
+from .upgrade_diagnostics import discovery_error_lines
+from .upgrade_discovery import UpgradeDiscoveryError, inspect_git_installation
 
 
 @dataclass(frozen=True)
@@ -66,7 +67,12 @@ def apply_pin_review(review: PinReview, fingerprint: str) -> None:
 
 def run_pin_cli(args, t: Translator) -> int:
     try:
-        inventory = inventory_plugins(inspect_git_installation())
+        installation = inspect_git_installation()
+        try:
+            inventory = inventory_plugins(installation)
+        except (PluginInventoryError, OSError, UnicodeError):
+            raise UpgradeDiscoveryError('Cannot safely read installed plugins', reason='plugins',
+                                        version=installation.version) from None
         explicit = bool(args.all or args.plugin)
         selected = (tuple(p.package for p in inventory.proposals) if args.all or not args.plugin
                     else tuple(args.plugin))
@@ -82,6 +88,9 @@ def run_pin_cli(args, t: Translator) -> int:
         apply_pin_review(review, args.approve_pins)
         print(t('upgrade_pins_applied'))
         return 0
+    except UpgradeDiscoveryError as exc:
+        for line in discovery_error_lines(exc, t):
+            print(line, file=sys.stderr)
     except PluginInventoryError as exc:
         print(t('upgrade_error', message=str(exc)), file=sys.stderr)
     except (KeyboardInterrupt, EOFError):

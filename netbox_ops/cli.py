@@ -296,7 +296,12 @@ def dispatch(args: argparse.Namespace, t: Translator) -> int:
     action = getattr(args, 'action', '')
     if args.command == 'upgrade':
         from .upgrade_ui import run_cli
-        return run_cli(args, load_config(args.config), t)
+        try:
+            cfg = load_config(args.config)
+        except (ConfigError, OSError):
+            print(t('upgrade_inventory_operator_config'), file=sys.stderr)
+            return 1
+        return run_cli(args, cfg, t)
     if args.command == 'self-upgrade' and action in ('list', 'show'):
         from .self_upgrade_ui import run_catalogue
         return run_catalogue(action, t, target=getattr(args, 'version', None))

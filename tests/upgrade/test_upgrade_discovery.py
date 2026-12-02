@@ -6,9 +6,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
+from netbox_ops.i18n import Translator
+from netbox_ops.upgrade_diagnostics import discovery_error_lines
 from netbox_ops.upgrade_discovery import (
-    UpgradeDiscoveryError, check_prerequisites, inspect_git_installation,
+    UpgradeDiscoveryError, _worktree_blockers, check_prerequisites,
+    inspect_git_installation, inspect_git_inventory,
 )
 
 
@@ -69,6 +73,114 @@ class GitInstallationTests(unittest.TestCase):
         (self.root / 'custom-entrypoint.sh').write_text('echo test\n')
         with self.assertRaisesRegex(UpgradeDiscoveryError, 'Unrecognized'):
             inspect_git_installation(self.root)
+
+    def test_inventory_preserves_observations_and_reports_configuration_backups(self):
+        suffixes = ('.bak', '.bak.20261121-200231-486925238', '.bak.20261121-200403',
+                    '.bak.20261121_100722', '.bak.20261121-200404', '.bak.20261121_100723')
+        backups = [self.root / ('netbox/netbox/configuration.py' + suffix) for suffix in suffixes]
+        for path in backups:
+            path.write_text('SECRET_KEY = "sensitive-backup-content"\n')
+        index = (self.root / '.git/index').read_bytes()
+        result = inspect_git_inventory(self.root)
+        self.assertEqual(result.installation.version, '4.5.3')
+        self.assertRegex(result.installation.python_version, r'^3\.\d+\.\d+$')
+        blocker, = result.blockers
+        self.assertEqual((blocker.kind, blocker.count), ('untracked', 6))
+        self.assertEqual(set(blocker.paths), {f'"{path.relative_to(self.root)}"' for path in backups})
+        runner = Mock(wraps=subprocess.run)
+        with self.assertRaises(UpgradeDiscoveryError) as error:
+            inspect_git_installation(self.root, runner=runner)
+        self.assertEqual(error.exception.blockers, result.blockers)
+        self.assertTrue(all(call.args[0][0] == 'git' for call in runner.call_args_list))
+        self.assertNotIn('sensitive-backup-content', '\n'.join(discovery_error_lines(error.exception, Translator('en'))))
+        self.assertEqual((self.root / '.git/index').read_bytes(), index)
+        for path in backups:
+            self.assertIn('sensitive-backup-content', path.read_text())
+            path.rename(self.root.parent / path.name)
+        refreshed = inspect_git_inventory(self.root)
+        self.assertFalse(refreshed.blockers)
+        self.assertEqual(refreshed.installation, inspect_git_installation(self.root))
+
+    def test_tracked_changes_preserve_only_unchanged_release_evidence(self):
+        (self.root / '.gitignore').write_text('# tracked edit\n')
+        result = inspect_git_inventory(self.root)
+        self.assertEqual(result.installation.version, '4.5.3')
+        self.assertEqual(result.blockers[0].paths, ('".gitignore"',))
+        (self.root / 'netbox/release.yaml').write_text('version: 4.5.4\n')
+        runner = Mock(wraps=subprocess.run)
+        with self.assertRaises(UpgradeDiscoveryError) as error:
+            inspect_git_inventory(self.root, runner=runner)
+        self.assertEqual(error.exception.reason, 'release')
+        self.assertIsNone(error.exception.version)
+        self.assertEqual(error.exception.blockers[0].count, 2)
+        self.assertTrue(all(call.args[0][0] == 'git' for call in runner.call_args_list))
+
+    def test_hidden_tracked_release_edit_cannot_supply_a_version(self):
+        self.git('update-index', '--assume-unchanged', 'netbox/release.yaml')
+        (self.root / 'netbox/release.yaml').write_text('version: 4.5.4\n')
+        with self.assertRaises(UpgradeDiscoveryError) as error:
+            inspect_git_inventory(self.root)
+        self.assertEqual(error.exception.reason, 'release')
+
+    def test_porcelain_rename_copy_counts_paths_and_escapes_hostile_names(self):
+        status = ('R  renamed\n\x1b[2J\u202e\0?? old name\0C  new copy\0old copy\0'
+                  '?? credential https:/user:secret@example.com\0'
+                  + ''.join(f'?? extra{i}\0' for i in range(8)))
+        (tracked, untracked), _ = _worktree_blockers(status)
+        self.assertEqual((tracked.count, untracked.count), (2, 9))
+        self.assertEqual(tracked.paths, ('"?? old name" -> "renamed\\n\\u001b[2J\\u202e"',
+                                         '"old copy" -> "new copy"'))
+        self.assertEqual(len(untracked.paths), 6)
+        self.assertEqual(untracked.paths[0], '[redacted]')
+        with self.assertRaises(UpgradeDiscoveryError):
+            _worktree_blockers('R  new name\x00')
+
+    def test_blocked_inventory_will_not_run_checkout_local_python(self):
+        python = self.root / 'venv/bin/python'
+        python.unlink()
+        python.write_text('#!/bin/sh\ntouch executed-python\necho 3.12.3\n')
+        python.chmod(0o755)
+        (self.root / 'custom-entrypoint.sh').touch()
+        runner = Mock(wraps=subprocess.run)
+        with self.assertRaises(UpgradeDiscoveryError) as error:
+            inspect_git_inventory(self.root, runner=runner)
+        self.assertEqual((error.exception.reason, error.exception.version), ('python', '4.5.3'))
+        self.assertEqual(error.exception.blockers[0].kind, 'untracked')
+        self.assertTrue(all(call.args[0][0] == 'git' for call in runner.call_args_list))
+        self.assertFalse((self.root / 'executed-python').exists())
+
+    def test_writable_git_root_is_rejected_before_commands(self):
+        self.root.chmod(0o775)
+        runner = Mock()
+        with self.assertRaises(UpgradeDiscoveryError) as error:
+            inspect_git_inventory(self.root, runner=runner)
+        self.assertEqual(error.exception.reason, 'identity')
+        runner.assert_not_called()
+
+    def test_inventory_rejects_external_git_clean_filters_before_status(self):
+        self.git('config', 'filter.custom.clean', './checkout-controlled-command')
+        runner = Mock(wraps=subprocess.run)
+        with self.assertRaises(UpgradeDiscoveryError) as error:
+            inspect_git_inventory(self.root, runner=runner)
+        self.assertEqual(error.exception.reason, 'git_filters')
+        self.assertTrue(all('status' not in call.args[0] for call in runner.call_args_list))
+
+    def test_git_failure_keeps_stderr_and_terminal_controls_private(self):
+        failed = subprocess.CompletedProcess(['git'], 1, '', 'secret-credential\x1b[2J')
+        with self.assertRaises(UpgradeDiscoveryError) as error:
+            inspect_git_inventory(self.root, runner=Mock(return_value=failed))
+        self.assertNotIn('secret', str(error.exception))
+        self.assertNotIn('secret', '\n'.join(discovery_error_lines(error.exception, Translator('en'))))
+
+    def test_inventory_does_not_follow_local_configuration_symlink(self):
+        outside = self.root.parent / 'secret-config'
+        outside.write_text('SECRET_KEY = "sensitive"\n')
+        (self.root / 'netbox/netbox/configuration.py').symlink_to(outside)
+        runner = Mock(wraps=subprocess.run)
+        with self.assertRaises(UpgradeDiscoveryError) as error:
+            inspect_git_inventory(self.root, runner=runner)
+        self.assertEqual((error.exception.reason, error.exception.version), ('configuration', '4.5.3'))
+        self.assertTrue(all(call.args[0][0] == 'git' for call in runner.call_args_list))
 
     def test_unofficial_origin_is_rejected(self):
         self.git('remote', 'set-url', 'origin', 'https://github.com/evil/netbox.git')

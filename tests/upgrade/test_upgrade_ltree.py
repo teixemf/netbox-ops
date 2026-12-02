@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from netbox_ops import upgrade_ltree as ltree
 from netbox_ops.config import Configuration, DEFAULT_UNITS
+from netbox_ops.upgrade_discovery import GitWorktreeBlocker, UpgradeDiscoveryError
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_runtime import LtreeEvidence, _ltree_admin_sql
 
@@ -76,6 +77,22 @@ class LtreeInstallTests(unittest.TestCase):
         self.calls.probe_ltree.side_effect = [self.evidence, replace(self.evidence, identity='other')]
         with self.assertRaisesRegex(UpgradeExecutionError, 'backup:'):
             self.apply()
+        self.calls._ltree_admin_sql.assert_not_called()
+
+    def test_worktree_drift_refuses_ltree_apply_before_and_after_backup(self):
+        blocker = UpgradeDiscoveryError('Unrecognized file', reason='worktree', blockers=(
+            GitWorktreeBlocker('untracked', 1, ('"configuration.py.bak"',)),))
+        self.calls.probe_ltree.reset_mock()
+        self.calls.inspect_git_installation.side_effect = blocker
+        with self.assertRaises(UpgradeDiscoveryError):
+            self.apply()
+        self.calls.probe_ltree.assert_not_called()
+        self.manager._backup.assert_not_called()
+        self.calls.inspect_git_installation.side_effect = [self.live, blocker]
+        with self.assertRaisesRegex(UpgradeExecutionError, 'backup:') as error:
+            self.apply()
+        self.assertIs(error.exception.__cause__, blocker)
+        self.manager.verify.assert_called_once()
         self.calls._ltree_admin_sql.assert_not_called()
 
     def test_success_requires_verified_backup_and_post_install_probe(self):
