@@ -20,7 +20,7 @@ import tempfile
 import zipfile
 import zlib
 from urllib.error import HTTPError, URLError
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Sequence
 from urllib.parse import quote, urlsplit
@@ -112,6 +112,7 @@ class PluginCompatibility:
     alternatives: tuple[str, ...]
     # Preliminary evidence never authorizes execution; status still requires core-aware preflight.
     preliminary_status: str = 'unchecked'  # supported, warning, conflict, unchecked
+    python_requirements: PythonRequirements | None = field(default=None, compare=False, repr=False)
 
     @property
     def requires_strong_confirmation(self) -> bool:
@@ -143,16 +144,11 @@ def _number_version(version: str) -> tuple[int, ...] | None:
     return tuple((values + [0] * (5 - len(values)))[:5])
 
 
-def _check_specifiers(specifiers: str | None, actual: str) -> bool | None:
-    """Conservative subset of PEP 440; unsupported clauses return unknown."""
+def _parse_specifiers(specifiers: str | None):
     if not isinstance(specifiers, str) or len(specifiers) > 1024 or not specifiers.strip():
         return None
-    actual_parts = _number_version(actual)
-    if actual_parts is None:
-        return None
-    clauses = specifiers.split(',')
     parsed = []
-    for clause in clauses:
+    for clause in specifiers.split(','):
         match = _SPEC.fullmatch(clause)
         if not match:
             return None
@@ -169,6 +165,12 @@ def _check_specifiers(specifiers: str | None, actual: str) -> bool | None:
             if op == '~=' and '.' not in bound:
                 return None
             parsed.append((op, parts, False, bound))
+    return tuple(parsed)
+
+
+def _matches_specifiers(parsed, actual_parts) -> bool | None:
+    if parsed is None or actual_parts is None:
+        return None
     for op, bound, wildcard, raw_bound in parsed:
         if wildcard:
             matches = actual_parts[:len(bound)] == bound
@@ -191,6 +193,11 @@ def _check_specifiers(specifiers: str | None, actual: str) -> bool | None:
         if not okay:
             return False
     return True
+
+
+def _check_specifiers(specifiers: str | None, actual: str) -> bool | None:
+    """Conservative subset of PEP 440; unsupported clauses return unknown."""
+    return _matches_specifiers(_parse_specifiers(specifiers), _number_version(actual))
 
 
 def fetch_pypi_json(package: str, version: str | None = None,
@@ -311,101 +318,172 @@ def _range_contains(value: str | None, version: tuple[int, ...], *, upper: bool)
     return version <= bound if upper else version >= bound
 
 
-def _python_compatibility(requirement, files, netbox_version, python_version, *,
-                          identity_matches, confirmed_netbox, potential):
-    """Combine release and eligible file constraints without duplicating warnings.
+@dataclass(frozen=True)
+class PythonRequirements:
+    """An exact release constraint AND one of its eligible distribution files.
 
-    Preliminary assessment tests boundary witnesses in each reviewed Python
-    minor: numeric specifiers change truth only at version boundaries. Unknown
-    syntax or excessive work stays uncertain, not incompatible.
+    A file without its own declaration inherits the release constraint. When
+    neither declares Python, the reviewed NetBox minimum is usable only with
+    matching release identity and independently confirmed NetBox support.
     """
-    source = 'PyPI Requires-Python'
+    release: str | None
+    files: tuple[str | None, ...] | None
+    fallback: bool
+    identity_verified: bool
+    files_verified: bool
+
+    @property
+    def specifiers(self) -> set[str]:
+        return {value for value in (self.release, *(self.files or ())) if value is not None}
+
+    def check(self, matches, *, preliminary=False) -> bool | None:
+        release = matches(self.release)
+        if release is False and (not preliminary or self.identity_verified):
+            return False
+        if preliminary and not (self.identity_verified and self.files_verified):
+            return None
+        if self.files is None:
+            return release
+        if not self.files:
+            return None
+        possible = [matches(value) if value is not None else release for value in self.files]
+        if all(value is False for value in possible):
+            return False
+        if release is None and self.release is not None:
+            return None
+        return True if True in possible else None
+
+
+@dataclass(frozen=True)
+class PythonFeasibility:
+    status: str  # installed, alternative, disjoint, unknown, limit, unreviewed
+    witness: str | None = None
+
+
+def assess_python_feasibility(netbox_version: str, installed: str,
+                              requirements: Sequence[PythonRequirements | None]) -> PythonFeasibility:
+    """Test stable Python triplets at boundaries of the reviewed constraints.
+
+    Between consecutive patch boundaries each numeric specifier has constant
+    truth. Check the boundary and its neighbors to cover both open intervals
+    and exact exclusions, regardless of how large a patch number is.
+    """
+    bounds = reviewed_python_range(netbox_version)
+    if bounds is None or bounds[0][0] != bounds[1][0]:
+        return PythonFeasibility('unreviewed')
+    minimum, maximum = bounds
+    if len(requirements) > 64:
+        return PythonFeasibility('limit')
+    specs = set()
+    for requirement in requirements:
+        if requirement is not None:
+            specs.update(requirement.specifiers)
+        if len(specs) > 64:
+            return PythonFeasibility('limit')
+
+    parsed = {spec: _parse_specifiers(spec) for spec in specs}
+    complete = tuple(item is not None and all(parsed[spec] is not None for spec in item.specifiers)
+                     for item in requirements)
+
+    def check(actual):
+        matches = {spec: _matches_specifiers(clauses, actual) for spec, clauses in parsed.items()}
+        uncertain = False
+        for requirement, valid in zip(requirements, complete):
+            result = requirement.check(matches.get, preliminary=True) if requirement is not None else None
+            if result is False:
+                return False
+            uncertain |= not valid or result is not True
+        return None if uncertain else True
+
+    actual = _number_version(installed)
+    in_range = actual is not None and minimum <= actual[:2] <= maximum
+    actual_outcome = check(actual) if in_range else False
+    if actual_outcome is True:
+        return PythonFeasibility('installed', installed)
+    patches = {0, 1}
+    for clauses in parsed.values():
+        for _, _, _, raw_bound in clauses or ():
+            parts = raw_bound.removesuffix('.*').split('.')
+            if len(parts) >= 3:
+                patch = int(parts[2])
+                patches.update((max(0, patch - 1), patch, patch + 1))
+            if len(patches) > 256:
+                return PythonFeasibility('limit')
+    work_per_candidate = (sum(len(clauses or ()) for clauses in parsed.values())
+                          + sum(1 + len(item.files or ()) if item else 1 for item in requirements))
+    if len(patches) * (maximum[1] - minimum[1] + 1) * work_per_candidate > 8192:
+        return PythonFeasibility('limit')
+    unknown = False
+    for minor in range(minimum[1], maximum[1] + 1):
+        for patch in sorted(patches):
+            result = check((minimum[0], minor, patch, 0, 0))
+            if result is True:
+                if actual is None or actual_outcome is None:
+                    return PythonFeasibility('unknown')
+                return PythonFeasibility('alternative', f'{minimum[0]}.{minor}.{patch}')
+            unknown |= result is None
+    return PythonFeasibility('unknown' if unknown else 'disjoint')
+
+
+def _python_requirements(requirement, files, netbox_version, *,
+                         identity_matches, confirmed_netbox, files_complete):
     def normalized(value):
         if value is None or value == '':
             return None
         return value if isinstance(value, str) and len(value) <= 1024 else '?'
 
-    requirement = normalized(requirement)
-    # Preserve an explicit release-level rejection even if file metadata is
-    # absent, malformed or beyond the bounded preliminary work limit.
-    if not potential and _check_specifiers(requirement, python_version) is False:
-        return CompatibilityEvidence(source, f'Python {python_version} violates release requirement {requirement}', 'blocks')
+    release = normalized(requirement)
     file_specs = (tuple(dict.fromkeys(normalized(f.get('requires_python'))
                                      for f in files if isinstance(f, dict) and not f.get('yanked')))
                   if files is not None else None)
-    if files is not None and not file_specs:
-        return CompatibilityEvidence(source, 'No eligible distribution files verified', 'unknown')
-    specs = set(value for value in (requirement, *(file_specs or ())) if value is not None)
     bounds = reviewed_python_range(netbox_version)
-    fallback = not specs and identity_matches and confirmed_netbox and bounds is not None
+    fallback = (release is None and not any(file_specs or ())
+                and identity_matches and confirmed_netbox and bounds is not None)
     if fallback:
-        requirement = '>=' + '.'.join(map(str, bounds[0]))
-        specs = {requirement}
+        release = '>=' + '.'.join(map(str, bounds[0]))
+    return PythonRequirements(release, file_specs, fallback, identity_matches,
+                              bool(file_specs) and files_complete and all(isinstance(item, dict) for item in files))
+
+
+def _python_compatibility(requirements, netbox_version, python_version, *, potential):
+    """Report one plugin's Python evidence, preserving exact interpreter checks."""
+    source = 'PyPI Requires-Python'
+    release = requirements.release
+    # Retain exact interpreter rejection even without usable file metadata.
+    if not potential and not requirements.fallback and _check_specifiers(release, python_version) is False:
+        return CompatibilityEvidence(source, f'Python {python_version} violates release requirement {release}', 'blocks')
+    if requirements.files == ():
+        return CompatibilityEvidence(source, 'No eligible distribution files verified', 'unknown')
+    specs = requirements.specifiers
     if not specs:
         return CompatibilityEvidence(source, 'Python requirement could not be established', 'unknown')
-    if potential and len(specs) > 64:
-        return CompatibilityEvidence(source, 'Python requirements exceed the evaluation limit', 'unknown')
-    valid = {value for value in specs if _check_specifiers(value, '3.12.0') is not None}
-    malformed = valid != specs
-
-    def check(version):
-        release = _check_specifiers(requirement, version)
-        if release is False:
-            return False
-        if file_specs is None:
-            return release
-        possible = [_check_specifiers(value, version) if value is not None else release
-                    for value in file_specs]
-        if all(value is False for value in possible):
-            return False
-        if release is None and requirement is not None:
-            return None
-        return True if True in possible else None
 
     if not potential:
-        actual = check(python_version)
+        matches = {value: _check_specifiers(value, python_version) for value in specs}
+        actual = requirements.check(matches.get)
         if actual is False:
             return CompatibilityEvidence(source, f'Python {python_version} is rejected by all eligible distribution files', 'blocks')
-        if actual is True and not malformed:
+        if actual is True and all(value is not None for value in matches.values()):
             detail = (f'Python {python_version} meets the NetBox minimum (no plugin Python declaration)'
-                      if fallback else f'Python {python_version} satisfies the combined release/file requirements')
+                      if requirements.fallback else
+                      f'Python {python_version} satisfies the combined release/file requirements')
             return CompatibilityEvidence(source, detail, 'supports')
         return CompatibilityEvidence(source, 'Python requirements are malformed or not fully verifiable', 'unknown')
 
-    if bounds is None:
-        return CompatibilityEvidence(source, 'Target NetBox Python range is not reviewed', 'unknown')
-    minimum, maximum = bounds
-    if minimum[0] != maximum[0]:
-        return CompatibilityEvidence(source, 'Target NetBox Python range needs review', 'unknown')
-    actual_parts = _number_version(python_version)
-    if (not malformed and actual_parts and minimum <= actual_parts[:2] <= maximum
-            and check(python_version) is True):
-        detail = ('Uses the reviewed NetBox Python minimum (no plugin Python declaration)' if fallback else
-                  f'Installed Python {python_version} satisfies the combined requirements')
-        return CompatibilityEvidence(source, detail, 'supports')
-    patches = {0, 1}
-    for spec in valid:
-        for clause in spec.split(','):
-            match = _SPEC.fullmatch(clause)
-            if match is None:
-                return CompatibilityEvidence(source, 'Python requirements cannot be evaluated safely', 'unknown')
-            parts = match[2].removesuffix('.*').split('.')
-            if len(parts) >= 3:
-                patch = int(parts[2])
-                patches.update((max(0, patch - 1), patch, patch + 1))
-            if len(patches) > 256:
-                return CompatibilityEvidence(source, 'Python requirements exceed the evaluation limit', 'unknown')
-    if len(patches) * (maximum[1] - minimum[1] + 1) * len(specs) > 8192:
-        return CompatibilityEvidence(source, 'Python requirements exceed the evaluation limit', 'unknown')
-    outcomes = [check(f'{minimum[0]}.{minor}.{patch}')
-                for minor in range(minimum[1], maximum[1] + 1) for patch in sorted(patches)]
-    if True in outcomes and not malformed:
-        detail = ('Uses the reviewed NetBox Python minimum (no plugin Python declaration)' if fallback else
+    assessment = assess_python_feasibility(netbox_version, python_version, (requirements,))
+    if assessment.status in ('installed', 'alternative'):
+        detail = ('Uses the reviewed NetBox Python minimum (no plugin Python declaration)' if requirements.fallback else
+                  f'Installed Python {python_version} satisfies the combined requirements' if assessment.status == 'installed' else
                   'A Python version in the reviewed NetBox range satisfies the release/file requirements')
         return CompatibilityEvidence(source, detail, 'supports')
-    if outcomes and all(value is False for value in outcomes):
+    if assessment.status == 'disjoint':
         return CompatibilityEvidence(source, 'No common Python version in the reviewed NetBox range satisfies the release/file requirements', 'blocks')
-    return CompatibilityEvidence(source, 'Python requirements are not fully verifiable in the NetBox range', 'unknown')
+    detail = {
+        'unreviewed': 'Target NetBox Python range is not reviewed',
+        'limit': 'Python requirements exceed the evaluation limit',
+        'unknown': 'Python requirements are not fully verifiable in the NetBox range',
+    }[assessment.status]
+    return CompatibilityEvidence(source, detail, 'unknown')
 
 
 def assess_compatibility(package: str, version: str, netbox_version: str,
@@ -415,7 +493,8 @@ def assess_compatibility(package: str, version: str, netbox_version: str,
                          catalog: CompatibilityDeclaration | None = None,
                          preflight: DependencyPreflight | None = None,
                          alternatives: Sequence[str] = (),
-                         potential_python: bool = False) -> PluginCompatibility:
+                         potential_python: bool = False,
+                         files_complete: bool = True) -> PluginCompatibility:
     """Block proven technical conflicts; require strong confirmation for unknowns."""
     _validate_package(package)
     if _release_key(version) is None or not _TARGET.fullmatch(netbox_version):
@@ -483,9 +562,10 @@ def assess_compatibility(package: str, version: str, netbox_version: str,
     if not confirmed_netbox and not netbox_evidence:
         evidence.append(CompatibilityEvidence('NetBox compatibility',
                                              f'No source establishes support for NetBox {netbox_version}', 'unknown'))
-    python = _python_compatibility(requirement, published_files, netbox_version, python_version,
-                                   identity_matches=identity_matches, confirmed_netbox=confirmed_netbox,
-                                   potential=potential_python)
+    requirements = _python_requirements(requirement, published_files, netbox_version,
+                                        identity_matches=identity_matches, confirmed_netbox=confirmed_netbox,
+                                        files_complete=files_complete)
+    python = _python_compatibility(requirements, netbox_version, python_version, potential=potential_python)
     evidence.append(python)
     confirmed_python = python.status == 'supports'
     material_warning = any(item.status in ('unknown', 'warns') for item in evidence)
@@ -502,7 +582,7 @@ def assess_compatibility(package: str, version: str, netbox_version: str,
                                         else 'uncertain')
     candidates = tuple(x for x in dict.fromkeys(alternatives) if _release_key(x) is not None and x != version)
     return PluginCompatibility(package, version, netbox_version, python_version,
-                               status, tuple(evidence), candidates, preliminary)
+                               status, tuple(evidence), candidates, preliminary, requirements)
 
 
 def assess_upgrade_stages(package: str, version: str, netbox_steps: Sequence[str],
@@ -512,7 +592,8 @@ def assess_upgrade_stages(package: str, version: str, netbox_steps: Sequence[str
                           catalog: CompatibilityDeclaration | None = None,
                           preflights: Sequence[DependencyPreflight | None] | None = None,
                           alternatives: Sequence[str] = (),
-                          potential_python: bool = False) -> tuple[PluginCompatibility, ...]:
+                          potential_python: bool = False,
+                          files_complete: bool = True) -> tuple[PluginCompatibility, ...]:
     if not netbox_steps or len(netbox_steps) != len(python_versions):
         raise CompatibilityError('Specify Python runtime for every NetBox stage')
     if preflights is not None and len(preflights) != len(netbox_steps):
@@ -520,7 +601,8 @@ def assess_upgrade_stages(package: str, version: str, netbox_steps: Sequence[str
     return tuple(assess_compatibility(package, version, target, python_version, metadata,
                                      declaration=declaration, catalog=catalog,
                                      published_files=published_files, preflight=preflights[i] if preflights is not None else None,
-                                     alternatives=alternatives, potential_python=potential_python)
+                                     alternatives=alternatives, potential_python=potential_python,
+                                     files_complete=files_complete)
                  for i, (target, python_version) in enumerate(zip(netbox_steps, python_versions)))
 
 
@@ -1057,10 +1139,12 @@ def review_plugin_upgrade(package: str, netbox_steps: Sequence[str],
         raise CompatibilityError('Select a stable, numeric release version')
     release_status = 'unknown'
     release_files = None
+    file_entries = None
     if listing is not None:
         entries = project['releases']
         entry = entries.get(selected)
         if isinstance(entry, list):
+            file_entries = entry
             release_files = _published_files(entry)
             if release_files:
                 release_status = 'verified'
@@ -1083,7 +1167,8 @@ def review_plugin_upgrade(package: str, netbox_steps: Sequence[str],
                         and info.get('version') == selected)
     if identity_matches and isinstance(metadata.get('urls'), list):
         # An exact release response can resolve a stale project listing.
-        release_files = _published_files(metadata['urls'])
+        file_entries = metadata['urls']
+        release_files = _published_files(file_entries)
         if release_files:
             release_status = 'verified'
         elif all(isinstance(item, dict) for item in metadata['urls']):
@@ -1101,7 +1186,11 @@ def review_plugin_upgrade(package: str, netbox_steps: Sequence[str],
         except (CompatibilityError, OSError, URLError, TimeoutError, ValueError):
             warnings.append('Cannot verify plugin release documentation')
     alternatives = [item.version for item in listing.stable if item.version != selected] if listing else []
+    files_complete = file_entries is not None and all(
+        isinstance(item, dict) and isinstance(item.get('packagetype'), str)
+        and isinstance(item.get('yanked', False), bool) for item in file_entries)
     stages = assess_upgrade_stages(package, selected, netbox_steps, python_versions, metadata,
                                    published_files=release_files, declaration=declaration, catalog=catalog, preflights=preflights,
-                                   alternatives=alternatives, potential_python=potential_python)
+                                   alternatives=alternatives, potential_python=potential_python,
+                                   files_complete=files_complete)
     return PluginReview(package, selected, listing, stages, tuple(warnings), release_status)

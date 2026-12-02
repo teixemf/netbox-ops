@@ -19,9 +19,8 @@ NetBox 4.0 through 4.7; newer releases require additional manual review.
   linked-worktree and custom-path installations are not supported by this
   executor. The NetBox Python version must satisfy each target's requirements;
   the netbox-ops interpreter is separate. Python runtime changes are not part
-  of an upgrade plan. Preliminary plugin discovery may identify compatibility
-  with another Python version within the target NetBox range; validation still
-  requires the actual selected runtime and all active plugin constraints.
+  of an upgrade plan. Validation checks the installed NetBox interpreter
+  against all active plugin constraints at every planned stage.
 - Configured NetBox web and RQ services, local PostgreSQL, and a media directory
   matching the running installation. Both services must be active before the
   upgrade.
@@ -235,6 +234,20 @@ opens a single editable dashboard with planned changes, operations and overall
 readiness. Failed discovery stays on the progress screen with details and retry;
 partial results can continue only with an accepted current inventory and
 snapshot. Choose exact NetBox and/or plugin targets.
+
+The preliminary dashboard checks for a common Python version for the selected
+NetBox and plugin releases at each applicable stage. Intermediate stages use
+the installed plugin versions until the final pin change. The dashboard
+distinguishes a match with the installed Python, a match only with another
+Python version, a verified conflict, and incomplete evidence, including when
+the assessment reaches its evaluation limit.
+For plugin-only changes, the unchanged running combination is the baseline.
+If an alternative Python is needed, its assessment also includes unchanged
+configured plugins. A plugin's individual OK covers that release alone.
+
+The alternative version is an example that satisfies the reviewed version
+ranges. Use D for stage findings and next actions. Validate checks the selected
+targets with the installed interpreter and reviews their dependencies.
 
 A Git worktree blocker can coexist with a verified installed inventory. The
 dashboard and `upgrade inspect` show the verified NetBox, Python and configured

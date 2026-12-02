@@ -195,6 +195,84 @@ class TargetModelTests(unittest.TestCase):
         picker = self.run_request(model, 'catalogue', 'demo-plugin')
         self.assertEqual([row.target for row in picker.rows], ['1.0.0'])
 
+    def configure_python_pair(self, first, second):
+        self.context = replace(self.context, inventory=replace(
+            self.context.inventory, enabled=('demo_plugin', 'other_plugin'),
+            packages=self.context.inventory.packages + (InstalledPackage('other-plugin', '1.0.0', ('other_plugin',)),)))
+        netbox = 'netbox>=4.4,<4.7'
+        self.versions['demo-plugin'] = {'1.0.0': (netbox, published()),
+                                        '2.0.0': (netbox, published(requires_python=first))}
+        self.versions['other-plugin'] = {'1.0.0': (netbox, published(requires_python=second)),
+                                         '2.0.0': (netbox, published(requires_python=second))}
+
+    def test_disjoint_selected_plugins_keep_individual_support_and_invalidate_on_refresh(self):
+        self.configure_python_pair('==3.12.*', '==3.13.*')
+        model = self.model()
+        disjoint = self.run_request(model, 'suggest')
+        core, *plugins = disjoint.rows
+        self.assertEqual(disjoint.status, 'conflict')
+        self.assertEqual(core.assessment.python_stages[0].feasibility.status, 'disjoint')
+        self.assertTrue(all(row.assessment.status == 'supported' for row in plugins))
+        calls = self.fetcher.call_args_list[:]
+        self.assertEqual(self.run_request(model).rows, disjoint.rows)
+        self.assertEqual(self.fetcher.call_args_list, calls)
+
+        pending = model.evaluate(model.request())
+        self.versions['other-plugin']['2.0.0'] = ('netbox>=4.6', published(requires_python='>=3.12.3'))
+        refreshed = model.refreshed(self.context)
+        self.assertFalse(refreshed.accept(pending))
+        installed = self.run_request(refreshed)
+        self.assertEqual(installed.selection, disjoint.selection)
+        self.assertEqual(installed.status, 'supported')
+        self.assertEqual(installed.rows[0].assessment.python_stages[0].feasibility.status, 'installed')
+
+    def test_plugin_only_alternative_checks_other_configured_plugins_without_recertifying_baseline(self):
+        self.configure_python_pair('>=3.12.4', '<3.12.4')
+        model = self.model()
+        model.reset()
+        self.run_request(model, 'listing', 'demo-plugin')
+        model.select('demo-plugin', '2.0.0')
+        result = self.run_request(model)
+        self.assertEqual(result.status, 'conflict')
+        self.assertEqual(result.rows[0].assessment.python_stages[0].feasibility.status, 'disjoint')
+        self.assertIn(('other-plugin', '1.0.0'), [call.args for call in self.fetcher.call_args_list])
+        self.assertEqual(result.rows[2].assessment.status, 'supported')
+        model.reset()
+        self.fetcher.reset_mock()
+        baseline = self.run_request(model)
+        self.assertEqual(baseline.status, 'supported')
+        self.assertEqual(baseline.rows[0].assessment.python_stages, ())
+        self.fetcher.assert_not_called()
+
+    def test_intermediate_stage_uses_installed_pins_for_joint_python(self):
+        self.configure_python_pair('>=3.13', '>=3.13')
+        self.versions['demo-plugin']['1.0.0'] = ('netbox>=4.4', published(requires_python='<3.13'))
+        model = self.model()
+        for package in ('demo-plugin', 'other-plugin'):
+            self.run_request(model, 'listing', package)
+            model.select(package, '2.0.0')
+        with patch('netbox_ops.upgrade_targets.required_netbox_path', return_value=('4.5.0', '4.6.2')):
+            result = self.run_request(model)
+        stages = result.rows[0].assessment.python_stages
+        self.assertEqual([(item.netbox, item.feasibility.status) for item in stages],
+                         [('4.5.0', 'disjoint'), ('4.6.2', 'alternative')])
+        self.assertEqual(stages[1].feasibility.witness, '3.13.0')
+        self.assertEqual(result.status, 'conflict')
+
+    def test_malformed_eligible_file_makes_joint_evidence_unknown(self):
+        self.configure_python_pair('>=3.12', '>=3.12')
+        self.exact['other-plugin', '2.0.0'] = {
+            'info': {'name': 'other-plugin', 'version': '2.0.0', 'requires_python': '>=3.12',
+                     'requires_dist': ['netbox>=4.4,<4.7']},
+            'urls': [published(requires_python='<3.12'), None],
+        }
+        model = self.model()
+        self.run_request(model, 'listing', 'other-plugin')
+        model.select('other-plugin', '2.0.0')
+        result = self.run_request(model)
+        self.assertEqual(result.status, 'warning')
+        self.assertEqual(result.rows[0].assessment.python_stages[0].feasibility.status, 'unknown')
+
     def test_unchanged_baseline_requires_no_remote_compatibility_lookup(self):
         model = self.model()
         model.reset()
