@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import curses
+from collections import OrderedDict
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, replace
@@ -18,8 +19,8 @@ from .upgrade_diagnostics import (
 from .upgrade_discovery import LTREE_PREREQUISITE, UpgradeDiscoveryError, inspect_git_installation
 from .upgrade_plan import NetBoxPathError, NetBoxPathReason, UpgradePlanError
 from .upgrade_targets import (
-    MAX_PICKER_ROWS, TargetAssessment, TargetCatalogue, TargetModel, TargetRow, TargetSnapshot,
-    discover_target_context,
+    MAX_PICKER_ASSESSMENTS, MAX_PICKER_ROWS, TargetAssessment, TargetCatalogue, TargetModel,
+    TargetRow, TargetSnapshot, discover_target_context,
 )
 from .upgrade_ui import make_plan, summary_lines
 
@@ -31,6 +32,7 @@ _MOVE = (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_HOME, curses.KEY_END,
          curses.KEY_NPAGE, curses.KEY_PPAGE, ord('j'), ord('k'))
 _ACTIONS = ('suggest', 'reset', 'validate', 'refresh', 'execute')
 _STYLES = {'supported': 'success', 'warning': 'warning', 'conflict': 'failure', 'unchecked': 'muted'}
+_MAX_PICKER_CONTINUATIONS = 3
 
 
 def _calculate_validation(context, operation, target, pins):
@@ -1167,6 +1169,8 @@ class UpgradeDashboard:
             notes.append(f'{row.current} ({t("ut_note_installed")})')
         if row.assessment.availability == 'unavailable':
             notes.append(t('ut_unavailable'))
+        if assessment_note := self._picker_assessment_note(row):
+            notes.append(assessment_note)
         reasons = sorted((item for item in row.assessment.evidence
                           if item.status in ('blocks', 'warns', 'unknown')),
                          key=lambda item: {'blocks': 0, 'warns': 1, 'unknown': 2}[item.status])
@@ -1181,6 +1185,13 @@ class UpgradeDashboard:
             if match:
                 notes.append(t('ut_note_' + name))
         return ' | '.join(notes)
+
+    def _picker_assessment_note(self, row):
+        if row.retryable:
+            return self.t('ut_picker_retry' if row.assessment.pending else 'ut_picker_lookup_retry')
+        if row.assessment.pending:
+            return self.t('ut_picker_pending')
+        return ''
 
     def _draw_picker(self, title, rows, cursor, scroll, latest, suggested, selected,
                      busy, warnings, *, leaving=False):
@@ -1227,7 +1238,8 @@ class UpgradeDashboard:
             notes = self._picker_notes(row, latest, suggested, selected)
             menu._put(y, 5 + version_width + status_width, _clip(notes, notes_width))
         note = t('ut_picker_returning') if leaving else t('ut_checking') if busy else (
-            t('ut_picker_discovery_warning') if warnings else t('ut_details_key'))
+            self._picker_assessment_note(rows[cursor]) or
+            t('ut_picker_discovery_warning' if warnings else 'ut_picker_details'))
         menu._put(count_y, 3, _clip(f'{cursor + 1}/{len(rows)} | {note}', width), 'muted')
         if detail:
             menu._put(count_y + 1, 3, t('ut_component_details'), 'section')
@@ -1238,7 +1250,7 @@ class UpgradeDashboard:
         return frame, scroll, visible
 
     def _picker(self, component, pool=None):
-        """One continuous catalogue; only the selected batch is evaluated lazily."""
+        """Assess the focused window lazily, then continue its pending focus alone."""
         menu, t = self.menu, self.t
         own_pool = pool is None
         if own_pool:
@@ -1248,22 +1260,44 @@ class UpgradeDashboard:
         suggested = (self.suggested.netbox if component is None else dict(self.suggested.plugins).get(component)
                      ) if self.suggested else None
         rows = [TargetRow(component, current, current, TargetAssessment('unchecked', 'installed'))]
+        unassessed = tuple(rows)
+        positions = {current: 0}
+        retained = OrderedDict()
         title = t('ut_picker', component=self._name(component))
         cursor = scroll = 0
         latest = None
         warnings = ()
-        attempted = set()
         cancel = Event()
         future = None
         request = None
         choice = None
         listing = True
         restore_version = None
+        refresh_version = None
 
-        def submit(action, offset=0):
-            nonlocal request, future
-            request = self.model.request(action, component, offset=offset)
+        def submit(action, offset=0, limit=MAX_PICKER_ROWS):
+            nonlocal request, future, cancel
+            focus = rows[cursor].target if action == 'catalogue' else None
+            skip = tuple(row.target for i, row in enumerate(rows[offset:offset + limit], offset)
+                         if i in retained and i != cursor)
+            cancel = Event()
+            request = self.model.request(action, component, offset=offset, limit=limit, focus=focus,
+                                         skip=skip)
             future = pool.submit(copy_context().run, self.model.evaluate, request, cancelled=cancel.is_set)
+
+        def retain(row, *, continuations=0):
+            index = positions.get(row.target)
+            if index is None:
+                return
+            previous = rows[index]
+            if index in retained and not previous.assessment.pending and row.assessment.pending:
+                return
+            rows[index] = row
+            retained[index] = continuations
+            retained.move_to_end(index)
+            if len(retained) > MAX_PICKER_ASSESSMENTS:
+                evicted, _ = retained.popitem(last=False)
+                rows[evicted] = unassessed[evicted]
 
         try:
             submit('listing')
@@ -1271,45 +1305,61 @@ class UpgradeDashboard:
                 if future is not None and future.done():
                     finished, future = future, None
                     try:
+                        if refresh_version is not None:
+                            continue
                         result = finished.result()
                         if not isinstance(result, TargetCatalogue) or not self.model.accept(result):
                             return None
                         warnings = tuple(dict.fromkeys((*warnings, *result.warnings)))
                         if request.action in ('listing', 'relist'):
                             rows = list(result.rows) or rows
+                            unassessed = tuple(rows)
+                            positions = {row.target: i for i, row in enumerate(rows)}
+                            retained.clear()
                             latest = result.latest
                             listing = False
-                            cursor = next((i for i, row in enumerate(rows) if row.target == restore_version), 0)
+                            cursor = positions.get(restore_version, 0)
                             restore_version = None
+                            if result.listing_failed:
+                                retain(replace(rows[0], retryable=True))
                             if choice is not None:
-                                cursor = next((i for i, row in enumerate(rows) if row.target == choice), cursor)
+                                cursor = positions.get(choice, cursor)
                         else:
-                            # The catalogue can shrink after a failed release lookup.
-                            # Merge by exact version, never by an assumed row index.
-                            assessed = {row.target: row for row in result.rows}
-                            rows = [assessed.get(row.target, row) for row in rows]
-                            attempted.add(request.offset)
+                            for row in result.rows:
+                                continuations = 0
+                                if request.limit == 1 and row.assessment.pending:
+                                    continuations = retained.get(positions.get(row.target), 0) + 1
+                                    if not row.progressed or continuations >= _MAX_PICKER_CONTINUATIONS:
+                                        row = replace(row, retryable=True)
+                                retain(row, continuations=continuations)
+                            if not any(row.target == request.focus for row in result.rows):
+                                retain(replace(rows[positions[request.focus]], retryable=True))
                     except Exception:
                         warnings = (*warnings, t('upgrade_discovery_error'))
                         if listing:
-                            rows = [TargetRow(component, current, current, TargetAssessment('unchecked', 'installed'))]
-                            cursor = scroll = 0
-                            latest = None
                             listing = False
-                        else:
-                            attempted.add(request.offset)
+                        index = positions.get(request.focus, cursor)
+                        retain(replace(rows[index], retryable=True))
+                if future is None and refresh_version is not None:
+                    restore_version, refresh_version = refresh_version, None
+                    listing = True
+                    warnings = ()
+                    submit('relist')
                 if future is None and not listing:
-                    batch = cursor // MAX_PICKER_ROWS * MAX_PICKER_ROWS
-                    if batch not in attempted:
-                        submit('catalogue', batch)
+                    row = rows[cursor]
+                    if cursor in retained:
+                        retained.move_to_end(cursor)
+                    if cursor not in retained:
+                        submit('catalogue', cursor // MAX_PICKER_ROWS * MAX_PICKER_ROWS)
                     elif choice is not None:
-                        row = rows[cursor]
                         if row.target == choice and row.assessment.availability != 'unavailable':
                             return choice
                         choice = None
                         if row.assessment.availability == 'unavailable':
                             menu.stdscr.timeout(-1)
                             menu._show_lines(title, [(t('ut_unavailable'), 'warning')], allow_quit=True)
+                    elif row.assessment.pending and not row.retryable:
+                        submit('catalogue', cursor, limit=1)
                 menu.stdscr.timeout(150 if future is not None else -1)
                 frame, scroll, visible = self._draw_picker(title, rows, cursor, scroll, latest,
                                                           suggested, selected, future is not None, warnings)
@@ -1320,25 +1370,31 @@ class UpgradeDashboard:
                 if not frame or key == -1:
                     continue
                 if key in _ENTER:
+                    if refresh_version is not None or (listing and request.action == 'relist'):
+                        continue
                     if rows[cursor].assessment.availability == 'unavailable':
                         menu.stdscr.timeout(-1)
                         menu._show_lines(title, [(t('ut_unavailable'), 'warning')], allow_quit=True)
                     else:
                         choice = rows[cursor].target
                 elif key in (ord('d'), ord('D')):
+                    if refresh_version is not None or (listing and request.action == 'relist'):
+                        continue
                     menu.stdscr.timeout(-1)
-                    menu._show_lines(title, [*self._component_lines(rows[cursor]),
+                    row = rows[cursor]
+                    note = self._picker_assessment_note(row)
+                    menu._show_lines(title, [*self._component_lines(row),
+                                            *([(note, 'warning')] if note else []),
                                             *((line, 'warning') for line in warnings)], allow_quit=True)
-                elif key == curses.KEY_F5 and future is None:
-                    attempted.clear()
-                    warnings = ()
+                elif key == curses.KEY_F5 and not listing:
+                    self._invalidate_plan()
+                    self.snapshot = self.suggested = suggested = None
                     choice = None
                     # Refresh release metadata and retry evidence in this inventory session.
-                    listing = True
-                    restore_version = rows[cursor].target
-                    rows = [TargetRow(component, current, current, TargetAssessment('unchecked', 'installed'))]
-                    cursor = scroll = 0
-                    submit('relist')
+                    refresh_version = rows[cursor].target
+                    rows = list(unassessed)
+                    retained.clear()
+                    cancel.set()
                 elif key in _MOVE:
                     choice = None
                     if key == curses.KEY_NPAGE:
@@ -1347,8 +1403,14 @@ class UpgradeDashboard:
                         cursor = max(0, cursor - visible)
                     else:
                         cursor = move_selection(cursor, key, len(rows))
+                    if refresh_version is not None:
+                        refresh_version = rows[cursor].target
+                    elif listing and request.action == 'relist':
+                        restore_version = rows[cursor].target
         finally:
             cancel.set()
+            if request is not None:
+                self.model.discard(request)
             if future is not None:
                 # This model's caches have one owner. Do not return to a caller
                 # that could mutate/evaluate them while a lookup is still running.
@@ -1465,6 +1527,7 @@ class UpgradeDashboard:
                         if not self._inventory_valid or self.model is None:
                             continue
                         component = self._rows()[self.cursor].component
+                        selection = self.model.selection
                         version = self._picker(component, pool)
                         if version is not None:
                             try:
@@ -1472,6 +1535,7 @@ class UpgradeDashboard:
                             except UpgradePlanError as exc:
                                 menu._show_lines(self.title, [(safe_text(exc), 'failure')])
                                 continue
+                        if selection != self.model.selection or self.snapshot is None:
                             self.suggested = None
                             self._start(pool, 'assess')
                     else:

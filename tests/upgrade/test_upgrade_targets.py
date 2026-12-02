@@ -13,7 +13,7 @@ from netbox_ops.upgrade_discovery import GitNetBoxInstallation
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_plan import NetBoxPathReason, UpgradePlanError
 from netbox_ops.upgrade_targets import (
-    MAX_PICKER_ROWS, TargetModel, TargetSelection, discover_target_context,
+    MAX_PICKER_ASSESSMENTS, MAX_PICKER_ROWS, TargetModel, TargetSelection, discover_target_context,
 )
 from netbox_ops.upgrade_ui import UpgradeContext
 
@@ -451,6 +451,89 @@ class TargetModelTests(unittest.TestCase):
                             fetcher=self.fetcher, docs_fetcher=self.docs)
         result = self.run_request(model, 'suggest')
         self.assertEqual(result.rows[0].assessment.status, 'conflict')
+
+    def test_core_picker_resumes_focused_row_with_shared_stage_evidence(self):
+        model = self.model(max_remote_lookups=2)
+        first = self.run_request(model, 'catalogue', focus='4.4.0')
+        self.assertEqual([row.assessment.pending for row in first.rows], [False, True, True])
+        self.assertEqual(self.fetcher.call_count, 2)
+        self.docs.assert_not_called()
+        resumed = self.run_request(model, 'catalogue', offset=2, limit=1, focus='4.5.0')
+        row, = resumed.rows
+        self.assertEqual(row.target, '4.5.0')
+        self.assertFalse(row.assessment.pending)
+        self.assertEqual(row.assessment.python_stages[0].netbox, row.target)
+        self.assertTrue(row.assessment.prerequisites)
+        self.assertEqual(self.fetcher.call_count, 2)
+        self.assertEqual(self.docs.call_count, 1)
+
+    def test_plugin_picker_does_not_replay_completed_rows_after_metadata_eviction(self):
+        model = self.model(max_remote_lookups=2)
+        model.reset()
+        package = 'demo-plugin'
+        versions = [f'{major}.1.0' for major in range(MAX_PICKER_ASSESSMENTS + 5, 1, -1)]
+        self.versions[package] = {'1.0.0': self.versions[package]['1.0.0'],
+                                  **{version: ('', published()) for version in versions}}
+        self.run_request(model, 'listing', package)
+
+        def assess(index):
+            before = self.fetcher.call_count + 2 * self.docs.call_count
+            result = self.run_request(model, 'catalogue', package, offset=index + 1,
+                                      limit=1, focus=versions[index])
+            self.assertLessEqual(self.fetcher.call_count + 2 * self.docs.call_count - before, 2)
+            return result.rows[0]
+
+        for index in range(len(versions)):
+            self.assertTrue(assess(index).assessment.pending)
+            row = assess(index)
+            self.assertFalse(row.assessment.pending)
+            self.assertFalse(row.retryable)
+            self.assertEqual(row.assessment.status, 'warning')  # completed unknown
+        self.assertEqual(len(model._picker_assessments), MAX_PICKER_ASSESSMENTS)
+        self.assertEqual(self.fetcher.call_count, len(versions) + 1)
+        self.assertEqual(self.docs.call_count, len(versions))
+        # This version has fallen out of the raw, docs and plugin assessment LRUs.
+        model._assessments.clear()
+        index = 5
+        self.assertFalse(assess(index).assessment.pending)
+        self.assertEqual(self.fetcher.call_count, len(versions) + 1)
+        self.assertEqual(self.docs.call_count, len(versions))
+        # The older completed row was evicted and is assessed lazily again.
+        self.assertTrue(assess(0).assessment.pending)
+        self.assertFalse(assess(0).assessment.pending)
+        self.assertEqual(self.fetcher.call_count, len(versions) + 2)
+        self.assertEqual(self.docs.call_count, len(versions) + 1)
+
+    def test_plugin_picker_prioritizes_focus_and_relist_rejects_stale_findings(self):
+        model = self.model(max_remote_lookups=2)
+        model.reset()
+        package = 'demo-plugin'
+        self.run_request(model, 'listing', package)
+        first = self.run_request(model, 'catalogue', package, focus='2.0.0')
+        self.assertTrue(first.partial)
+        self.assertEqual([r.target for r in first.rows], ['1.0.0', '3.0.0', '2.0.0'])
+        self.assertEqual([call.args for call in self.fetcher.call_args_list],
+                         [(package,), (package, '2.0.0'), (package, '3.0.0')])
+        request = model.request('catalogue', package, offset=2, limit=1, focus='2.0.0')
+        stale = model.evaluate(request)
+        self.assertFalse(stale.rows[0].assessment.pending)
+        self.exact[package, '2.0.0'] = TimeoutError('private upstream details')
+        self.run_request(model, 'relist', package)
+        self.assertFalse(model.accept(stale))
+        failed, = self.run_request(model, 'catalogue', package, offset=2, limit=1).rows
+        self.assertFalse(failed.assessment.pending)
+        self.assertTrue(failed.retryable)
+        self.assertNotIn('private upstream details', str(failed))
+        self.exact[package, '2.0.0'] = {
+            'info': {'name': package, 'version': '2.0.0'}, 'urls': [published(yanked=True)],
+        }
+        self.run_request(model, 'relist', package)
+        absent, = self.run_request(model, 'catalogue', package, offset=2, limit=1).rows
+        self.assertEqual(absent.assessment.availability, 'unavailable')
+        self.assertFalse(absent.assessment.pending)
+        self.assertFalse(absent.retryable)
+        with self.assertRaises(UpgradePlanError):
+            model.select(package, absent.target)
 
     def test_stale_results_rejected_after_edit_request_or_refresh(self):
         model = self.model()

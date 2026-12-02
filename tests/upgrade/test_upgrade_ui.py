@@ -886,6 +886,187 @@ class UpgradeTuiTests(InterfaceFixture):
         self.assertTrue(notes.startswith('Python: requires >=3.14'))
         self.assertIn(dashboard.t('ut_note_latest'), notes)
 
+    def test_pickers_continue_same_window_and_confirm_the_focused_version(self):
+        from concurrent.futures import Future
+        from netbox_ops.upgrade_targets import TargetModel
+
+        for component, version in ((None, '4.4.1'), ('example-plugin', '2.0.0')):
+            with self.subTest(component=component):
+                dashboard, menu = self._dashboard([-1, curses.KEY_END, -1, 10])
+                template = dashboard.model
+                fetch = Mock(wraps=template._fetcher)
+                docs = Mock(return_value=None)
+                model = dashboard.model = TargetModel(self.context, fetcher=fetch, docs_fetcher=docs,
+                                                      max_remote_lookups=2)
+                model.reset()
+                requests = []
+
+                def submit(fn, evaluate, request, **kwargs):
+                    requests.append(request)
+                    result = Future()
+                    result.set_result(fn(evaluate, request, **kwargs))
+                    return result
+
+                self.assertEqual(dashboard._picker(component, Mock(submit=submit)), version)
+                self.assertEqual([r.action for r in requests], ['listing', 'catalogue', 'catalogue'])
+                self.assertEqual((requests[-1].focus, requests[-1].limit), (version, 1))
+                self.assertEqual(fetch.call_count, 2)
+                self.assertEqual(docs.call_count, 1)
+                self.assertTrue(any(menu.t('ut_picker_pending') in text for _, _, text, _ in menu.stdscr.writes))
+                menu.stdscr.keys = iter([-1, curses.KEY_END, 10])
+                self.assertEqual(dashboard._picker(component, Mock(submit=submit)), version)
+                self.assertEqual(fetch.call_count, 2)
+                self.assertEqual(docs.call_count, 1)
+
+    def test_picker_stops_no_progress_and_f5_resumes_same_focus(self):
+        from concurrent.futures import Future
+        from netbox_ops.upgrade_targets import TargetAssessment, TargetRow
+
+        keys = [-1, curses.KEY_END, -1, -1, curses.KEY_F5, -1, -1, -1, 10]
+        dashboard, menu = self._dashboard(keys, (16, 50), 'pt')
+        model = dashboard.model
+        evaluate_row = model._picker_row
+        calls = []
+        requests = []
+        retried = False
+
+        def assess(name, current, version, selection, budget):
+            if version == '4.4.1':
+                calls.append(version)
+                if not retried:
+                    return TargetRow(name, current, version,
+                                     TargetAssessment('unchecked', 'verified', pending=True))
+            return evaluate_row(name, current, version, selection, budget)
+
+        def submit(fn, evaluate, request, **kwargs):
+            nonlocal retried
+            requests.append((request.action, request.focus, request.limit))
+            retried |= request.action == 'relist'
+            result = Future()
+            result.set_result(fn(evaluate, request, **kwargs))
+            return result
+
+        dashboard.plan = self.build()
+        dashboard.plan_selection = model.selection
+        with patch.object(model, '_picker_row', side_effect=assess):
+            self.assertEqual(dashboard._picker(None, Mock(submit=submit)), '4.4.1')
+        self.assertEqual(calls, ['4.4.1'] * 3)
+        self.assertEqual([action for action, _, _ in requests],
+                         ['listing', 'catalogue', 'catalogue', 'relist', 'catalogue'])
+        self.assertEqual(requests[-1][1], '4.4.1')
+        self.assertTrue(any(menu.t('ut_picker_retry') in text for _, _, text, _ in menu.stdscr.writes))
+        self.assertIsNone(dashboard.plan)
+
+    def test_picker_caps_progressing_continuations_for_one_candidate(self):
+        from concurrent.futures import Future
+        from netbox_ops.upgrade_targets import TargetAssessment, TargetRow
+
+        dashboard, menu = self._dashboard([-1, curses.KEY_END, -1, -1, -1, -1, 10])
+        model = dashboard.model
+        evaluate_row = model._picker_row
+        requests = []
+
+        def assess(name, current, version, selection, budget):
+            if version == '4.4.1':
+                return TargetRow(name, current, version, TargetAssessment(
+                    'unchecked', 'verified', pending=True), progressed=True)
+            return evaluate_row(name, current, version, selection, budget)
+
+        def submit(fn, evaluate, request, **kwargs):
+            requests.append(request)
+            result = Future()
+            result.set_result(fn(evaluate, request, **kwargs))
+            return result
+
+        with patch.object(model, '_picker_row', side_effect=assess):
+            self.assertEqual(dashboard._picker(None, Mock(submit=submit)), '4.4.1')
+        self.assertEqual([request.focus for request in requests[2:]], ['4.4.1'] * 3)
+        self.assertTrue(any(menu.t('ut_picker_retry') in text for _, _, text, _ in menu.stdscr.writes))
+
+    def test_picker_escape_waits_for_worker_and_rejects_late_result(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        dashboard, menu = self._dashboard()
+        model = dashboard.model
+        entered = Event()
+        observed = []
+        evaluate = model.evaluate
+
+        def worker(request, *, cancelled):
+            result = evaluate(request)
+            if request.action == 'catalogue':
+                entered.set()
+                self.assertTrue(finish.wait(5))
+                observed.append((cancelled(), result))
+            return result
+
+        finish = Event()
+
+        def read_key():
+            return 27 if entered.wait(0.01) else -1
+
+        def draw(*args, **kwargs):
+            if kwargs.get('leaving'):
+                finish.set()
+            return original_draw(*args, **kwargs)
+
+        original_draw = dashboard._draw_picker
+        with (ThreadPoolExecutor(max_workers=1) as pool,
+              patch.object(model, 'evaluate', side_effect=worker),
+              patch.object(menu.stdscr, 'getch', side_effect=read_key),
+              patch.object(dashboard, '_draw_picker', side_effect=draw)):
+            self.assertIsNone(dashboard._picker(None, pool))
+        [(cancelled, result)] = observed
+        self.assertTrue(cancelled)
+        self.assertFalse(model.accept(result))
+        self.assertEqual(menu.stdscr.wait_ms, -1)
+
+    def test_picker_refresh_discards_in_flight_choice_for_removed_release(self):
+        from concurrent.futures import Future
+
+        dashboard, menu = self._dashboard()
+        model = dashboard.model
+        fetch = model._fetcher
+        removed = False
+        old_future = Future()
+        stale = None
+
+        def fetch_listing(name, version=None):
+            data = fetch(name, version)
+            if removed and version is None:
+                del data['releases']['2.0.0']
+            return data
+
+        def submit(fn, evaluate, request, **kwargs):
+            nonlocal stale, removed
+            if request.action == 'relist':
+                removed = True
+            result = fn(evaluate, request, **kwargs)
+            if request.action == 'catalogue' and not removed:
+                stale = result
+                return old_future
+            finished = Future()
+            finished.set_result(result)
+            return finished
+
+        def keys():
+            yield -1
+            yield curses.KEY_END
+            yield 10  # Request the old version while its catalogue is in flight.
+            yield curses.KEY_F5
+            old_future.set_result(stale)
+            yield 10  # Enter while refresh is pending cannot confirm a stale version.
+            yield -1
+            yield 27
+
+        menu.stdscr.keys = keys()
+        with patch.object(model, '_fetcher', side_effect=fetch_listing):
+            self.assertIsNone(dashboard._picker('example-plugin', Mock(submit=submit)))
+        self.assertTrue(removed)
+        self.assertFalse(model.accept(stale))
+        self.assertTrue(any('1/1' in text for _, _, text, _ in menu.stdscr.writes))
+
     def test_dashboard_picker_cancel_and_confirm_preserve_other_targets(self):
         for picker_keys, expected in (([27], '4.4.2'), ([curses.KEY_DOWN, curses.KEY_DOWN, 10], '4.4.1'), ([10], '4.4.0')):
             with self.subTest(expected=expected):

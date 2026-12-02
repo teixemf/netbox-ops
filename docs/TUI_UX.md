@@ -92,10 +92,13 @@ The version picker opens with Keep installed version first, followed by all
 eligible discovered releases in descending order. It uses the available screen
 height and continuous navigation; Page Up/Down moves by the visible viewport.
 Listing and preliminary compatibility assessment run separately in one
-read-only worker. The selected batch is assessed using existing bounded
-requests, without replacing the picker or blocking navigation. Unassessed rows
-stay explicitly unchecked. Only the version cell highlights focus; status
-colours remain semantic and notes prioritize actual blocking/warning evidence.
+read-only worker. The focused version gets priority within its batch. A pending
+focused row gets its own bounded continuation requests while lookups make
+progress, up to three requests. If assessment remains incomplete or a lookup
+failed, the picker offers F5 to retry. Recent completed
+findings are reused for the same target context. Navigation remains available
+while checking. Only the version cell highlights focus, and status colours
+retain their meaning. Notes show the available compatibility evidence.
 The installed plugin is assessed against the selected NetBox target too.
 Plugin evidence includes conventional exact-tag compatibility tables and,
 where publisher repository/package/module identity and a literal exported
