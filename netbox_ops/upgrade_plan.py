@@ -18,6 +18,7 @@ from .plugin_compatibility import (
     CompatibilityError, DependencyPreflight, PluginCompatibility, PluginReview,
     review_plugin_upgrade,
 )
+from .plugin_upgrade_paths import PathAdvisory
 from .plugin_inventory import (
     PluginInventory, configured_plugin_packages, normalize_name, resolve_plugin_package,
 )
@@ -144,6 +145,8 @@ class UpgradePlan:
     requires_strong_confirmation: bool
     fingerprint: str
     dependency_reviews: tuple[StageDependencyReview, ...] = ()
+    # Documentary snapshot is display-only and excluded from execution identity.
+    plugin_paths: tuple[PathAdvisory, ...] = ()
 
     @property
     def can_execute(self) -> bool:

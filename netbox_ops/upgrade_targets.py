@@ -20,6 +20,7 @@ from .plugin_compatibility import (
     _published_files, _release_key, assess_python_feasibility, discover_stable_releases, fetch_pypi_json,
     fetch_release_declaration, review_plugin_upgrade,
 )
+from .plugin_upgrade_paths import PathAdvisory, PluginPathReview
 from .upgrade_diagnostics import ReleaseCatalogueError
 from .upgrade_discovery import LTREE_PREREQUISITE, Prerequisite, check_prerequisites
 from .upgrade_execution import UpgradeExecutionError
@@ -117,6 +118,7 @@ class TargetRow:
     assessment: TargetAssessment
     retryable: bool = False
     progressed: bool = False
+    plugin_path: PathAdvisory | None = None
 
 
 @dataclass(frozen=True)
@@ -221,7 +223,8 @@ class TargetModel:
                  docs_fetcher: Callable = partial(fetch_release_declaration, preliminary=True),
                  max_remote_lookups: int = MAX_REMOTE_LOOKUPS,
                  previous: TargetSelection | None = None,
-                 ltree_probe: Callable = probe_ltree, runtime_changed: bool = False):
+                 ltree_probe: Callable = probe_ltree, runtime_changed: bool = False,
+                 path_opener=None):
         if not 2 <= max_remote_lookups <= MAX_REMOTE_LOOKUPS:
             raise ValueError('Invalid metadata lookup budget')
         self.context = context
@@ -254,6 +257,8 @@ class TargetModel:
                 self._refresh_warnings.append(UpgradeMessage('Previously selected plugins are no longer eligible', 'previous_ineligible'))
             self.selection = TargetSelection(target, tuple(plugins))
         self._fetcher, self._docs_fetcher = fetcher, docs_fetcher
+        self._path_opener = path_opener
+        self._path_review = PluginPathReview(context.inventory, opener=path_opener)
         self._ltree_probe = ltree_probe
         self._ltree_evidence: LtreeEvidence | None = None
         self._limit = max_remote_lookups
@@ -271,7 +276,7 @@ class TargetModel:
     def refreshed(self, context: UpgradeContext) -> TargetModel:
         return TargetModel(context, fetcher=self._fetcher, docs_fetcher=self._docs_fetcher,
                            max_remote_lookups=self._limit, previous=self.selection,
-                           ltree_probe=self._ltree_probe,
+                           ltree_probe=self._ltree_probe, path_opener=self._path_opener,
                            runtime_changed=(self.runtime_changed or
                                             context.installation.version != self.context.installation.version
                                             or context.installation.python_version != self.context.installation.python_version
@@ -626,6 +631,12 @@ class TargetModel:
                            self._netbox(selection, plugins, budget))
         return (netbox, *plugins)
 
+    def review_paths(self, selection, *, cancelled=None):
+        return self._path_review.assess(
+            self.installed.netbox, selection.netbox, self.context.installation.python_version,
+            dict(self.installed.plugins), selection.plugins, cancelled=cancelled, metadata=self._releases,
+        )
+
     def _suggest(self, selection, budget):
         proposed = dict(selection.plugins)
         notes = []
@@ -738,6 +749,10 @@ class TargetModel:
         failures_before = budget.failed_attempts
         diagnostics_before = len(budget.diagnostics)
         rows = self._rows(selection, budget)
+        paths = {item.transition.package: item for item in self.review_paths(selection, cancelled=cancelled)}
+        if paths:
+            rows = tuple(replace(row, plugin_path=paths[row.component]) if row.component in paths else row
+                         for row in rows)
         pending = any(row.assessment.pending for row in rows)
         partial = partial or pending
         if progress is not None:

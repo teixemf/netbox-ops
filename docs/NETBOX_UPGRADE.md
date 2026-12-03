@@ -371,3 +371,48 @@ once the workflow exists on the default branch.
 Never run the guest fixture on an ordinary host. The script requires the
 explicit CI marker and QEMU/KVM virtualization, and the host harness checks
 the unchanged baseline hash.
+
+### Documentary plugin upgrade paths
+
+Target compatibility and upgrade-path evidence answer different questions.
+A compatible target can still have a documented sequencing requirement or a
+known transition problem. The Upgrade NetBox dashboard shows the path status
+in the component details. **D** shows the paths for all affected plugins and
+**E** exposes full evidence. Validation review and the CLI preview display the
+same findings for the exact versions under review. Use CLI `--details` for the
+observed Python, configured plugin modules and the list of notes inspected.
+Dashboard **F5** refreshes both the observations and the documentary review.
+A neutral unchanged selection needs no documentary requests. A reviewed rule
+can apply to an unchanged plugin when the NetBox version changes.
+
+The reviewed catalogue covers specific IP Fabric, NetBox DNS and NetBox ACLs
+transitions. Each entry identifies its upstream source and review date.
+“Required ordering” means the publisher explicitly calls for that sequence in
+the stated release range. Treat the direct transition as unendorsed and review
+compatible version choices and separate operations before revalidating each
+selection. A recommendation has weaker force. Check the stated conditions
+before applying any conditional guidance. A known risk describes the affected
+release. This view does not construct an executable sequence or change the
+existing plan, fingerprint or approval rules.
+
+The general review accepts exact installed and target PyPI release metadata
+that identify the same supported publisher GitHub repository. It inspects
+relevant published release notes within the first eight GitHub release
+records and checks the exact target tag when it is absent from that page. It
+reports exact release references and uses the text only to flag
+notes for review. It does not interpret text matches as requirements, inspect
+mutable default-branch files, or run upstream commands. Other repository
+layouts and older notes may be outside the review. An unavailable source,
+conflicting identity or incomplete response is reported explicitly. “No
+signal” describes only the notes examined and gives no assurance of a
+successful migration.
+
+A review makes at most six HTTPS requests across all affected packages and
+reads up to 96 KiB per response and 384 KiB per review (plus one byte for
+oversize detection). It uses a nine-second shared deadline checked between
+reads and a socket timeout of at most three seconds for each request. An
+in-flight I/O may finish after a cancellation or deadline. Redirects are
+rejected. There are no automatic network retries. At most 24 successful or
+partially inspected transitions are cached per inventory for five minutes.
+Failed retrievals are eligible for a later review, and F5 clears the cache.
+The dashboard does not request path evidence for each picker candidate.
