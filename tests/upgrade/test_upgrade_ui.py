@@ -56,6 +56,8 @@ class InterfaceFixture(unittest.TestCase):
         self.t = Translator('en')
         self.blocker = GitWorktreeBlocker('untracked', 1, ('"netbox/netbox/configuration.py.bak"',))
         self.enterContext(patch('netbox_ops.upgrade_ui.review_plan_dependencies', side_effect=lambda plan, cfg: plan))
+        self.enterContext(patch('netbox_ops.plugin_upgrade_paths.build_opener',
+                                return_value=SimpleNamespace(open=Mock(side_effect=OSError('offline fixture')))))
 
     def reviewer(self, package, stages, python_versions, *, version, preflights):
         version = version or '2.0.0'
@@ -407,6 +409,19 @@ class UpgradeCliTests(InterfaceFixture):
         self.assertIn(plan.fingerprint, output)
         self.assertIn('4.4.0 -> 4.4.2', output)
         execute.assert_not_called()
+
+    def test_path_advisory_in_cli_preview_preserves_execution_identity(self):
+        plan = self.build('plugins', None, {'example-plugin': '2.0.0'})
+        for lang in LANGUAGES:
+            with self.subTest(language=lang):
+                self.t = Translator(lang)
+                result, output, execute = self.invoke(
+                    ['plugins', '--plugin', 'example-plugin==2.0.0', '--details'], plan)
+                self.assertEqual(result, 0)
+                self.assertIn(plan.fingerprint, output)
+                self.assertIn(self.t('plugin_path_kind_unknown'), output)
+                self.assertIn(self.t('plugin_path_limit_unavailable'), output)
+                execute.assert_not_called()
 
     def test_execute_requires_exact_fingerprint_and_url(self):
         plan = self.build()

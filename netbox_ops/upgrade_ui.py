@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 from .config import Configuration
@@ -30,6 +30,7 @@ from .upgrade_health import _validate_url
 from .upgrade_orchestration import (
     execute_combined_upgrade, execute_netbox_upgrade, execute_plugin_upgrade,
 )
+from .plugin_upgrade_paths import PluginPathReview, path_lines
 from .upgrade_plan import NetBoxPathError, UpgradePlan, _configured_packages, build_upgrade_plan
 from .upgrade_preflight import review_plan_dependencies
 
@@ -240,6 +241,18 @@ def make_plan(context: UpgradeContext, operation: str, target: str | None,
     return review_plan_dependencies(plan, context.cfg)
 
 
+def review_plan_paths(plan: UpgradePlan) -> UpgradePlan:
+    """Attach documentary evidence for display, outside the locked planner."""
+    inventory = plan.source.inventory
+    current = dict(_configured_packages(inventory))
+    selected = tuple((item.package, item.proposed_version if item.selected else item.installed_version)
+                     for item in plan.plugins if item.enabled)
+    review = PluginPathReview(inventory)
+    paths = review.assess(plan.current_netbox, plan.target_netbox, plan.source.installation.python_version,
+                          current, selected, target_python=dict(plan.source.python_by_stage).get(plan.target_netbox))
+    return replace(plan, plugin_paths=paths) if paths else plan
+
+
 def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False, localized: bool = False) -> list[str]:
     def present(message):
         return render_upgrade_message(message, t) if localized else message
@@ -253,6 +266,8 @@ def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False, lo
             lines.append(f'{plugin.package}: {plugin.installed_version} -> {plugin.proposed_version or "?"}')
         elif details:
             lines.append(f'{plugin.package}: {plugin.installed_version} ({t("upgrade_unchanged")})')
+    for advisory in plan.plugin_paths:
+        lines.extend(path_lines(advisory, t, details=details))
     for index, stage in enumerate(plan.stages, 1):
         lines.append(t('upgrade_stage', index=index, total=len(plan.stages),
                        version=stage.netbox_version))
@@ -369,7 +384,7 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
                   args.netbox_version if args.action == 'stack' else None)
         if args.action != 'plugins' and target is None:
             target = context.targets[0] if context.targets else None
-        plan = make_plan(context, args.action, target, selected)
+        plan = review_plan_paths(make_plan(context, args.action, target, selected))
         for line in summary_lines(plan, t, details=args.details):
             print(line)
         if not args.execute:

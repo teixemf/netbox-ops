@@ -23,6 +23,7 @@ from .upgrade_targets import (
     MAX_PICKER_ASSESSMENTS, MAX_PICKER_ROWS, TargetAssessment, TargetCatalogue, TargetModel,
     TargetRow, TargetSnapshot, discover_target_context,
 )
+from .plugin_upgrade_paths import path_heading, path_lines
 from .upgrade_ui import make_plan, summary_lines
 
 if TYPE_CHECKING:
@@ -44,6 +45,17 @@ def _calculate_validation(context, operation, target, pins):
         return exc
     except Exception:
         return None
+
+
+def _validate_with_paths(model, snapshot, selection, operation, target, pins, cancelled):
+    plan = _calculate_validation(model.context, operation, target, pins)
+    if plan is None or isinstance(plan, Exception):
+        return plan
+    if snapshot is not None and snapshot.selection == selection:
+        paths = tuple(row.plugin_path for row in snapshot.rows if row.plugin_path is not None)
+    else:
+        paths = model.review_paths(selection, cancelled=cancelled)
+    return replace(plan, plugin_paths=paths) if paths else plan
 
 
 def _clip(value, width):
@@ -498,6 +510,7 @@ class UpgradeDashboard:
                 (f'{self.t("ut_col_current")}: {row.current}', 'muted'),
                 (f'{self.t("ut_col_target")}: {row.target}', 'muted'),
                 (self._status(row.assessment), _STYLES[row.assessment.status]),
+                *([(path_heading(row.plugin_path, self.t), 'warning')] if row.plugin_path else []),
                 *(self._python_stage_line(stage) for stage in stages),
                 *actions,
                 *((self._evidence_text(item),
@@ -522,6 +535,8 @@ class UpgradeDashboard:
         version = row.current if row.current == row.target else f'{row.current} → {row.target}'
         state, style = self._row_status(row)
         result = [(f'{name}  {version}', 'title'), (state, style)]
+        if row.plugin_path is not None:
+            result.append((path_heading(row.plugin_path, t), 'warning'))
         if row.component is not None and self.model is not None:
             result.append((f'NetBox: {self.model.selection.netbox}', 'muted'))
         stage_finding = self._python_stage_finding(row.assessment.python_stages)
@@ -582,6 +597,7 @@ class UpgradeDashboard:
         reason = None
         next_step = None
         affected_count = 0
+        path_notice = None
         diagnostic = self._plan_diagnostic(rows) if self.future is None else []
         if not diagnostic and self.future is None and not self._plan_matches() and not self._inventory_lines():
             diagnostic = self._catalogue_lines()
@@ -634,6 +650,12 @@ class UpgradeDashboard:
             if reason is None and affected:
                 reason = (f'{self._name(affected[0].component)}: {t("ut_discovery_reason_unavailable")}',
                           self._row_status(affected[0])[1])
+            advisory = rows[min(self.cursor, len(rows) - 1)].plugin_path or next(
+                (row.plugin_path for row in rows if row.plugin_path is not None), None)
+            if advisory is not None:
+                path_notice = (path_heading(advisory, t), 'warning')
+            if compact and reason is None:
+                reason = path_notice
             if reason is None and stages:
                 reason = self._python_stage_line(stages[-1], compact=compact)
             if next_step is None and (self._discovery_incomplete() or self.snapshot.partial):
@@ -652,6 +674,8 @@ class UpgradeDashboard:
             lines.append((t('ut_affected_summary', count=affected_count), 'warning'))
         if reason:
             lines.extend([('', ''), reason])
+        if path_notice:
+            lines.append(path_notice)
         if next_step:
             lines.extend([('', ''), next_step])
         hint = (t('ut_plan_review_hint'), 'muted')
@@ -680,6 +704,10 @@ class UpgradeDashboard:
             else:
                 self.menu._put(y + index, x, line, style)
 
+    def _path_lines(self, rows):
+        return [(line, 'warning') for row in rows if row.plugin_path is not None
+                for line in path_lines(row.plugin_path, self.t)]
+
     def _details(self, row):
         t = self.t
         lines = [(t('ut_available'), 'section')]
@@ -687,6 +715,7 @@ class UpgradeDashboard:
             if component.current != component.target:
                 lines.append((f'{self._name(component.component)}: {component.current} → {component.target} '
                               f'[{self._status(component.assessment)}]', _STYLES[component.assessment.status]))
+        lines.extend(self._path_lines(self._rows()))
         lines.extend([(t('ut_plan'), 'section'), *self._plan_lines()])
         if not self._plan_matches():
             lines.extend(self._overview_lines()[1:])
@@ -713,7 +742,7 @@ class UpgradeDashboard:
     def _evidence(self, row):
         diagnostic = self._plan_diagnostic(self._rows()) or self._catalogue_lines()
         lines = [*diagnostic, (self.t('ut_preliminary'), 'section'),
-                 *self._component_lines(row), *self._inventory_lines()]
+                 *self._component_lines(row), *self._path_lines((row,)), *self._inventory_lines()]
         if row.component is not None and not self._plan_matches():
             stages = self._rows()[0].assessment.python_stages
             lines.extend(self._python_stage_line(stage) for stage in stages)
@@ -1527,14 +1556,15 @@ class UpgradeDashboard:
             return
         if operation is None:
             return
-        selection, context = self.model.selection, self.model.context
+        selection = self.model.selection
+        args = (self.model, self.snapshot, selection, operation, target, pins, self.cancel.is_set)
         if pool is None:
             # Synchronous invocation retained for offline tests and the VM harness.
             self._accept_validation(self.menu._upgrade_job(
-                self.title, lambda _: _calculate_validation(context, operation, target, pins)), selection)
+                self.title, lambda _: _validate_with_paths(*args)), selection)
             return
         self._validation_selection = selection
-        self.future = pool.submit(copy_context().run, _calculate_validation, context, operation, target, pins)
+        self.future = pool.submit(copy_context().run, _validate_with_paths, *args)
 
     def run(self):
         menu = self.menu
