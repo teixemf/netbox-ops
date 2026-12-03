@@ -398,10 +398,9 @@ class UpgradeDashboard:
 
     def _plan_lines(self):
         t = self.t
-        lines = [self._readiness()]
         if not self._plan_matches():
-            lines.extend(self._inventory_lines())
-            return lines
+            return list(dict.fromkeys([*self._overview_lines(), *self._inventory_lines()]))
+        lines = [self._readiness()]
         plan = self.plan
         if plan.blockers or plan.warnings:
             lines.append((t('ut_required_actions'), 'section'))
@@ -410,7 +409,13 @@ class UpgradeDashboard:
                 lines.append((t('ut_pin_review_from_plan'), 'title'))
             if self._ltree_action_review() is not None:
                 lines.append((t('ut_ltree_review_from_plan'), 'title'))
-            lines.extend((self._message(warning), 'warning') for warning in dict.fromkeys(plan.warnings))
+        for review in plan.dependency_reviews:
+            for item in review.local_diagnostics:
+                lines.append((t('upgrade_local_diagnostic', name=item.name, declared=item.declaration,
+                                installed=item.installed or '?', stage=item.stage,
+                                reason=t('upgrade_local_' + item.reason),
+                                action=t('upgrade_local_action_' + item.action.replace('-', '_'))), 'failure'))
+        lines.extend((self._message(warning), 'warning') for warning in dict.fromkeys(plan.warnings))
         lines.append((t('ut_validation'), 'section'))
         reviews = {review.version: review for review in plan.dependency_reviews}
         for stage in plan.stages:
@@ -590,6 +595,10 @@ class UpgradeDashboard:
             result.append((t('ut_evidence_hint'), 'muted'))
         return result
 
+    def _material_plan_path(self):
+        advisory = max(self.plan.plugin_paths, key=path_importance, default=None)
+        return advisory if advisory is not None and path_importance(advisory) else None
+
     def _summary_lines(self, rows, *, compact=False):
         """Stable global readiness, actual primary reason and next action."""
         t = self.t
@@ -616,8 +625,7 @@ class UpgradeDashboard:
             reason = inventory_lines[0]
             next_step = (t('ut_discovery_retry'), 'muted')
         elif self._plan_matches():
-            advisory = max(self.plan.plugin_paths, key=path_importance, default=None)
-            if advisory is not None and path_importance(advisory):
+            if advisory := self._material_plan_path():
                 path_notice = (path_heading(advisory, t, compact=compact), 'warning')
             if self.plan.blockers:
                 reason = (self._message(self.plan.blockers[0]), 'failure')
@@ -631,12 +639,8 @@ class UpgradeDashboard:
                 next_step = (t('ut_review_next'), 'muted')
             else:
                 next_step = (t('ut_plan_review_hint'), 'muted')
-            if compact and path_notice:
-                if self.plan.blockers:
-                    readiness, style = lines[0]
-                    lines[0] = (t('ut_path_readiness', readiness=readiness), style)
-                else:
-                    reason = path_notice
+            if compact and reason is None:
+                reason = path_notice
         elif self.snapshot is not None and self.model is not None and self.snapshot.selection == self.model.selection:
             affected = [row for row in rows if self._row_status(row)[1] in ('failure', 'warning')]
             affected_count = len(affected)
@@ -719,22 +723,13 @@ class UpgradeDashboard:
 
     def _details(self, row):
         t = self.t
-        lines = [(t('ut_available'), 'section')]
-        for component in self._rows():
+        rows = self._rows()
+        lines = [(t('ut_plan'), 'section'), *self._plan_lines(), (t('ut_available'), 'section')]
+        for component in rows:
             if component.current != component.target:
                 lines.append((f'{self._name(component.component)}: {component.current} → {component.target} '
                               f'[{self._status(component.assessment)}]', _STYLES[component.assessment.status]))
-        lines.extend(self._path_lines(self._rows()))
-        lines.extend([(t('ut_plan'), 'section'), *self._plan_lines()])
-        if not self._plan_matches():
-            lines.extend(self._overview_lines()[1:])
-        if self._plan_matches():
-            for review in self.plan.dependency_reviews:
-                for item in review.local_diagnostics:
-                    lines.append((t('upgrade_local_diagnostic', name=item.name, declared=item.declaration,
-                                    installed=item.installed or '?', stage=item.stage,
-                                    reason=t('upgrade_local_' + item.reason),
-                                    action=t('upgrade_local_action_' + item.action.replace('-', '_'))), 'failure'))
+        lines.extend(self._path_lines(rows))
         if self.snapshot:
             lines.extend((self._message(warning), 'warning') for warning in self.snapshot.warnings)
         if self._discovery_incomplete():
@@ -1029,11 +1024,15 @@ class UpgradeDashboard:
             else:
                 height = min(detail_height, h - 2 - detail_y)
                 menu._paint(detail_y, 2, w - 4, height)
-                if gap and self.future is None:
-                    menu._put(detail_y, 3, _clip(t('ut_plan') + ' | ' + t('ut_details_key'), width), 'section')
-                else:
-                    heading = t('ut_plan')
-                    menu._put(detail_y, 3, heading, 'section')
+                heading = t('ut_plan')
+                if self.future is None:
+                    if (self._plan_matches() and (self.plan.blockers or self.plan.warnings)
+                            and self._material_plan_path()):
+                        heading += ' | ' + t('ut_path_details_key')
+                    elif gap:
+                        heading += ' | ' + t('ut_details_key')
+                menu._put(detail_y, 3, _clip(heading, width), 'section')
+                if not gap or self.future is not None:
                     menu._put(detail_y, 4 + len(heading), '─' * max(0, width - len(heading) - 2), 'muted')
                 for i, (line, style) in enumerate(summary[:height - 1]):
                     menu._put(detail_y + 1 + i, 3, _clip(line, width), style)

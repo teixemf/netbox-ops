@@ -515,7 +515,7 @@
   "ut_action_pins": "Rever pins",
   "ut_action_pins_short": "Pins",
   "plugin_path_candidate": "Versão candidata documentada: {version}",
-  "ut_path_readiness": "{readiness} | D: Percursos",
+  "ut_path_details_key": "D: Percursos",
   "migration_headline_gap": "Possível lacuna nas migrações",
   "migration_headline_review": "Rever migrações",
   "migration_summary": "Continuidade das migrações: {coverage}",
