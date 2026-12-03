@@ -416,3 +416,63 @@ rejected. There are no automatic network retries. At most 24 successful or
 partially inspected transitions are cached per inventory for five minutes.
 Failed retrievals are eligible for a later review, and F5 clears the cache.
 The dashboard does not request path evidence for each picker candidate.
+
+### Static plugin migration continuity
+
+The same advisory also compares migration declarations for configured plugins
+whose selected release differs from the observed installed release. The
+comparison uses the published artifacts for those exact version numbers. It
+does not verify that locally installed code matches the published wheel.
+Compatibility, plan readiness and existing approval remain independent.
+In compact validated views, a material finding appears with readiness and
+the next action. When there is a blocker, the summary retains the blocker
+and points to **D** for the paths. **E** and the pre-approval view retain
+the exact findings and provenance. The CLI shows the results with the
+existing preview and fingerprint.
+
+The static review accepts a single non-yanked universal `py3-none-any`
+wheel for each release. It verifies the canonical PyPI metadata, a fixed
+HTTPS file origin without redirects, the exact size and SHA-256, the
+wheel's internal distribution name and version, and a conventional,
+literal `PluginConfig` name and Django label. The source and digest
+appear in the advisory. Unsupported formats, ambiguous releases and
+unsupported layouts yield incomplete or unknown coverage. No wheel is
+installed or extracted to disk. Migration and configuration source is
+read as inert text and bounded Python syntax.
+
+The comparison recognizes literal dependencies and squash replacements,
+unavailable same-app predecessors, removed migrations, changed
+predecessors and new `RunPython` or `RunSQL` markers. Cross-app and
+symbolic dependencies and dynamic declarations limit coverage. Missing
+originals in a squash can matter for a partly applied chain. Check the
+applied history and upstream guidance before deciding whether separate
+operations are appropriate. The advisory leaves the selected versions
+and execution stages as the operator selected them. A documented
+candidate, when one applies, comes from a reviewed upstream rule.
+The presence of a squash or a filename does not establish a bridge.
+
+Applied migration history is reported as unknown. The existing database
+probe loads Django settings, and the administrative probe uses a different
+role. Neither establishes the verified read-only application connection
+required for this advisory without loading application code. The comparison
+therefore uses static evidence only, and the absence of an observed
+structural gap does not certify a direct upgrade or its data semantics.
+
+Static retrieval has a separate shared budget per assessment: six
+requests, 96 KiB per new metadata response, 2 MiB per wheel and 5 MiB
+received in total, plus an oversize-detection byte. A nine-second deadline
+is checked between reads and parsing operations, with at most a
+three-second socket timeout and no in-assessment retry. An in-flight
+operation can finish after cancellation or the deadline. The scanner
+accepts single-disk ZIP records without comments, at most 1,024 entries
+and 12 MiB of advertised uncompressed data per wheel. It rejects unsafe or
+duplicate paths, links, nested archive filenames, encryption and compression
+other than stored or deflate. Paths are limited to 240 characters and
+24 components. It reads at most 100 migration files per wheel and 64 KiB
+per source or metadata member. Across the assessment it reads at most
+240 members and 1 MiB of uncompressed content. Syntax is limited to 3,200
+nodes and depth 40 per file, 30,000 total nodes and 100 literal references
+per declaration. The inventory cache retains at most 12 inspected artifacts
+for five minutes. Failed retrievals can be retried on a subsequent review.
+Dashboard **F5** replaces the cache and invalidates the displayed review
+while preserving still-valid target choices.

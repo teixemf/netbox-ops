@@ -1558,6 +1558,33 @@ class UpgradeTuiTests(InterfaceFixture):
                     self.assertEqual(dashboard.cursor, 24)
                     self.assertFalse(dashboard._enabled('execute'))
 
+    def test_validated_compact_path_priority_and_blocker_visibility(self):
+        from netbox_ops.plugin_migrations import MigrationAdvisory, MigrationCoverage, MigrationFinding, MigrationKind
+        from netbox_ops.plugin_upgrade_paths import Coverage, PathAdvisory, PathFinding, PathKind, Transition
+
+        for language in LANGUAGES:
+            dashboard, menu = self._dashboard(dimensions=(16, 50), language=language)
+            transition = Transition('example-plugin', ('example_plugin',), '1.0.0', '2.0.0',
+                                    '4.4.0', '4.4.2', '3.12.3', '3.12.3')
+            documentary = PathAdvisory(transition, (PathFinding(PathKind.CONDITIONAL, 'dns_coupling', 'review'),),
+                                       Coverage.INSPECTED, 'inspected')
+            static = replace(documentary, migrations=MigrationAdvisory(
+                MigrationCoverage.STATIC, (MigrationFinding(MigrationKind.MISSING, 1),)))
+            dashboard.plan = replace(self.build(), plugin_paths=(documentary, static))
+            dashboard.plan_selection = dashboard.model.selection
+            self.assertTrue(dashboard._draw())
+            frame = ' '.join(text for _, _, text, _ in menu.stdscr.frames[-1])
+            self.assertIn(menu.t('migration_headline_gap'), frame)
+            self.assertIn(menu.t('ut_review_next'), frame)
+            self.assertTrue(dashboard._enabled('execute'))
+
+            dashboard.plan = replace(dashboard.plan, blockers=('Exact compatibility blocker',))
+            self.assertTrue(dashboard._draw())
+            frame = ' '.join(text for _, _, text, _ in menu.stdscr.frames[-1])
+            self.assertIn('Exact compatibility blocker', frame)
+            self.assertIn(menu.t('ut_path_readiness', readiness=dashboard._readiness()[0]), frame)
+            self.assertFalse(dashboard._enabled('execute'))
+
     def test_dashboard_summary_and_prerequisite_columns_are_stable(self):
         from netbox_ops.plugin_compatibility import CompatibilityEvidence
         from netbox_ops.upgrade_discovery import Prerequisite

@@ -23,7 +23,7 @@ from .upgrade_targets import (
     MAX_PICKER_ASSESSMENTS, MAX_PICKER_ROWS, TargetAssessment, TargetCatalogue, TargetModel,
     TargetRow, TargetSnapshot, discover_target_context,
 )
-from .plugin_upgrade_paths import path_heading, path_lines
+from .plugin_upgrade_paths import path_heading, path_importance, path_lines
 from .upgrade_ui import make_plan, summary_lines
 
 if TYPE_CHECKING:
@@ -616,6 +616,9 @@ class UpgradeDashboard:
             reason = inventory_lines[0]
             next_step = (t('ut_discovery_retry'), 'muted')
         elif self._plan_matches():
+            advisory = max(self.plan.plugin_paths, key=path_importance, default=None)
+            if advisory is not None and path_importance(advisory):
+                path_notice = (path_heading(advisory, t, compact=compact), 'warning')
             if self.plan.blockers:
                 reason = (self._message(self.plan.blockers[0]), 'failure')
             elif self.plan.warnings:
@@ -628,6 +631,12 @@ class UpgradeDashboard:
                 next_step = (t('ut_review_next'), 'muted')
             else:
                 next_step = (t('ut_plan_review_hint'), 'muted')
+            if compact and path_notice:
+                if self.plan.blockers:
+                    readiness, style = lines[0]
+                    lines[0] = (t('ut_path_readiness', readiness=readiness), style)
+                else:
+                    reason = path_notice
         elif self.snapshot is not None and self.model is not None and self.snapshot.selection == self.model.selection:
             affected = [row for row in rows if self._row_status(row)[1] in ('failure', 'warning')]
             affected_count = len(affected)
@@ -653,7 +662,7 @@ class UpgradeDashboard:
             advisory = rows[min(self.cursor, len(rows) - 1)].plugin_path or next(
                 (row.plugin_path for row in rows if row.plugin_path is not None), None)
             if advisory is not None:
-                path_notice = (path_heading(advisory, t), 'warning')
+                path_notice = (path_heading(advisory, t, compact=compact), 'warning')
             if compact and reason is None:
                 reason = path_notice
             if reason is None and stages:
