@@ -7,7 +7,7 @@ import unittest
 from concurrent.futures import CancelledError
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
 from netbox_ops.i18n import Translator
@@ -151,6 +151,24 @@ class PluginPathTests(unittest.TestCase):
         ambiguous_review = PluginPathReview(ambiguous, opener=self.open)
         self.assertEqual(ambiguous_review.assess('4.4.0', '4.4.0', '3.12', current, (('plugin-0', '2.0'),)), ())
 
+    def test_aggregate_bytes_and_cache_eviction(self):
+        items = inventory(('demo-plugin', 'demo_plugin', '1.0'))
+        url = 'https://api.github.com/repos/publisher/demo-plugin/releases?per_page=8'
+        # Both release metadata objects fit individually. Their combined usage
+        # can leave the final release page over the remaining byte allowance.
+        with patch('netbox_ops.plugin_upgrade_paths._MAX_BYTES', 395):
+            self.notes = Response([{'tag_name': '2.0', 'body': 'Notes' * 40}], url)
+            self.assertEqual(self.evaluate().limitation, 'size')
+
+        self.notes = [{'tag_name': '2.0', 'body': 'Fixes'}]
+        review = PluginPathReview(items, opener=self.open)
+        with patch('netbox_ops.plugin_upgrade_paths._CACHE_SIZE', 1):
+            self.evaluate(review)
+            review.assess('4.4.0', '4.4.3', '3.12.3', {'demo-plugin': '1.0'}, (('demo-plugin', '2.0'),))
+            calls = self.open.call_count
+            self.evaluate(review)
+            self.assertEqual(self.open.call_count, calls + 3)
+
     def test_cancel_deadline_and_retry_cache(self):
         service = PluginPathReview(self.items, opener=self.open, clock=lambda: self.now)
         with self.assertRaises(CancelledError):
@@ -185,6 +203,7 @@ class PluginPathTests(unittest.TestCase):
         self.assertEqual(result.findings[0].kind, PathKind.RECOMMENDED)
         self.assertEqual(result.coverage, Coverage.REVIEWED)
         self.assertEqual(len(result.findings[0].sources), 2)
+        self.assertIn('plugin <4.0.1 → unchanged', '\n'.join(path_lines(result, Translator('en'))))
         blocked.assert_not_called()
         self.assertFalse(review.assess('4.2.4', '4.3.0', '3.12', pins, pins.items()))
         dns, acl = review.assess('4.6.1', '4.7.0', '3.12', pins,

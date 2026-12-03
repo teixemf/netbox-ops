@@ -379,6 +379,8 @@ class PluginPathReview:
                 coverage = Coverage.CONFLICT if limitation == 'conflict' else Coverage.UNKNOWN
                 findings, inspected = (), ()
             reader.remaining_time()
+            if reviewed:
+                findings = tuple(finding for finding in findings if finding.kind != PathKind.NO_SIGNAL)
             all_findings = (*reviewed, *findings) or (PathFinding(PathKind.UNKNOWN, 'unknown', 'review'),)
             advisory = PathAdvisory(transition, all_findings, coverage, limitation, inspected)
             if coverage in (Coverage.INSPECTED, Coverage.PARTIAL):
@@ -410,7 +412,10 @@ def path_lines(advisory, t, *, details=True):
         if finding.condition:
             result.append(t('plugin_path_condition', condition=t('plugin_path_when_' + finding.condition)))
         if details and (scope := finding.scope):
-            result.append(t('plugin_path_ranges', installed=scope.installed or '–', target=scope.target or '–',
+            target = scope.target or '–'
+            if scope.or_unchanged_plugin and context.installed == context.target:
+                target = t('upgrade_unchanged')
+            result.append(t('plugin_path_ranges', installed=scope.installed or '–', target=target,
                             current_core=scope.current_core or '–', target_core=scope.target_core or '–'))
         result.append(t('plugin_path_next', action=t('plugin_path_action_' + finding.action)))
         for source in finding.sources:
