@@ -325,7 +325,9 @@ def _migration(tree, name):
         raise EvidenceLimit('literal')
     fields = _fields(declaration)
     operations = fields.get('operations')
-    if not isinstance(operations, (ast.List, ast.Tuple)):
+    if (not isinstance(operations, (ast.List, ast.Tuple))
+            or 'run_before' in fields and _references(fields['run_before'])):
+        # Reverse ordering directives are outside this same-app comparison.
         raise EvidenceLimit('literal')
     dependencies = _references(fields['dependencies']) if 'dependencies' in fields else ()
     replaces = _references(fields['replaces']) if 'replaces' in fields else ()

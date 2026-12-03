@@ -186,12 +186,14 @@ class WheelTests(unittest.TestCase):
         self.wheels.payloads[TARGET] = wheel(TARGET, {
             '0001_initial': migration(),
             '0002_dynamic': migration().replace('dependencies = ()', 'dependencies = runtime()'),
+            '0004_order': migration().replace('replaces = ()', 'run_before = [("ipam", "0005")]'),
             '0003_data': migration(operations=('m.RunSQL("SELECT 1")',),
                                    imports='from django.db import migrations as m').replace('migrations.Migration', 'm.Migration'),
         })
         result = self.advisory()
         self.assertEqual(result.migrations.coverage, MigrationCoverage.PARTIAL)
         self.assertEqual({row.kind for row in result.migrations.findings}, {MigrationKind.DATA, MigrationKind.DYNAMIC})
+        self.assertEqual(result.migrations.findings[0].count, 2)
         self.assertIn('RunSQL', result.migrations.findings[1].examples[0])
         self.wheels.payloads[TARGET] = wheel(TARGET, {}, init=INIT.replace('    name', '    label = get_label()\n    name'))
         with self.assertRaisesRegex(EvidenceLimit, 'app_identity'):

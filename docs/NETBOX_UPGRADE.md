@@ -443,7 +443,7 @@ read as inert text and bounded Python syntax.
 The comparison recognizes literal dependencies and squash replacements,
 unavailable same-app predecessors, removed migrations, changed
 predecessors and new `RunPython` or `RunSQL` markers. Cross-app and
-symbolic dependencies and dynamic declarations limit coverage. Missing
+symbolic dependencies, reverse-order directives and dynamic declarations limit coverage. Missing
 originals in a squash can matter for a partly applied chain. Check the
 applied history and upstream guidance before deciding whether separate
 operations are appropriate. The advisory leaves the selected versions
@@ -464,7 +464,7 @@ received in total, plus an oversize-detection byte. A nine-second deadline
 is checked between reads and parsing operations, with at most a
 three-second socket timeout and no in-assessment retry. An in-flight
 operation can finish after cancellation or the deadline. The scanner
-accepts single-disk ZIP records without comments, at most 1,024 entries
+accepts single-disk ZIP records without archive comments, at most 1,024 entries
 and 12 MiB of advertised uncompressed data per wheel. It rejects unsafe or
 duplicate paths, links, nested archive filenames, encryption and compression
 other than stored or deflate. Paths are limited to 240 characters and
