@@ -1559,8 +1559,10 @@ class UpgradeTuiTests(InterfaceFixture):
                     self.assertFalse(dashboard._enabled('execute'))
 
     def test_validated_compact_path_priority_and_blocker_visibility(self):
+        from netbox_ops.plugin_compatibility import DependencyPreflight
         from netbox_ops.plugin_migrations import MigrationAdvisory, MigrationCoverage, MigrationFinding, MigrationKind
         from netbox_ops.plugin_upgrade_paths import Coverage, PathAdvisory, PathFinding, PathKind, Transition
+        from netbox_ops.upgrade_plan import LocalRequirementDiagnostic, StageDependencyReview
 
         for language in LANGUAGES:
             dashboard, menu = self._dashboard(dimensions=(16, 50), language=language)
@@ -1570,20 +1572,62 @@ class UpgradeTuiTests(InterfaceFixture):
                                        Coverage.INSPECTED, 'inspected')
             static = replace(documentary, migrations=MigrationAdvisory(
                 MigrationCoverage.STATIC, (MigrationFinding(MigrationKind.MISSING, 1),)))
-            dashboard.plan = replace(self.build(), plugin_paths=(documentary, static))
+            dashboard.plan = replace(self.build(), warnings=(), requires_strong_confirmation=False,
+                                     plugin_paths=(documentary, static))
             dashboard.plan_selection = dashboard.model.selection
             self.assertTrue(dashboard._draw())
             frame = ' '.join(text for _, _, text, _ in menu.stdscr.frames[-1])
             self.assertIn(menu.t('migration_headline_gap'), frame)
             self.assertIn(menu.t('ut_review_next'), frame)
+            self.assertNotIn(menu.t('ut_path_details_key'), frame)
             self.assertTrue(dashboard._enabled('execute'))
 
-            dashboard.plan = replace(dashboard.plan, blockers=('Exact compatibility blocker',))
+            warning = 'Compatibility needs manual review'
+            dashboard.plan = replace(dashboard.plan, warnings=(warning,), requires_strong_confirmation=True)
+            fingerprint = dashboard.plan.fingerprint
+            for paths in ((documentary, static), ()):
+                dashboard.plan = replace(dashboard.plan, plugin_paths=paths)
+                self.assertTrue(dashboard._draw())
+                frame = ' '.join(text for _, _, text, _ in menu.stdscr.frames[-1])
+                self.assertIn(warning, frame)
+                self.assertIn(menu.t('upgrade_status_needs_confirmation'), frame)
+                self.assertIn(menu.t('ut_review_next'), frame)
+                self.assertEqual(menu.t('ut_path_details_key') in frame, bool(paths))
+                self.assertTrue(dashboard._enabled('execute'))
+                self.assertTrue(dashboard.plan.requires_strong_confirmation)
+                self.assertEqual(dashboard.plan.fingerprint, fingerprint)
+
+            diagnostic = LocalRequirementDiagnostic('example-plugin', 'example-plugin', '1.0.0',
+                                                    '4.4.2', 'unpinned', 'review-pin')
+            report = StageDependencyReview('4.4.2', 'b' * 40, 'hash', (),
+                                           DependencyPreflight('not-run', 'Blocked'), (), 'not-required',
+                                           local_diagnostics=(diagnostic,))
+            dashboard.snapshot = dashboard.model.evaluate(dashboard.model.request())
+            core, plugin = dashboard.snapshot.rows
+            dashboard.snapshot = replace(dashboard.snapshot, rows=(core, replace(plugin, plugin_path=static)))
+            dashboard.plan = replace(dashboard.plan, blockers=('Exact compatibility blocker',),
+                                     plugin_paths=(static,), dependency_reviews=(report,))
             self.assertTrue(dashboard._draw())
             frame = ' '.join(text for _, _, text, _ in menu.stdscr.frames[-1])
             self.assertIn('Exact compatibility blocker', frame)
-            self.assertIn(menu.t('ut_path_readiness', readiness=dashboard._readiness()[0]), frame)
+            self.assertIn(menu.t('ut_path_details_key'), frame)
+            self.assertIn(menu.t('ut_pin_review_from_plan')[:40], frame)
             self.assertFalse(dashboard._enabled('execute'))
+            with patch.object(menu, '_show_lines') as show:
+                dashboard._details(dashboard._rows()[0])
+            details = [line for line, _ in show.call_args.args[1]]
+            self.assertEqual(details[:4], [menu.t('ut_plan'), dashboard._readiness()[0],
+                                           menu.t('ut_required_actions'), 'Exact compatibility blocker'])
+            self.assertEqual(details[4], menu.t('ut_pin_review_from_plan'))
+            self.assertIn(menu.t('upgrade_local_action_review_pin'), details[5])
+            self.assertIn(warning, details)
+            self.assertTrue(any(menu.t('migration_headline_gap') in line for line in details))
+            dashboard.model.reset()
+            self.assertTrue(dashboard._draw())
+            frame = ' '.join(text for _, _, text, _ in menu.stdscr.frames[-1])
+            self.assertIn(menu.t('ut_no_changes'), frame)
+            self.assertNotIn(menu.t('ut_path_details_key'), frame)
+            self.assertNotIn(warning, frame)
 
     def test_dashboard_summary_and_prerequisite_columns_are_stable(self):
         from netbox_ops.plugin_compatibility import CompatibilityEvidence
@@ -1791,6 +1835,13 @@ class UpgradeTuiTests(InterfaceFixture):
         self.assertEqual(dashboard.error, menu.t('ut_plan_mismatch'))
 
     def test_exact_validation_failure_replaces_preliminary_success_and_retry_recovers(self):
+        from netbox_ops.plugin_upgrade_paths import Coverage, PathAdvisory, PathFinding, PathKind, Transition
+
+        unknown_path = PathAdvisory(
+            Transition('example-plugin', ('example_plugin',), '1.0.0', '2.0.0',
+                       '4.4.0', '4.4.2', '3.12.3', '3.12.3'),
+            (PathFinding(PathKind.UNKNOWN, 'unknown', 'review'),), Coverage.UNKNOWN, 'identity',
+        )
         private = 'config=https://user:secret@example.invalid/\x1b[2J'
         ready = self.build()
         for language in LANGUAGES:
@@ -1808,6 +1859,9 @@ class UpgradeTuiTests(InterfaceFixture):
                         model.context = replace(model.context, cfg=self.cfg, read_only=True)
                         dashboard.snapshot = model.evaluate(model.request())
                         self.assertTrue(model.accept(dashboard.snapshot))
+                        core, plugin = dashboard.snapshot.rows
+                        dashboard.snapshot = replace(dashboard.snapshot,
+                                                     rows=(core, replace(plugin, plugin_path=unknown_path)))
                         wanted = model.selection
                         self.assertEqual(dashboard._rows()[0].assessment.status, 'supported')
                         dashboard._accept_validation(ready, wanted)
@@ -1845,6 +1899,10 @@ class UpgradeTuiTests(InterfaceFixture):
                                 self.assertIn(reason, detail_lines)
                                 self.assertIn(action, detail_lines)
                                 self.assertNotIn('secret', '\n'.join(detail_lines))
+                                if details == dashboard._details:
+                                    self.assertEqual(detail_lines[:4], [menu.t('ut_plan'),
+                                                                        dashboard._readiness()[0], reason, action])
+                                    self.assertTrue(any('example_plugin' in line for line in detail_lines[4:]))
 
                             dashboard._validate(pool)
                             dashboard.future.result()

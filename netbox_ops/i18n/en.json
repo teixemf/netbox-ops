@@ -515,7 +515,7 @@
   "ut_action_pins": "Review pins",
   "ut_action_pins_short": "Pins",
   "plugin_path_candidate": "Documented candidate: {version}",
-  "ut_path_readiness": "{readiness} | D: Paths",
+  "ut_path_details_key": "D: Paths",
   "migration_headline_gap": "Possible migration gap",
   "migration_headline_review": "Review migrations",
   "migration_summary": "Migration continuity: {coverage}",
