@@ -1,21 +1,19 @@
 """Read-only documentary evidence for an exact configured plugin transition."""
 from __future__ import annotations
 
-import json
 import re
 from collections import OrderedDict
-from concurrent.futures import CancelledError
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
-from http.client import HTTPException
 from time import monotonic
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, build_opener
+from urllib.request import build_opener
 
 from .plugin_compatibility import (
-    PYPI_API, _NoReleaseRedirect, _PACKAGE, _github_source_repo, _release_key,
+    _NoReleaseRedirect, _PACKAGE, _github_source_repo, _release_key,
 )
+from .plugin_evidence import BoundedReader, EvidenceLimit, exact_release
 from .plugin_inventory import PluginInventory, normalize_name, resolve_plugin_package
+from .plugin_migrations import MigrationAdvisory, PluginMigrationReview, migration_lines
 
 _MAX_REQUESTS = 6
 _MAX_RESPONSE = 96 * 1024
@@ -130,6 +128,7 @@ class PathFinding:
     sources: tuple[PathSource, ...] = ()
     condition: str | None = None
     scope: VersionScope | None = None
+    candidate: VersionRange | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +138,7 @@ class PathAdvisory:
     coverage: Coverage
     limitation: str
     inspected: tuple[PathSource, ...] = ()
+    migrations: MigrationAdvisory | None = None
 
 
 def _reviewed_paths(transition):
@@ -150,11 +150,13 @@ def _reviewed_paths(transition):
         path = 'docs/User_Guide/installation.md'
         guide_commit = 'a5d0b4a67a54503c2a7d462335f8a163b2e6bbcd'
         tag_commit = 'ab553e486c85cb7937d53b712a0d69edd0f2f122'
+        candidate = (VersionRange(exact='4.0.1') if t.installed == t.target or
+                     VersionRange(minimum='4.0.1').includes(t.target) else None)
         findings.append(PathFinding(PathKind.RECOMMENDED, 'ipfabric', 'ipfabric',
                                     (PathSource(f'{_IPFABRIC_REPO}/-/blob/{guide_commit}/{path}',
                                                 guide_commit, _REVIEWED),
                                      PathSource(f'{_IPFABRIC_REPO}/-/blob/{tag_commit}/{path}',
-                                                'v4.0.1', _REVIEWED)), 'ipfabric', _IPFABRIC_SCOPE))
+                                                'v4.0.1', _REVIEWED)), 'ipfabric', _IPFABRIC_SCOPE, candidate))
     if t.package == 'netbox-plugin-dns' and 'netbox_dns' in t.modules:
         fixed = {'1.5.12': '1.5.14', '1.6.0': '1.6.1', '1.7.0': '1.7.2'}
         if t.installed != t.target and (fix := fixed.get(t.target)):
@@ -175,75 +177,8 @@ def _reviewed_paths(transition):
     return tuple(findings)
 
 
-class _CoverageLimit(Exception):
-    pass
-
-
-class _Reader:
-    """One assessment budget shared by every affected component."""
-
-    def __init__(self, opener, cancelled, clock):
-        self.open = opener
-        self.cancelled = cancelled
-        self.clock = clock
-        self.deadline = clock() + _WINDOW
-        self.requests = _MAX_REQUESTS
-        self.bytes = _MAX_BYTES
-
-    def remaining_time(self):
-        if self.cancelled is not None and self.cancelled():
-            raise CancelledError
-        return self.deadline - self.clock()
-
-    def json(self, url, *, missing_ok=False):
-        remaining = self.remaining_time()
-        if self.requests <= 0 or self.bytes <= 0 or remaining <= 0:
-            raise _CoverageLimit('budget')
-        self.requests -= 1
-        limit = min(_MAX_RESPONSE, self.bytes)
-        data = bytearray()
-        request = Request(url, headers={'Accept': 'application/json',
-                                        'User-Agent': 'netbox-ops-upgrade-path'})
-        try:
-            with self.open(request, timeout=min(_TIMEOUT, remaining)) as response:
-                if response.geturl() != url:
-                    raise _CoverageLimit('identity')
-                length = response.headers.get('Content-Length')
-                expected = int(length) if length is not None else None
-                if expected is not None and not 0 <= expected <= limit:
-                    raise _CoverageLimit('size')
-                while True:
-                    if self.remaining_time() <= 0:
-                        raise _CoverageLimit('budget')
-                    chunk = response.read1(min(8192, limit + 1 - len(data)))
-                    self.bytes -= len(chunk)
-                    if not chunk:
-                        break
-                    data.extend(chunk)
-                    if len(data) > limit:
-                        raise _CoverageLimit('size')
-                if expected is not None and len(data) != expected:
-                    raise _CoverageLimit('incomplete')
-            return json.loads(data.decode('utf-8'))
-        except HTTPError as exc:
-            exc.close()
-            if missing_ok and exc.code == 404:
-                return None
-            raise _CoverageLimit('unavailable') from exc
-        except (URLError, OSError, HTTPException) as exc:
-            raise _CoverageLimit('unavailable') from exc
-        except (ValueError, RecursionError) as exc:
-            raise _CoverageLimit('malformed') from exc
-
-
 def _release_repo(reader, package, version, metadata):
-    key = (package, version)
-    data = metadata[key] if key in metadata else reader.json(f'{PYPI_API}/{package}/{version}/json')
-    info = data.get('info') if isinstance(data, dict) else None
-    if (not isinstance(info, dict) or not isinstance(info.get('name'), str)
-            or normalize_name(info['name']) != package or info.get('version') != version
-            or not isinstance(data.get('urls'), list) or not data['urls']):
-        raise _CoverageLimit('identity')
+    data = exact_release(reader, package, version, metadata)
     repo = _github_source_repo(data)
     if repo is None:
         return None
@@ -264,30 +199,30 @@ def _exact_note(reader, repo, version):
         if record is None:
             continue
         if not isinstance(record, dict) or record.get('tag_name') != tag:
-            raise _CoverageLimit('identity')
+            raise EvidenceLimit('identity')
         if not (record.get('draft') or record.get('prerelease')):
             matches.append(record)
     if len(matches) > 1:
-        raise _CoverageLimit('conflict')
+        raise EvidenceLimit('conflict')
     return matches[0] if matches else None
 
 
 def _release_notes(reader, t, metadata):
     target = _release_repo(reader, t.package, t.target, metadata)
     if target is None:
-        raise _CoverageLimit('identity')
+        raise EvidenceLimit('identity')
     installed = _release_repo(reader, t.package, t.installed, metadata)
     if installed is None:
-        raise _CoverageLimit('identity')
+        raise EvidenceLimit('identity')
     if target != installed:
-        raise _CoverageLimit('conflict')
+        raise EvidenceLimit('conflict')
     repo = '/'.join(target)
     data = reader.json(f'https://api.github.com/repos/{repo}/releases?per_page={_RELEASE_PAGE}')
     if not isinstance(data, list) or len(data) > _RELEASE_PAGE:
-        raise _CoverageLimit('malformed')
+        raise EvidenceLimit('malformed')
     lower, upper = _release_key(t.installed), _release_key(t.target)
     if any(not isinstance(item, dict) or not isinstance(item.get('tag_name'), str) for item in data):
-        raise _CoverageLimit('malformed')
+        raise EvidenceLimit('malformed')
     listed = any(_release_key(item['tag_name'].removeprefix('v')) == upper
                  and not (item.get('draft') or item.get('prerelease')) for item in data)
     omitted = not listed
@@ -296,7 +231,7 @@ def _release_notes(reader, t, metadata):
         try:
             if exact := _exact_note(reader, repo, t.target):
                 data = [*data, exact]
-        except _CoverageLimit as exc:
+        except EvidenceLimit as exc:
             if exc.args[0] in ('identity', 'conflict'):
                 raise
             lookup_limit = exc.args[0]
@@ -309,7 +244,7 @@ def _release_notes(reader, t, metadata):
         if release.get('draft') or release.get('prerelease') or key is None or not lower < key <= upper:
             continue
         if key in versions:
-            raise _CoverageLimit('conflict')
+            raise EvidenceLimit('conflict')
         versions.add(key)
         body = release.get('body')
         if not isinstance(body, str) or not body.strip():
@@ -345,10 +280,14 @@ class PluginPathReview:
         self._open = opener or build_opener(_NoReleaseRedirect()).open
         self._clock = clock
         self._cache = OrderedDict()
+        self._migrations = PluginMigrationReview(self._open, clock)
 
-    def assess(self, current_core, target_core, python, current, selected, *, target_python=None, cancelled=None, metadata=None):
-        metadata = {} if metadata is None else metadata
-        reader = _Reader(self._open, cancelled, self._clock)
+    def assess(self, current_core, target_core, python, current, selected, *, target_python=None, cancelled=None,
+               metadata=None, include_migrations=True):
+        metadata = dict(metadata or {})
+        reader = BoundedReader(self._open, cancelled, self._clock, requests=_MAX_REQUESTS,
+                               byte_limit=_MAX_BYTES, response_limit=_MAX_RESPONSE,
+                               window=_WINDOW, timeout=_TIMEOUT)
         result = []
         for name, target in selected:
             reader.remaining_time()
@@ -372,9 +311,9 @@ class PluginPathReview:
             try:
                 if (_PACKAGE.fullmatch(name) is None or _release_key(installed) is None
                         or _release_key(target) is None or _release_key(installed) >= _release_key(target)):
-                    raise _CoverageLimit('identity')
+                    raise EvidenceLimit('identity')
                 findings, coverage, limitation, inspected = _release_notes(reader, transition, metadata)
-            except _CoverageLimit as exc:
+            except EvidenceLimit as exc:
                 limitation = exc.args[0]
                 coverage = Coverage.CONFLICT if limitation == 'conflict' else Coverage.UNKNOWN
                 findings, inspected = (), ()
@@ -389,11 +328,32 @@ class PluginPathReview:
                 if len(self._cache) > _CACHE_SIZE:
                     self._cache.popitem(last=False)
             result.append(advisory)
+        if include_migrations and any(item.transition.installed != item.transition.target for item in result):
+            budget = self._migrations.budget(cancelled)
+            result = [replace(item, migrations=self._migrations.assess(item.transition, budget, metadata))
+                      if item.transition.installed != item.transition.target else item for item in result]
         return tuple(result)
 
 
-def path_heading(advisory, t):
-    return t('plugin_path_heading', status=t('plugin_path_kind_' + advisory.findings[0].kind))
+def path_importance(advisory):
+    if advisory.migrations is not None and advisory.migrations.headline == 'gap':
+        return 4
+    if any(item.kind in (PathKind.REQUIRED, PathKind.KNOWN_RISK) for item in advisory.findings):
+        return 3
+    if any(item.kind in (PathKind.RECOMMENDED, PathKind.CONDITIONAL) for item in advisory.findings):
+        return 2
+    if (advisory.migrations is not None and advisory.migrations.headline == 'review'
+            or any(item.kind == PathKind.REVIEW for item in advisory.findings)):
+        return 1
+    return 0
+
+
+def path_heading(advisory, t, *, compact=False):
+    key = 'plugin_path_heading_short' if compact else 'plugin_path_heading'
+    static = advisory.migrations
+    if static is not None and (static.headline == 'gap' or static.headline == 'review' and path_importance(advisory) == 1):
+        return t(key, status=t('migration_headline_' + static.headline))
+    return t(key, status=t('plugin_path_kind_' + advisory.findings[0].kind))
 
 
 def path_lines(advisory, t, *, details=True):
@@ -417,6 +377,8 @@ def path_lines(advisory, t, *, details=True):
                 target = t('upgrade_unchanged')
             result.append(t('plugin_path_ranges', installed=scope.installed or '–', target=target,
                             current_core=scope.current_core or '–', target_core=scope.target_core or '–'))
+        if finding.candidate:
+            result.append(t('plugin_path_candidate', version=finding.candidate))
         result.append(t('plugin_path_next', action=t('plugin_path_action_' + finding.action)))
         for source in finding.sources:
             result.append(t('plugin_path_source', url=source.url, ref=source.ref,
@@ -425,4 +387,6 @@ def path_lines(advisory, t, *, details=True):
     if details and advisory.inspected:
         result.append(t('plugin_path_inspected'))
         result.extend(source.url for source in advisory.inspected)
+    if advisory.migrations is not None:
+        result.extend(migration_lines(advisory.migrations, t, details=details))
     return result

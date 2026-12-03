@@ -75,7 +75,7 @@ class PluginPathTests(unittest.TestCase):
     def evaluate(self, service=None, **kwargs):
         service = service or PluginPathReview(self.items, opener=self.open)
         return service.assess('4.4.0', '4.4.2', '3.12.3', {'demo-plugin': '1.0'},
-                              (('demo-plugin', '2.0'),), **kwargs)[0]
+                              (('demo-plugin', '2.0'),), include_migrations=False, **kwargs)[0]
 
     def test_exact_intervening_notes_are_signals_only(self):
         self.notes += [{'tag_name': '1.5', 'body': 'You must upgrade to 1.5.\x1b[2J'},
@@ -144,7 +144,7 @@ class PluginPathTests(unittest.TestCase):
         self.assertFalse(review.assess('4.4.0', '4.4.0', '3.12', current, current.items()))
         self.open.assert_not_called()
         result = review.assess('4.4.0', '4.4.2', '3.12', current,
-                               tuple((name, '2.0') for name in current))
+                               tuple((name, '2.0') for name in current), include_migrations=False)
         self.assertEqual(self.open.call_count, _MAX_REQUESTS)
         self.assertEqual([item.limitation for item in result], ['inspected', 'inspected', 'budget', 'budget'])
         ambiguous = replace(items, packages=(*items.packages, InstalledPackage('other', '1.0', ('plugin_0',))))
@@ -164,7 +164,7 @@ class PluginPathTests(unittest.TestCase):
         review = PluginPathReview(items, opener=self.open)
         with patch('netbox_ops.plugin_upgrade_paths._CACHE_SIZE', 1):
             self.evaluate(review)
-            review.assess('4.4.0', '4.4.3', '3.12.3', {'demo-plugin': '1.0'}, (('demo-plugin', '2.0'),))
+            review.assess('4.4.0', '4.4.3', '3.12.3', {'demo-plugin': '1.0'}, (('demo-plugin', '2.0'),), include_migrations=False)
             calls = self.open.call_count
             self.evaluate(review)
             self.assertEqual(self.open.call_count, calls + 3)
@@ -204,6 +204,7 @@ class PluginPathTests(unittest.TestCase):
         self.assertEqual(result.coverage, Coverage.REVIEWED)
         self.assertEqual(len(result.findings[0].sources), 2)
         self.assertIn('plugin <4.0.1 → unchanged', '\n'.join(path_lines(result, Translator('en'))))
+        self.assertEqual(result.findings[0].candidate.exact, '4.0.1')
         blocked.assert_not_called()
         self.assertFalse(review.assess('4.2.4', '4.3.0', '3.12', pins, pins.items()))
         dns, acl = review.assess('4.6.1', '4.7.0', '3.12', pins,
