@@ -1880,6 +1880,42 @@ class UpgradeTuiTests(InterfaceFixture):
         self.assertIn((menu.t('upgrade_catalogue_timeout'), 'failure'), dashboard._overview_lines())
         self.assertFalse(dashboard._enabled('execute'))
 
+    def test_catalogue_result_matches_discovery_retry_availability(self):
+        from concurrent.futures import Future
+
+        for language in LANGUAGES:
+            for failure, suffix in ((ReleaseCatalogueReason.COMMAND_FAILED, '_access'),
+                                    (ReleaseCatalogueReason.INVALID, '')):
+                with self.subTest(language=language, failure=failure):
+                    dashboard, menu = self._dashboard(dimensions=(16, 50), language=language)
+                    dashboard.model = dashboard.model.refreshed(replace(self.context, tags=(), release_failure=failure))
+                    dashboard._discovery_screen = 'full'
+                    dashboard._discovery_states = {'inventory': 'done', 'releases': 'failed', 'assessment': 'running'}
+                    reason = (menu.t('upgrade_catalogue_' + failure.value), 'warning')
+                    wait = (menu.t('upgrade_catalogue_wait' + suffix), 'muted')
+                    retry = (menu.t('upgrade_catalogue_refresh' + suffix), 'muted')
+                    pool = Mock()
+
+                    def footer():
+                        dashboard._draw_discovery()
+                        return ' '.join(text for y, _, text, _ in menu.stdscr.frames[-1] if y == 15).split()
+
+                    dashboard.future = Future()
+                    self.assertEqual(dashboard._discovery_result_lines(), [reason, wait])
+                    self.assertNotIn('F5', wait[0])
+                    self.assertNotIn('F5', footer())
+                    self.assertFalse(dashboard._discovery_key(curses.KEY_F5, pool))
+                    pool.submit.assert_not_called()
+
+                    dashboard.future = None
+                    dashboard._discovery_states['assessment'] = 'done'
+                    self.assertEqual(dashboard._discovery_result_lines(full=True), [reason, retry])
+                    self.assertIn('F5', footer())
+                    self.assertEqual(dashboard._catalogue_lines(), [reason, retry])
+                    self.assertIn(retry, dashboard._summary_lines(dashboard._rows()))
+                    dashboard._discovery_key(curses.KEY_F5, pool)
+                    pool.submit.assert_called_once()
+
     def test_discovery_retry_retrieves_tags_again_and_preserves_intended_target(self):
         dashboard, menu = self._dashboard()
         dashboard.model.select(None, '4.4.1')

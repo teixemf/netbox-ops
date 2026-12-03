@@ -402,6 +402,8 @@
   "upgrade_catalogue_unavailable": "Git release lookup could not start.",
   "upgrade_catalogue_empty": "No usable stable NetBox tags were returned.",
   "upgrade_catalogue_invalid": "Official NetBox tag data is invalid.",
+  "upgrade_catalogue_wait": "Wait for the remaining checks to finish.",
+  "upgrade_catalogue_wait_access": "Check Git access to the official remote.",
   "upgrade_catalogue_refresh": "Press F5 to refresh official releases.",
   "upgrade_catalogue_refresh_access": "Check Git access to the official repository, then press F5.",
   "upgrade_catalogue_validate": "Press F5 or run Validate again.",
