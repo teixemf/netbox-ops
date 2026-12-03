@@ -343,13 +343,13 @@ class UpgradeDashboard:
                         {'ready': 'success', 'blocked': 'failure', 'needs_confirmation': 'warning'}[status])
         return self.t('upgrade_plan_status', status=self.t('upgrade_status_not_checked')), 'muted'
 
-    def _catalogue_lines(self):
+    def _catalogue_lines(self, *, action='refresh'):
         if self._plan_matches() and self.plan.current_netbox != self.plan.target_netbox:
             return []
         context = self.model.context if self._inventory_valid and self.model is not None else self._preview_context
         if context is not None and context.release_failure is not None:
-            reason, action = release_catalogue_lines(context.release_failure, self.t)
-            return [(reason, 'warning'), (action, 'muted')]
+            reason, guidance = release_catalogue_lines(context.release_failure, self.t, action=action)
+            return [(reason, 'warning'), (guidance, 'muted')]
         return []
 
     def _plan_diagnostic(self, rows):
@@ -1009,7 +1009,7 @@ class UpgradeDashboard:
 
     def _discovery_result_lines(self, *, full=False):
         if self.future is not None:
-            return self._catalogue_lines() or [('—', 'muted')]
+            return self._catalogue_lines(action='wait') or [('—', 'muted')]
         if self.error:
             lines = self._inventory_lines() or [(self._discovery_error_detail or self.error, 'failure')]
             if not self._discovery_error_detail:

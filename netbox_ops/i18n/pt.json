@@ -402,6 +402,8 @@
   "upgrade_catalogue_unavailable": "Não foi possível iniciar a consulta Git.",
   "upgrade_catalogue_empty": "A consulta não devolveu tags estáveis úteis.",
   "upgrade_catalogue_invalid": "Os dados das tags oficiais são inválidos.",
+  "upgrade_catalogue_wait": "Aguarde pelo fim das verificações.",
+  "upgrade_catalogue_wait_access": "Verifique o acesso Git ao repositório.",
   "upgrade_catalogue_refresh": "Prima F5 para atualizar as versões.",
   "upgrade_catalogue_refresh_access": "Verifique o acesso Git ao repositório oficial e prima F5.",
   "upgrade_catalogue_validate": "Prima F5 ou volte a validar.",
