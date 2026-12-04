@@ -1517,10 +1517,11 @@ class UpgradeDashboard:
         headers = (t('ut_col_version'), compatibility_heading, t('ut_col_notes'))
         status_width = max(len(headers[1]), *(len(t('ut_' + state)) for state in _STYLES),
                            len(t('ut_checking')))
+        installed_short = t('ut_keep_installed_short')
         version_width = min(max(len(headers[0]), *map(len, labels)),
-                            max(len(headers[0]), width - status_width - 19))
+                            max(len(headers[0]), len(installed_short), width - status_width - 19))
         if version_width < len(labels[0]):
-            labels[0] = t('ut_keep_installed_short')
+            labels[0] = installed_short
         notes_width = width - version_width - status_width - 2
         # Reserve a distinct focus panel before assigning the table viewport.
         detail_height = min(12, max(0, (h - 8) // 2)) if details and not leaving else 0
