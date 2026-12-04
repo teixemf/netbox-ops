@@ -28,7 +28,7 @@ from .upgrade_plan import (
     NetBoxPathError, NetBoxPathFinding, NetBoxPathReason, UpgradePlanError, _number,
     required_netbox_path,
 )
-from .upgrade_runtime import LtreeEvidence, probe_ltree
+from .upgrade_runtime import LtreeEvidence, LtreeObservation, probe_ltree
 from .upgrade_ui import UpgradeContext, discover_context, official_tags
 
 # One evaluation is bounded; the caller can continue with another request.
@@ -95,6 +95,14 @@ class StagePythonAssessment:
     @property
     def status(self) -> str:
         return {'installed': 'supported', 'disjoint': 'conflict'}.get(self.feasibility.status, 'warning')
+
+
+@dataclass(frozen=True)
+class TargetEvidence(CompatibilityEvidence):
+    """Presentation provenance for a preliminary assessment only."""
+
+    kind: str
+    stage: str | None
 
 
 @dataclass(frozen=True)
@@ -192,12 +200,13 @@ def discover_target_context(cfg: Configuration, *, progress=None,
     return context
 
 
-def _evidence(source: str, detail: str, status: str) -> CompatibilityEvidence:
+def _evidence(source: str, detail: str, status: str, *, kind=None, stage=None) -> CompatibilityEvidence:
     # Evidence is untrusted text, not terminal markup or an instruction.
     def clean(value):
         sanitized = ''.join(c if c.isprintable() else ' ' for c in value)[:512]
         return value if sanitized == value else sanitized
-    return CompatibilityEvidence(clean(source), clean(detail), status)
+    args = (clean(source), clean(detail), status)
+    return TargetEvidence(*args, kind, stage) if kind else CompatibilityEvidence(*args)
 
 
 def _status(items) -> str:
@@ -568,11 +577,12 @@ class TargetModel:
                                         detail=item.detail, installed=item.installed or '?', required=item.required)
                 source = diagnostic_prefix(stage, item.name)
                 status = {'ok': 'supports', 'blocked': 'blocks', 'unknown': 'unknown'}[item.status]
-                evidence.append(_evidence(source, detail, status))
+                evidence.append(_evidence(source, detail, status, kind=item.name, stage=stage))
         if ltree is not None:
             for detail in ltree.details:
                 evidence.append(_evidence('PostgreSQL ltree', detail,
-                                          'supports' if ltree.status == 'installed' else 'unknown'))
+                                          'supports' if ltree.status == 'installed' else 'unknown',
+                                          kind='ltree_observation' if isinstance(detail, LtreeObservation) else 'ltree_diagnostic'))
         assess_python = selection != self.installed or self.runtime_changed
         incomplete_inventory = self.context.plugin_selection_incomplete
         unchanged_runtime = target == self.installed.netbox and not self.runtime_changed

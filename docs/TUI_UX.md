@@ -62,13 +62,13 @@ Plugins
   example-plugin     1.0.0      *2.0.0     Warning
 Components: 2 | Changes: 2
 UPGRADE OPERATIONS
-[Suggest targets] [Reset targets] [Validate] [Refresh]
+[Suggest targets] [Reset targets] [Validate] [Rediscover]
  Review and execute
 COMPONENT DETAILS                 UPGRADE PLAN
 example-plugin                    Plan: Not checked
 1.0.0 -> 2.0.0                   NetBox: 4.4.9 -> 4.7.6
 Warning                           Stages: ?
-Q Quit | Esc Back | Enter Open | Tab Actions | D Plan | E Evidence | P Pins | F5 Refresh
+Q Quit | Esc Back | Enter Open | Tab Actions | D Details | E Evidence | P Pins | F5 Rediscover
 ```
 
 The aligned table sizes columns to content and groups Core and Plugins without
@@ -79,8 +79,7 @@ headings on short terminals. Enabled actions have brackets; a disabled
 focused action keeps its muted label and a distinct focus marker. Details
 remain accessible with D, including complete prerequisite reasons and stage evidence.
 An asterisk marks a changed target, not a checkbox. Move with arrows/j/k,
-Home/End and Page Up/Down. Enter opens the version picker, D opens scrollable
-the plan overview, E opens complete technical evidence (including the fingerprint),
+Home/End and Page Up/Down. Enter opens the version picker, D Details opens the scrollable plan overview, E opens complete technical evidence (including the fingerprint),
 P reviews local pins, and Tab or Shift+Tab switches between rows and actions.
 The plan overview prioritizes readiness, blockers and required actions ahead of
 warnings and stage validation. A contextual Review pins action appears only for
@@ -115,10 +114,22 @@ artifact layouts, missing, ambiguous or dynamic declarations remain uncertain. T
 resolver and execution-time review remain mandatory.
 D opens complete evidence, F5 refreshes the picker listing and retries
 assessments within the inventory session, Enter selects and Esc cancels.
-Dashboard F5 refreshes the inventory and official NetBox releases. The
+Dashboard F5 Rediscover reads the inventory and official NetBox releases again. The
 footer lists the shortcuts available in the current state. Cancellation may wait for a bounded in-flight lookup
 to finish before reusing the model. Discovery failure still permits retaining
 the installed version. Incomplete evidence is not approval.
+The picker keeps short reason categories in Notes and shows the focused
+version's reasons and actions in Component Details. D Details exposes full
+evidence when the panel cannot show all findings.
+
+Ordinary re-entry during the same TUI process reuses the accepted preliminary
+snapshot and selected targets. Completed discovery awaiting review still
+requires Enter. Leaving the dashboard discards exact validation and approval.
+Canceled work never becomes a reusable result. A relevant mutation attempt
+or a detectable change to the config or installation binding requires
+Rediscover. This does not monitor external changes; exact validation and
+locked execution-time checks remain authoritative.
+
 Upgrade NetBox opens directly into the planned changes dashboard. Operations
 stay immediately below the scrollable target table. Reserve rows for overall
 readiness, the primary reason and the footer before expanding the table.
@@ -147,7 +158,7 @@ fingerprints, technical fields such as `Requires-Dist` and `search_path`, and
 literal confirmation tokens retain their original values. Evidence supplied
 without a local diagnostic category is shown as technical data in PT-PT.
 The CLI and plan fingerprints retain their existing English text representation.
-Entry, refresh and explicit suggestions use a
+First entry, explicit rediscovery and suggestions use a
 separate discovery progress view with PROGRESS, TASKS / STATUS and RESULT.
 Show observed inventory, release lookup, suggestions and assessment states,
 with a completed-task count and no invented progress. Discovery without findings
@@ -174,7 +185,7 @@ termination of a running external command.
 Initial suggestions and reassessment run in a single bounded read-only worker;
 while it runs, changes and execution are disabled. Suggest continues a partial
 search or explicitly recomputes plugin targets without changing NetBox.
-Reset restores installed versions; refresh preserves valid intent and clears
+Reset restores installed versions; rediscovery preserves valid intent and clears
 review. Full validation derives the exact changed pins and existing operation.
 A failed local requirements check names the affected package, declaration,
 installed version, stage, reason and next action in both CLI and TUI.

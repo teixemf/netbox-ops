@@ -132,6 +132,9 @@ class CursesMenu:
         self._backup_result_offset = 0
         self._backup_result_focus = False
         self._backup_scroll_limits = (0, 0)
+        self._upgrade_session = None
+        self._upgrade_worker = None
+        self._upgrade_epoch = 0
 
     def _init_screen(self) -> None:
         self.stdscr.keypad(True)
@@ -863,6 +866,7 @@ class CursesMenu:
         completed: list[tuple[str, str]] = []
         failure: str | None = None
         try:
+            self._invalidate_upgrade_session()
             completed, failure = perform_service_batch(
                 systemd, action, ordered,
                 on_progress=lambda stage, done, total, name, info:
@@ -1284,6 +1288,9 @@ class CursesMenu:
         finally:
             self.stdscr.timeout(-1)
 
+    def _invalidate_upgrade_session(self):
+        self._upgrade_epoch += 1
+
     def _upgrade_menu(self) -> None:
         """Open the unified version-target management screen."""
         from .upgrade_dashboard import UpgradeDashboard
@@ -1340,6 +1347,7 @@ class CursesMenu:
         prompt = self.t('upgrade_confirm_unknowns')
         if unknowns and not self._confirm_token(title, prompt, 'UNCERTAIN', summary=[(prompt, 'warning')]):
             return False
+        self._invalidate_upgrade_session()
         result = self._upgrade_job(title, lambda report: execute_plan(
             cfg, operation, plan, fingerprint=plan.fingerprint,
             acknowledge_unknowns=unknowns, health_url=url, authorization=auth or None,
@@ -1387,6 +1395,7 @@ class CursesMenu:
                                            target_names=review.selected):
                     return False
                 try:
+                    self._invalidate_upgrade_session()
                     apply_pin_review(review, review.fingerprint)
                 except PluginInventoryError as exc:
                     self._show_lines(title, [(self.t('upgrade_error', message=str(exc)), 'failure')])
@@ -1582,6 +1591,7 @@ class CursesMenu:
                             self._put(i, 3, safe_text(line)[:max(1, w - 6)], 'muted')
                         self.stdscr.refresh()
 
+                self._invalidate_upgrade_session()
                 result = execute_review(review, review.token, self.t, progress)
                 self._flush_input()
                 if result == HANDOFF_EXIT:
@@ -2708,6 +2718,7 @@ class CursesMenu:
                             if unknown:
                                 opts['accept_unknown'] = True
                             return manager.restore(item.kind, item.path, **opts)
+                        self._invalidate_upgrade_session()
                         self._run_backup_job(self.t('nbo_restore_choose'), restore_worker,
                                              tasks=restore_tasks(entry.kind, only))
                         reload_inventory()

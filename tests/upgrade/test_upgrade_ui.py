@@ -574,7 +574,7 @@ class UpgradeTuiTests(InterfaceFixture):
                 plugin = next(y for y, _, text, _ in frame if text == '  example-plugin')
                 self.assertEqual((heading, plugin), (netbox + 2, netbox + 3))
                 counts = next(y for y, _, text, _ in frame if menu.t('ut_counts', count=2, changed=2) in text)
-                self.assertEqual(counts, plugin + 1)
+                self.assertEqual(counts, plugin + 2)
                 self.assertTrue(any(y == netbox and attr == curses.A_REVERSE and len(text) < 100
                                     for y, _, text, attr in frame))
                 self.assertLess(next(y for y, _, text, _ in frame if text == menu.t('ut_operations')), 15)
@@ -925,6 +925,137 @@ class UpgradeTuiTests(InterfaceFixture):
                     dashboard._draw_picker(*arguments, leaving=True)
                     self.assertEqual(' '.join(footer()), t('ut_picker_returning'))
 
+    def test_missing_ltree_summary_uses_one_failure_and_keeps_context(self):
+        from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
+
+        for language in LANGUAGES:
+            dashboard, menu = self._dashboard(dimensions=(16, 50), language=language)
+            model = dashboard.model
+            model.context = replace(model.context, tags=('v4.7.3', 'v4.4.0'), cfg=self.cfg, postgres='16.16')
+            model.netbox_versions = ('4.7.3',)
+            model.select(None, '4.7.3')
+            observations = tuple(LtreeObservation('{prefix}: {message}', 'prefix', prefix=name,
+                                                   message='installed=False')
+                                 for name in ('service 1', 'migration 1', 'service 2', 'migration 2'))
+            model._ltree_probe = Mock(return_value=LtreeEvidence(
+                'missing', observations, server_version_num=160016))
+            dashboard.snapshot = model.evaluate(model.request())
+            self.assertTrue(model.accept(dashboard.snapshot))
+            dashboard._discovery_screen = 'full'
+            dashboard._discovery_states = dict.fromkeys(('inventory', 'releases', 'suggestions', 'assessment'), 'done')
+            dashboard._discovery_states['assessment'] = 'review'
+            self.assertFalse(dashboard._discovery_can_retry())
+            summary = dashboard._discovery_result_lines()
+            blockers = [(line, style) for line, style in summary if 'ltree.control' in line]
+            self.assertEqual(len(blockers), 1)
+            text, style = blockers[0]
+            self.assertEqual(style, 'failure')
+            self.assertIn('16.16', text)
+            self.assertEqual(text.count('4.7.3'), 1)
+            self.assertIn(menu.t('ut_ltree_after_continue'), text)
+            self.assertNotIn('installed=False', str(summary))
+            full = dashboard._discovery_result_lines(full=True)
+            self.assertEqual(sum('installed=False' in line and style == 'muted' for line, style in full), 4)
+            self.assertIn('postgresql16-contrib', str(full))
+            self.assertIn('postgresql-16', str(full))
+            self.assertIn('postgresql-contrib', str(full))
+            menu.colors.update(failure=101, warning=102)
+            wrapped = menu._backup_wrap(text, 44)
+            found = set()
+            for offset in range(len(wrapped)):
+                dashboard._discovery_result_offset = offset
+                dashboard._draw_discovery()
+                for y, _, line, attr in menu.stdscr.frames[-1]:
+                    if y in (12, 13) and line in wrapped:
+                        self.assertEqual(attr, 101)
+                        found.add(line)
+            self.assertEqual(found, set(wrapped))
+            model._ltree_probe.assert_called_once()
+
+    def test_menu_roundtrip_reuses_only_quiescent_preliminary_state(self):
+        from concurrent.futures import Future
+        from netbox_ops.upgrade_dashboard import UpgradeDashboard
+
+        initial, menu = self._dashboard()
+        model = initial.model
+        model.context = replace(model.context, cfg=self.cfg)
+        observed = Mock(wraps=model.evaluate)
+        model.evaluate = observed
+
+        def submit(fn, *args, **kwargs):
+            result = Future()
+            result.set_result(fn(*args, **kwargs))
+            return result
+
+        with (patch('netbox_ops.upgrade_dashboard.load_config', return_value=self.cfg) as config,
+              patch('netbox_ops.upgrade_dashboard.discover_target_context', return_value=model.context) as discovery,
+              patch('netbox_ops.upgrade_dashboard.TargetModel', return_value=model),
+              patch('netbox_ops.upgrade_dashboard.ThreadPoolExecutor', return_value=Mock(submit=submit))):
+            for attempt in range(3):
+                menu.stdscr.getch = Mock(return_value=27)
+                dashboard = UpgradeDashboard(menu)
+                dashboard.run()
+                self.assertIsNone(dashboard.plan)
+                self.assertFalse(dashboard._enabled('execute'))
+                self.assertIs(menu._upgrade_session.model, model)
+                if attempt == 0:
+                    first_snapshot = menu._upgrade_session.snapshot
+                else:
+                    self.assertIs(menu._upgrade_session.snapshot, first_snapshot)
+            discovery.assert_called_once()
+            config.assert_called_once()
+            observed.assert_called_once()
+            state = menu._upgrade_session
+            restored = UpgradeDashboard(menu)
+            restored._restore_session(state)
+            restored.plan = self.build(*restored.model.selection.plan_arguments(restored.model.installed))
+            restored.plan_selection = restored.model.selection
+            self.assertTrue(restored._enabled('execute'))
+            fresh = UpgradeDashboard(menu)
+            fresh._restore_session(restored._save_session())
+            self.assertFalse(fresh._enabled('execute'))
+            self.assertTrue(fresh._enabled('validate'))
+            self.assertIs(fresh.snapshot, first_snapshot)
+            previous_path = menu.config_path
+            menu.config_path = previous_path.with_name('different-fixture.json')
+            fresh = UpgradeDashboard(menu)
+            fresh._restore_session(state)
+            self.assertTrue(fresh._stale)
+            self.assertIsNone(fresh._intent)
+            menu.config_path = previous_path
+            menu._invalidate_upgrade_session()
+            menu._upgrade_menu()
+            self.assertTrue(menu._upgrade_session.stale)
+            self.assertIsNone(menu._upgrade_session.snapshot)
+            discovery.assert_called_once()
+
+    def test_pending_discovery_is_not_reused_or_overlapped(self):
+        from concurrent.futures import Future
+        from netbox_ops.upgrade_dashboard import UpgradeDashboard
+
+        _, menu = self._dashboard()
+        pending = Future()
+        pending.set_running_or_notify_cancel()
+        pool = Mock()
+        pool.submit.return_value = pending
+        with patch('netbox_ops.upgrade_dashboard.ThreadPoolExecutor', return_value=pool):
+            menu.stdscr.getch = Mock(return_value=27)
+            first = UpgradeDashboard(menu)
+            first.run()
+            self.assertTrue(first.cancel.is_set())
+            self.assertTrue(menu._upgrade_session.interrupted)
+            self.assertIsNone(menu._upgrade_session.model)
+            self.assertIs(menu._upgrade_worker, pending)
+            menu.stdscr.getch = Mock(side_effect=[curses.KEY_F5, 27])
+            menu._upgrade_menu()
+            pool.submit.assert_called_once()
+            pending.set_result((None, self.context))
+            menu.stdscr.getch = Mock(return_value=27)
+            menu._upgrade_menu()
+            self.assertIsNone(menu._upgrade_worker)
+            self.assertIsNone(menu._upgrade_session.snapshot)
+            pool.submit.assert_called_once()
+
     def test_picker_notes_prioritize_real_blocking_reason(self):
         from netbox_ops.plugin_compatibility import CompatibilityEvidence
         from netbox_ops.upgrade_targets import TargetAssessment, TargetRow
@@ -936,7 +1067,11 @@ class UpgradeTuiTests(InterfaceFixture):
         ))
         row = TargetRow(None, '4.4.0', '4.4.2', assessment)
         notes = dashboard._picker_notes(row, '4.4.2', None, '4.4.2')
-        self.assertTrue(notes.startswith('Python: requires >=3.14'))
+        self.assertTrue(notes.startswith(dashboard.t('ut_note_runtime_blocks', name='Python')))
+        self.assertIn(dashboard.t('ut_note_reason_unknown'), notes)
+        self.assertNotIn('requires >=3.14', notes)
+        self.assertIn('requires >=3.14', str(dashboard._picker_detail_lines(row)))
+        self.assertIn('metadata missing', str(dashboard._picker_detail_lines(row)))
         self.assertIn(dashboard.t('ut_note_latest'), notes)
 
     def test_pickers_continue_same_window_and_confirm_the_focused_version(self):

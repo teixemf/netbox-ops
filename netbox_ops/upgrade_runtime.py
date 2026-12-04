@@ -7,7 +7,7 @@ import os
 import pwd
 import re
 import subprocess
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -184,12 +184,28 @@ else:
 """ % _LTREE_SQL
 
 
+class LtreeObservation(UpgradeMessage):
+    """A successful catalogue observation, separate from a probe failure."""
+
+
 @dataclass(frozen=True)
 class LtreeEvidence:
     status: str
     details: tuple[str, ...] = ()
     identity: str = ''
     admin_port: int | None = None
+    server_version_num: int | None = field(default=None, compare=False, repr=False)
+
+    @property
+    def server_version(self) -> str | None:
+        version = self.server_version_num
+        if type(version) is not int or not 10000 <= version <= 999999:
+            return None
+        major, minor = divmod(version, 10000)
+        if major < 10:
+            middle, patch = divmod(minor, 100)
+            return f'{major}.{middle}.{patch}'
+        return f'{major}.{minor}'
 
 
 # A narrow administrative path: explicit local Unix socket, postgres peer
@@ -279,6 +295,7 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
     """Match the backup database and check the service and migration roles."""
     rows = []
     details = []
+    versions = set()
     identity = ''
     try:
         expected = sql(_IDENTITY_SQL, database=cfg.database, cfg=cfg)
@@ -328,10 +345,11 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
                 # Only catalogue fields; never subprocess errors or connection strings.
                 fields = tuple(''.join(c if c.isprintable() else '?' for c in x)[:160]
                                for x in (version, role, session, schema, search, extension))
-                details.append(diagnostic_prefix(prefix, f'PostgreSQL={fields[0]}, role={fields[1]}, '
-                               f'session={fields[2]}, schema={fields[3]}, search_path={fields[4]}, '
-                               f'extension_schema={fields[5]}, installed={installed}, '
-                               f'usable={usable}, available={available}, install_allowed={permitted}'))
+                observation = (f'PostgreSQL={fields[0]}, role={fields[1]}, session={fields[2]}, '
+                               f'schema={fields[3]}, search_path={fields[4]}, extension_schema={fields[5]}, '
+                               f'installed={installed}, usable={usable}, available={available}, install_allowed={permitted}')
+                details.append(LtreeObservation('{prefix}: {message}', 'prefix', prefix=prefix, message=observation))
+                versions.add(int(version) if re.fullmatch(r'[0-9]{5,6}', version) else None)
                 rows.append((migration, schema, installed, usable, available, permitted, usage, address))
     except subprocess.TimeoutExpired:
         return LtreeEvidence('unknown', (*details, UpgradeMessage('Read-only database/runtime probe timed out', 'probe_timeout')), identity)
@@ -362,4 +380,5 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
                 admin_port = port
         except (ValueError, IndexError, UpgradeExecutionError):
             pass  # The native path remains blocked; no speculative admin action.
-    return LtreeEvidence(status, tuple(details), identity, admin_port)
+    version = next(iter(versions)) if len(versions) == 1 else None
+    return LtreeEvidence(status, tuple(details), identity, admin_port, version)
