@@ -5,6 +5,7 @@ import curses
 import io
 import os
 import subprocess
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout, redirect_stderr
@@ -38,11 +39,14 @@ from tests.helpers.fake_screen import FakeScreen
 
 class InterfaceFixture(unittest.TestCase):
     def setUp(self):
-        root = Path('/opt/netbox')
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        python = root / 'venv/bin/python'
+        python.parent.mkdir(parents=True)
+        python.touch()
         self.installation = GitNetBoxInstallation(
             root, '4.4.0', 'a' * 40, 'v4.4.0', 'HEAD',
             'https://github.com/netbox-community/netbox.git',
-            root / 'venv/bin/python', '3.12.3', (), (),
+            python, '3.12.3', (), (),
         )
         self.inventory = PluginInventory(
             root, 'hash', (DeclaredRequirement(1, 'django', 'pinned', '5.2.6'),), (
@@ -466,12 +470,13 @@ class UpgradeTuiTests(InterfaceFixture):
         return TargetModel(self.context, fetcher=fetch, docs_fetcher=lambda *_: None)
 
     def _dashboard(self, keys=(), dimensions=(24, 100), language='en'):
-        from netbox_ops.upgrade_dashboard import UpgradeDashboard
+        from netbox_ops.upgrade_dashboard import UpgradeDashboard, _session_binding
 
         menu = CursesMenu(FakeScreen(keys, dimensions=dimensions), Translator(language))
         dashboard = UpgradeDashboard(menu)
         dashboard.cfg = self.cfg
         dashboard.model = self._target_model()
+        dashboard._binding = _session_binding(menu.config_path, self.installation)
         return dashboard, menu
 
     def _run_dashboard(self, dashboard, menu):
@@ -730,7 +735,7 @@ class UpgradeTuiTests(InterfaceFixture):
                 pool = Mock()
                 pool.submit.return_value = Future()
                 dashboard._discover(pool)
-                pool.submit.return_value.set_result((self.cfg, blocked))
+                pool.submit.return_value.set_result((self.cfg, blocked, dashboard._binding))
                 pool.submit.return_value = Future()
                 dashboard._poll(pool)
                 self.assertEqual(dashboard.model.selection.netbox, '4.4.1')
@@ -753,7 +758,7 @@ class UpgradeTuiTests(InterfaceFixture):
                 strict.assert_not_called()
                 pool.submit.return_value = Future()
                 dashboard._discovery_key(curses.KEY_F5, pool)
-                pool.submit.return_value.set_result((self.cfg, self.context))
+                pool.submit.return_value.set_result((self.cfg, self.context, dashboard._binding))
                 pool.submit.return_value = Future()
                 dashboard._poll(pool)
                 dashboard.future = None
@@ -953,6 +958,9 @@ class UpgradeTuiTests(InterfaceFixture):
             self.assertIn('16.16', text)
             self.assertEqual(text.count('4.7.3'), 1)
             self.assertIn(menu.t('ut_ltree_after_continue'), text)
+            self.assertIn(menu.t('ut_ltree_provider_hint'), text)
+            for package in ('postgresql16-contrib', 'postgresql-contrib', 'postgresql-16'):
+                self.assertIn(package, text)
             self.assertNotIn('installed=False', str(summary))
             full = dashboard._discovery_result_lines(full=True)
             self.assertEqual(sum('installed=False' in line and style == 'muted' for line, style in full), 4)
@@ -971,6 +979,16 @@ class UpgradeTuiTests(InterfaceFixture):
                         found.add(line)
             self.assertEqual(found, set(wrapped))
             model._ltree_probe.assert_called_once()
+            for version_num in (None, 150001):
+                with self.subTest(version=version_num):
+                    core, *others = dashboard.snapshot.rows
+                    ltree = replace(core.assessment.ltree, server_version_num=version_num)
+                    row = replace(core, assessment=replace(core.assessment, ltree=ltree))
+                    dashboard.snapshot = replace(dashboard.snapshot, rows=(row, *others))
+                    lines = dashboard._discovery_result_lines()
+                    self.assertTrue(any(menu.t('ut_ltree_provider_fallback') in line and style == 'failure'
+                                        for line, style in lines))
+                    self.assertNotIn('postgresql16-contrib', str(lines))
 
     def test_menu_roundtrip_reuses_only_quiescent_preliminary_state(self):
         from concurrent.futures import Future
@@ -1055,6 +1073,160 @@ class UpgradeTuiTests(InterfaceFixture):
             self.assertIsNone(menu._upgrade_worker)
             self.assertIsNone(menu._upgrade_session.snapshot)
             pool.submit.assert_called_once()
+
+    def test_discovery_rejects_changed_or_unverifiable_results_before_assessment(self):
+        from netbox_ops.upgrade_dashboard import UpgradeDashboard
+
+        for transition in ('config before observation', 'config after observation',
+                           'checkout after observation', 'missing checkout'):
+            with self.subTest(transition=transition):
+                _, menu = self._dashboard()
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary).resolve()
+                    config = root / 'config.json'
+                    config.write_text('fixture')
+                    checkout = root / 'netbox'
+                    checkout.mkdir()
+                    python = checkout / 'python'
+                    python.touch()
+                    menu.config_path = config
+                    installation = replace(self.installation, root=checkout, python=python)
+                    context = replace(self.context, installation=installation)
+
+                    def discover(_cfg, *, progress, cancelled):
+                        if transition == 'config before observation':
+                            config.write_text('changed config')
+                        if transition == 'missing checkout':
+                            python.unlink()
+                            checkout.rmdir()
+                        progress('inventory', 'done', context)
+                        if transition == 'config after observation':
+                            config.write_text('changed config')
+                        if transition == 'checkout after observation':
+                            (checkout / 'new-file').touch()
+                        return context
+
+                    dashboard = UpgradeDashboard(menu)
+                    with (patch('netbox_ops.upgrade_dashboard.load_config', return_value=self.cfg),
+                          patch('netbox_ops.upgrade_dashboard.discover_target_context', side_effect=discover),
+                          patch('netbox_ops.upgrade_dashboard.TargetModel') as create,
+                          ThreadPoolExecutor(max_workers=1) as pool):
+                        dashboard._discover(pool, 'suggest')
+                        dashboard.future.result()
+                        dashboard._poll(pool)
+                    create.assert_not_called()
+                    self.assertIsNone(dashboard.model)
+                    self.assertIsNone(dashboard.snapshot)
+                    self.assertTrue(dashboard._enabled('refresh'))
+                    self.assertFalse(dashboard._enabled('validate'))
+                    self.assertFalse(dashboard._enabled('execute'))
+
+    def test_stale_and_cancelled_intent_is_only_remapped_on_same_binding(self):
+        from concurrent.futures import Future
+        from netbox_ops.upgrade_dashboard import UpgradeDashboard, _session_binding
+        from netbox_ops.upgrade_targets import TargetModel
+
+        cases = ('same binding mutation', 'same binding cancel', 'changed while away',
+                 'changed before explicit rediscovery', 'different installation')
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                initial, menu = self._dashboard()
+                template = initial.model
+                menu.config_path = Path(temporary).resolve() / 'config.json'
+                menu.config_path.write_text('initial')
+                initial._binding = _session_binding(menu.config_path, self.installation)
+                initial.model.select(None, '4.4.1')
+                if case != 'same binding mutation':
+                    initial.future = Future()
+                    initial.future.set_running_or_notify_cancel()
+                else:
+                    menu._invalidate_upgrade_session()
+                state = initial._save_session()
+                self.assertTrue(state.stale)
+                self.assertEqual(state.intent.netbox, '4.4.1')
+                self.assertIsNotNone(state.binding)
+                if initial.future:
+                    initial.future.set_result(None)
+                    menu._upgrade_worker = None
+                if case == 'changed while away':
+                    menu.config_path.write_text('new config while away')
+                dashboard = UpgradeDashboard(menu)
+                dashboard._restore_session(state)
+                self.assertFalse(dashboard._enabled('validate'))
+                self.assertFalse(dashboard._enabled('execute'))
+                if case == 'changed while away':
+                    self.assertIsNone(dashboard._intent)
+                if case == 'changed before explicit rediscovery':
+                    menu.config_path.write_text('new config after re-entry')
+
+                context = self.context
+                if case == 'different installation':
+                    different = Path(temporary).resolve() / 'other'
+                    different.mkdir()
+                    interpreter = different / 'python'
+                    interpreter.touch()
+                    context = replace(context, installation=replace(
+                        context.installation, root=different, python=interpreter))
+
+                def create(ctx, **kwargs):
+                    return TargetModel(ctx, fetcher=template._fetcher, docs_fetcher=template._docs_fetcher, **kwargs)
+
+                with (patch('netbox_ops.upgrade_dashboard.load_config', return_value=self.cfg),
+                      patch('netbox_ops.upgrade_dashboard.discover_target_context', return_value=context),
+                      patch('netbox_ops.upgrade_dashboard.TargetModel', side_effect=create) as factory,
+                      ThreadPoolExecutor(max_workers=1) as pool):
+                    dashboard._discover(pool)
+                    dashboard.future.result()
+                    dashboard._poll(pool)
+                    if case == 'different installation':
+                        factory.assert_not_called()
+                        self.assertTrue(dashboard._stale)
+                        self.assertIsNone(dashboard._intent)
+                        dashboard._discover(pool)
+                        dashboard.future.result()
+                        dashboard._poll(pool)
+                    if dashboard.future is not None:
+                        dashboard.future.result()
+                        dashboard._poll(pool)
+                expected = '4.4.1' if case.startswith('same binding') else '4.4.2'
+                self.assertEqual(dashboard.model.selection.netbox, expected)
+                self.assertFalse(dashboard._enabled('execute'))
+
+    def test_picker_renders_runtime_bounds_before_provenance(self):
+        from netbox_ops.plugin_compatibility import CompatibilityEvidence
+        from netbox_ops.upgrade_messages import UpgradeMessage
+        from netbox_ops.upgrade_targets import TargetAssessment, TargetRow
+
+        unbounded = UpgradeMessage('unbounded', 'range_unbounded')
+        for language in LANGUAGES:
+            for dimensions in ((16, 50), (45, 160)):
+                for minimum, maximum, key in (
+                    ('4.5.0', unbounded, 'minimum'), (unbounded, '4.4.1', 'maximum'),
+                    ('4.5.0', '4.7.0', 'range'),
+                ):
+                    with self.subTest(language=language, dimensions=dimensions, key=key):
+                        dashboard, menu = self._dashboard(dimensions=dimensions, language=language)
+                        message = UpgradeMessage(
+                            'Runtime constraint for {netbox_version}: {minimum} to {maximum}',
+                            'netbox_runtime_conflict', netbox_version='4.4.2', minimum=minimum, maximum=maximum)
+                        source = 'https://example.invalid/release'
+                        assessment = TargetAssessment('conflict', 'verified', (
+                            CompatibilityEvidence(source, message, 'blocks'),
+                            CompatibilityEvidence('Release', 'Separate synthetic warning', 'warns'),
+                            CompatibilityEvidence('Metadata', 'Independent unknown', 'unknown'),
+                        ))
+                        row = TargetRow('example-plugin', '1.0.0', '3.0.0', assessment)
+                        dashboard._draw_picker('Plugin', [row], 0, 0, None, None, None, False, ())
+                        frame = ' '.join(text for _, _, text, _ in menu.stdscr.frames[-1])
+                        expected = menu.t('ut_picker_netbox_' + key, netbox_version='4.4.2',
+                                          minimum=minimum, maximum=maximum)
+                        self.assertIn(expected, frame)
+                        self.assertNotIn(source, frame)
+                        self.assertIn(menu.t('ut_note_netbox_range'), frame)
+                        full = str(dashboard._component_lines(row, picker=True))
+                        self.assertIn(source, full)
+                        self.assertIn('Separate synthetic warning', full)
+                        self.assertIn('Independent unknown', full)
 
     def test_picker_notes_prioritize_real_blocking_reason(self):
         from netbox_ops.plugin_compatibility import CompatibilityEvidence
