@@ -1,13 +1,15 @@
 """Read-only runtime preflight tests with all external processes mocked."""
+import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from netbox_ops.config import Configuration
 from netbox_ops.upgrade_execution import UpgradeExecutionError, validate_netbox_only_pins
-from netbox_ops.upgrade_runtime import validate_upgrade_runtime
+from netbox_ops.upgrade_runtime import LtreeObservation, probe_ltree, validate_upgrade_runtime
 
 
 class RuntimeTests(unittest.TestCase):
@@ -92,6 +94,30 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaises(UpgradeExecutionError):
                 self.verify()
         self.runner.assert_not_called()
+
+    def test_ltree_missing_uses_agreed_server_version_and_marks_only_observations(self):
+        for versions, expected in ((['160016'] * 4, '16.16'),
+                                   (['150001'] * 3 + ['160016'], None),
+                                   (['malformed'] * 4, None)):
+            with self.subTest(versions=versions):
+                self.runner.reset_mock()
+                self.runner.side_effect = [
+                    SimpleNamespace(returncode=0, stdout=json.dumps([
+                        'netbox|5432|1234.5', version, 'role', 'role', 'public',
+                        'public', '', False, False, False, False, True, '127.0.0.1',
+                    ]))
+                    for version in versions
+                ]
+                administrative = Mock()
+                result = probe_ltree(self.cfg, self.installation, runner=self.runner,
+                                     discover=self.discover, sql=self.sql, admin_probe=administrative)
+                self.assertEqual(result.status, 'missing')
+                self.assertEqual(result.server_version, expected)
+                self.assertEqual(len(result.details), 4)
+                self.assertTrue(all(isinstance(line, LtreeObservation) for line in result.details))
+                self.assertEqual(result, replace(result, server_version_num=None))
+                self.assertEqual(self.runner.call_count, 4)
+                administrative.assert_not_called()
 
     def test_probe_failure_does_not_disclose_environment(self):
         self.runner.side_effect = OSError('never log this')

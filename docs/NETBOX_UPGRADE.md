@@ -65,11 +65,23 @@ them. Arbitrary source-only packages remain unsupported.
 
 ### PostgreSQL ltree
 
+If discovery finds missing extension files, it shows the running PostgreSQL
+version when the existing catalogue observations agree. Ask the DBA to check
+the provider of `ltree.control` for that server and verify or restore the files.
+For PostgreSQL 16, conditional examples include Ubuntu 24.04's
+[`postgresql-16`](https://packages.ubuntu.com/noble/all/postgresql-16/filelist),
+[PGDG's EL9 `postgresql16-contrib`](https://download.postgresql.org/pub/repos/yum/16/redhat/rhel-9-x86_64/)
+and [RHEL 9 AppStream's `postgresql-contrib`](https://docs.redhat.com/en-us/documentation/red_hat_enterprise_linux/9/html/package_manifest/repositories)
+for PostgreSQL 16. The application cannot identify the server's package
+origin from this probe. A missing file does not establish that a package is
+uninstalled. D Details retains the service and migration observations. After
+the DBA resolves the file issue, enter the dashboard and use F5 Rediscover.
+
 Target discovery lazily runs the existing read-only database/runtime probe once
 per discovery context when a reviewed target requires ltree. It distinguishes
 installed and usable, available for native migration, missing extension files,
 permissions, unusable schema/type, identity mismatch and unverified results.
-Refresh repeats the probe. Preliminary evidence cannot authorize creation;
+Rediscover repeats the probe. Preliminary evidence cannot authorize creation;
 validation, approval and execution-time checks remain independent.
 
 For NetBox 4.7 and later, the plan checks the extension in the verified
@@ -97,9 +109,7 @@ database backup, rechecks the identity and executes only the guarded
 extension creation transaction. No service restart or role changes are
 performed by this separate action. Recalculate the upgrade plan afterward.
 
-If the files are missing, ask the DBA to install the matching PostgreSQL
-extension package on the actual server. For an unverified or remote
-administrative connection, insufficient privileges, or an unusable existing
+For an unverified or remote administrative connection, insufficient privileges, or an unusable existing
 extension, ask the DBA to review the evidence; do not drop or move an
 extension. netbox-ops never installs OS packages or grants privileges.
 After an unsuccessful installation attempt, inspect the reported database
@@ -381,7 +391,7 @@ in the component details. **D** shows the paths for all affected plugins and
 **E** exposes full evidence. Validation review and the CLI preview display the
 same findings for the exact versions under review. Use CLI `--details` for the
 observed Python, configured plugin modules and the list of notes inspected.
-Dashboard **F5** refreshes both the observations and the documentary review.
+Dashboard **F5 Rediscover** repeats both the observations and the documentary review.
 A neutral unchanged selection needs no documentary requests. A reviewed rule
 can apply to an unchanged plugin when the NetBox version changes.
 
