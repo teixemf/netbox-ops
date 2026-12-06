@@ -680,7 +680,6 @@
   "ut_ltree_migration_probe_short": "ltree: migration read-only DB probe failed",
   "ut_ltree_check_dba": "Verify database access with the DBA.",
   "ut_ltree_review_dba": "D Details · verify DB access with DBA",
-  "ut_discovery_prepared": "Done",
   "ut_discovery_finished": "Discovery finished",
   "ut_discovery_complete_review": "Discovery complete — review releases",
   "ut_discovery_reason_unavailable": "No specific diagnostic was recorded",

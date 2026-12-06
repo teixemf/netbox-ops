@@ -1761,6 +1761,7 @@ class UpgradeTuiTests(InterfaceFixture):
         self.assertEqual(dashboard._correctable_pins(), {'example-plugin'})
         self.assertIn('pins', dashboard._actions())
         self.assertTrue(dashboard._enabled('pins'))
+        self.assertIn((menu.t('ut_pin_review_from_plan'), 'warning'), dashboard._overview_lines())
         inventory = replace(self.inventory, local_pin_names=('example-plugin',))
         pool = Mock()
         with (patch('netbox_ops.upgrade_dashboard.inspect_git_installation', return_value=self.installation),
@@ -1777,6 +1778,41 @@ class UpgradeTuiTests(InterfaceFixture):
             discover.assert_called_once_with(pool)
             self.assertTrue(dashboard._revalidate_after_pins)
         self.assertFalse(dashboard._enabled('execute'))
+
+    def test_dashboard_details_enter_is_read_only_and_pin_actions_are_explicit(self):
+        from netbox_ops.plugin_compatibility import DependencyPreflight
+        from netbox_ops.upgrade_plan import LocalRequirementDiagnostic, StageDependencyReview
+
+        diagnostic = LocalRequirementDiagnostic('example-plugin', 'example-plugin', '1.0.0',
+                                                '4.4.2', 'unpinned', 'review-pin')
+        report = StageDependencyReview('4.4.2', 'b' * 40, 'hash', (),
+                                       DependencyPreflight('not-run', 'Blocked'), (), 'not-required',
+                                       local_diagnostics=(diagnostic,))
+        for language in LANGUAGES:
+            for keys, expected_reviews in (([ord('d'), 10, 27], 0),
+                                           ([ord('p'), 27], 1),
+                                           ([9, curses.KEY_END, curses.KEY_LEFT, 10, 27, 27], 1)):
+                with self.subTest(language=language, keys=keys):
+                    dashboard, menu = self._dashboard(keys, (45, 160), language)
+                    dashboard.plan = replace(self.build(), blockers=('Review requirements',),
+                                             dependency_reviews=(report,))
+                    dashboard.plan_selection = dashboard.model.selection
+                    self.assertTrue(dashboard._enabled('pins'))
+                    self.assertFalse(dashboard._enabled('execute'))
+                    with (patch.object(dashboard, '_discover'),
+                          patch('netbox_ops.upgrade_dashboard.ThreadPoolExecutor', return_value=Mock()),
+                          patch.object(dashboard, '_review_plan_pins') as review,
+                          patch.object(menu, '_show_lines', wraps=menu._show_lines) as show,
+                          patch.object(menu, '_execute_reviewed_upgrade') as execute):
+                        dashboard.run()
+                    self.assertEqual(review.call_count, expected_reviews)
+                    execute.assert_not_called()
+                    if keys[0] == ord('d'):
+                        show.assert_called_once()
+                        self.assertEqual(show.call_args.args[2], menu.t('ut_read_evidence_hint'))
+                        self.assertIn(('Review requirements', 'failure'), show.call_args.args[1])
+                    else:
+                        show.assert_not_called()
 
     def test_preliminary_ltree_status_is_visible_but_does_not_enable_admin_action(self):
         from netbox_ops.upgrade_discovery import LTREE_PREREQUISITE, Prerequisite
@@ -2043,9 +2079,9 @@ class UpgradeTuiTests(InterfaceFixture):
         import time
 
         with tempfile.TemporaryDirectory() as tmp:
-            for language, monochrome in (('en', False), ('pt', True)):
+            for language, monochrome in (('en', False), ('pt', False), ('en', True), ('pt', True)):
                 with self.subTest(language=language, monochrome=monochrome):
-                    output = Path(tmp) / f'{language}.json'
+                    output = Path(tmp) / f'{language}-{monochrome}.json'
                     master, slave = pty.openpty()
                     env = dict(os.environ, TERM='xterm-256color', LINES='45', COLUMNS='160')
                     env.pop('NO_COLOR', None)

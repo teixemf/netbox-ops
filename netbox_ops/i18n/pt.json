@@ -680,7 +680,6 @@
   "ut_ltree_migration_probe_short": "ltree: falhou leitura de BD da migração",
   "ut_ltree_check_dba": "Verifique o acesso à base de dados com o DBA.",
   "ut_ltree_review_dba": "D Detalhes · verifique o acesso com o DBA",
-  "ut_discovery_prepared": "Feito",
   "ut_discovery_finished": "Descoberta terminada",
   "ut_discovery_complete_review": "Descoberta concluída — rever versões",
   "ut_discovery_reason_unavailable": "Não foi registado um diagnóstico específico",
