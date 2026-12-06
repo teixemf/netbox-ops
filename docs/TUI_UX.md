@@ -39,7 +39,12 @@ Discovery results use a neutral count of observed newer releases and compact
 installed-to-newer rows, aligned when space allows and wrapped on narrow
 terminals. Qualify incomplete catalogue coverage; availability is not
 compatibility. Equivalent successfully completed progress tasks use OK in
-both languages.
+both languages. Service names, component versions and backup archive paths
+are ordinary data, including self-upgrade's installed and selected versions.
+Use the semantic status colour on service state markers/labels, not the
+whole service name. Active progress bars use the existing teal progress
+role; completed task markers remain OK/success. Preserve the special target
+status-cell colour, selection, chart legends and literal confirmation tokens.
 
 ## Confirmation and input panels
 

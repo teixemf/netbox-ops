@@ -886,6 +886,11 @@ class UpgradeTuiTests(InterfaceFixture):
             narrow = dashboard._discovery_result_lines(width=44)
             self.assertIn((long_name, ''), narrow)
             self.assertIn(('  0.7.0 → 1.0.1', ''), narrow)
+            same_versions = ReleaseAvailability('another-long-plugin-name-for-layout', '0.7.0', '1.0.1', 'checked')
+            dashboard.snapshot = replace(result, releases=(*result.releases, same_versions))
+            narrow = dashboard._discovery_result_lines(width=44)
+            self.assertEqual(narrow.count(('  0.7.0 → 1.0.1', '')), 2)
+            dashboard.snapshot = result
             self.assertTrue(dashboard._draw())
             frame = menu.stdscr.frames[-1]
             self.assertEqual(sum(menu.t('nbo_task_state_done') in text and attr == 60
@@ -1943,7 +1948,8 @@ class UpgradeTuiTests(InterfaceFixture):
             frame = ' '.join(text for _, _, text, _ in menu.stdscr.frames[-1])
             self.assertIn('Exact compatibility blocker', frame)
             self.assertIn(menu.t('ut_path_details_key'), frame)
-            self.assertIn(menu.t('ut_pin_review_from_plan')[:40], frame)
+            self.assertIn(f"[{menu.t('ut_action_pins_short')}]", frame)
+            self.assertTrue(dashboard._enabled('pins'))
             self.assertFalse(dashboard._enabled('execute'))
             with patch.object(menu, '_show_lines') as show:
                 dashboard._details(dashboard._rows()[0])

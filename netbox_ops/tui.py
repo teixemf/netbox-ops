@@ -656,7 +656,7 @@ class CursesMenu:
                 if frame:
                     h, w = frame
                     x = 4
-                    self._put(4, x, state.unit, 'title')
+                    self._put(4, x, state.unit)
                     self._put(6, x, f'{self.t("tui_col_state")}: {state.active} ({state.substate})',state_style(state))
                     self._put(7, x, f'{self.t("tui_col_startup")}: {state.enabled}', 'muted')
                     self._put(8, x, f'PID: {state.main_pid}', 'muted')
@@ -820,12 +820,12 @@ class CursesMenu:
         h, w = frame
         self._put(3, 3, self.t('action_target', action=self.t('action_' + action), names=name))
         self._put(4, 3, self.t('tui_progress_count', done=completed, total=total),
-                  'failure' if stage == 'error' or failed else 'title')
+                  'failure' if stage == 'error' or failed else '' if finished else 'title')
         length = max(10, min(60, w - 12))
         filled = int(length * completed / total) if total else 0
         self._put(5, 3, '[' + '█' * filled + '░' * (length-filled) + '] %3d%%' %
                   (100 * completed // total if total else 0),
-                  'failure' if stage == 'error' or failed else 'success')
+                  'failure' if stage == 'error' or failed else 'title')
         if stage != 'pending':
             status = {'running': 'tui_progress_running', 'error': 'tui_progress_failed',
                       'done': 'tui_progress_done'}[stage]
@@ -1021,7 +1021,11 @@ class CursesMenu:
                     value = fit(values[i], size)
                     if i in (3, 4):
                         value = value.rjust(size)
-                    self._put(row, col, value, style if i in (0, 1) else 'muted')
+                    if i == 0:
+                        self._put(row, col, value)
+                        self._put(row, col, value[:1], style)
+                    else:
+                        self._put(row, col, value, style if i == 1 else 'muted')
         return y + 1 + len(rows)
 
     def _dashboard_storage_legend(self, storage, disk) -> list[tuple[str, str]]:
@@ -1486,8 +1490,8 @@ class CursesMenu:
                 review = None
             releases, catalogue, lines = snapshot if snapshot is not None else ([], None, [])
             overview = [
-                (self.t('self_upgrade_installed', version=str(installed)), 'section'),
-                (self.t('self_upgrade_target', version=selected.tag if selected else '?'), 'title'),
+                (self.t('self_upgrade_installed', version=str(installed)), ''),
+                (self.t('self_upgrade_target', version=selected.tag if selected else '?'), ''),
                 (recovery[0], 'muted' if recovery_clear else 'failure'),
             ]
             actions = []
@@ -1703,7 +1707,7 @@ class CursesMenu:
                             x = split + 2
                             version = self.versions.get(preview.name)
                             props = (
-                                (5, preview.unit, 'title'),
+                                (5, preview.unit, ''),
                                 (6, f'{self.t("tui_col_state")}: {preview.active} ({preview.substate})',
                                  state_style(preview)),
                                 (7, f'{self.t("tui_col_startup")}: {preview.enabled}    PID: {preview.main_pid}', 'muted'),
@@ -2010,7 +2014,7 @@ class CursesMenu:
         current = self.t('nbo_stage_' + phase)
         if detail and not finished:
             current += ' — ' + safe_text(detail)
-        self._put(4, 3, current[:width], 'title')
+        self._put(4, 3, current[:width], 'failure' if error else '' if finished else 'title')
         count = f'{done}/{total}' if total else '—'
         length = max(1, min(50, width - len(count) - 3))
         filled = round(length * min(done, total) / total) if total else 0
@@ -2048,7 +2052,7 @@ class CursesMenu:
             if error:
                 add_result(error, 'failure')
             elif result is not None:
-                add_result(getattr(result, 'path', result), 'title')
+                add_result(getattr(result, 'path', result), '')
                 for line in str(getattr(result, 'detail', '')).splitlines():
                     if line:
                         # These are the existing backend post-restore notices.
@@ -2177,7 +2181,7 @@ class CursesMenu:
         result = self._choose(self.t('nbo_restore_choose'), entries, self.t('nbo_restore_scope_hint'),
                               escape_clears_selection=False, numeric_shortcuts=True,
                               overview=[(self.t('nbo_restore_source'), 'section'),
-                                        (safe_text(entry.path.name), 'title')],
+                                        (safe_text(entry.path.name), '')],
                               section=self.t('nbo_restore_scope_heading'), details=details,
                               detail_heading=self.t('nbo_create_details_heading'))
         return kinds[result] if isinstance(result, int) else None
@@ -2357,7 +2361,7 @@ class CursesMenu:
                     purpose = (self.t('nbo_pre_restore') if detail.purpose == 'pre_restore'
                                else self.t('nbo_manual'))
                     props = [
-                        (self.t('nbo_name') + ': ' + preview.path.name, 'title'),
+                        (self.t('nbo_name') + ': ' + preview.path.name, ''),
                         (self.t('nbo_type') + ': ' + self.t('nbo_kind_' + preview.kind) + '   ' +
                          self.t('nbo_purpose') + ': ' + purpose, 'muted'),
                         (self.t('nbo_date') + ': ' + self._pretty_date(detail.created) + ' UTC', 'muted'),

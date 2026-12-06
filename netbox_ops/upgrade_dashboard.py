@@ -713,7 +713,7 @@ class UpgradeDashboard:
         if path:
             reason, action = self._path_diagnostic(path, discovery=discovery, picker=picker)
             actions.extend([(reason, 'failure'), (action, 'muted')])
-        return [(self._name(row.component), 'title'),
+        return [(self._name(row.component), ''),
                 (f'{self.t("ut_col_current")}: {row.current}', 'muted'),
                 (f'{self.t("ut_col_target")}: {row.target}', 'muted'),
                 (self._status(row.assessment), _STYLES[row.assessment.status]),
@@ -1289,6 +1289,7 @@ class UpgradeDashboard:
         unchecked = sum(item.coverage != 'checked' for item in snapshot.releases)
         incomplete = snapshot.unmapped_releases or unchecked
         newer = [item for item in snapshot.releases if item.newer is not None]
+        release_start = len(lines)
         if newer:
             count = len(newer)
             summary = ('ut_release_count_observed' if incomplete else 'ut_release_count')
@@ -1305,6 +1306,7 @@ class UpgradeDashboard:
                     lines.extend([(name, ''), ('  ' + value, '')])
                 else:
                     lines.append((f'{name}: {value}', ''))
+        release_end = len(lines)
         if incomplete:
             lines.append((t('ut_release_partial' if newer else 'ut_release_undetermined'), 'warning'))
             if unchecked:
@@ -1324,7 +1326,15 @@ class UpgradeDashboard:
                                                          else 'ut_release_' + item.coverage)),
                               'muted' if item.coverage == 'checked' else 'warning'))
                 lines.extend((self._message(note), 'warning') for note in item.diagnostics)
-        return list(dict.fromkeys(lines))
+        # Identical wrapped version rows may belong to different components.
+        # Deduplicate diagnostics, never the release rows themselves.
+        result = []
+        seen = set()
+        for index, line in enumerate(lines):
+            if release_start <= index < release_end or line not in seen:
+                result.append(line)
+            seen.add(line)
+        return result
 
     def _discovery_tasks(self):
         states = self._discovery_states
@@ -1630,7 +1640,7 @@ class UpgradeDashboard:
             # Only the VERSION cell carries focus. The status retains its own
             # semantic foreground and neutral notes remain on the panel.
             menu._put(y, 3, label.ljust(version_width) if index == cursor else label,
-                      'selected' if index == cursor else 'title' if index == 0 else '')
+                      'selected' if index == cursor else '')
             status = t('ut_' + row.assessment.status)
             menu._put(y, 4 + version_width, _clip(status, status_width), _STYLES[row.assessment.status])
             notes = self._picker_notes(row, latest, suggested, selected)

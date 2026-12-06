@@ -499,8 +499,11 @@ class NewServiceTuiTests(unittest.TestCase):
     def test_progress_bar_counts_actual_completions(self):
         screen = FakeScreen([])
         menu = CursesMenu(screen, Translator('en'))
+        menu.colors.update(title=11, success=21, text=31)
         menu._draw_progress('restart', 1, 4, 'redis', 'done', 'active')
-        self.assertTrue(any('25%' in item[2] for item in screen.writes))
+        self.assertTrue(any('25%' in text and attr == 11 for _, _, text, attr in screen.writes))
+        self.assertTrue(any(text.startswith('● ' + menu.t('nbo_task_state_done')) and attr == 21
+                            for _, _, text, attr in screen.writes))
         self.assertTrue(any('1 of 4 services completed' in item[2] for item in screen.writes))
 
 
