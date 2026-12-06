@@ -1,9 +1,10 @@
 """Mock all Git operations: no checkout or network access during tests."""
+import os
 import subprocess
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from netbox_ops.upgrade_checkout import checkout_pinned_stage, fetch_pinned_stage
 from netbox_ops.upgrade_execution import UpgradeExecutionError
@@ -142,10 +143,12 @@ class CheckoutStageTests(unittest.TestCase):
         self.assertIn(['checkout', '--no-overwrite-ignore', '--detach', self.new], self.commands())
 
     def test_runner_environment_disables_git_overrides(self):
-        self.fetch()
+        with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'synthetic-parent'}):
+            self.fetch()
         env = self.runner.call_args_list[0].kwargs['env']
         self.assertEqual(env['GIT_CONFIG_GLOBAL'], '/dev/null')
         self.assertEqual(env['GIT_TERMINAL_PROMPT'], '0')
+        self.assertNotIn('NETBOX_DB_PASSWORD', env)
 
 
 if __name__ == '__main__':

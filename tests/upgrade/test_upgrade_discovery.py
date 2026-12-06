@@ -1,19 +1,30 @@
 """Use a real disposable Git checkout, never an installed NetBox instance."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from netbox_ops.i18n import Translator
 from netbox_ops.upgrade_diagnostics import discovery_error_lines
 from netbox_ops.upgrade_discovery import (
-    UpgradeDiscoveryError, _worktree_blockers, check_prerequisites,
+    UpgradeDiscoveryError, _run, _worktree_blockers, check_prerequisites,
     inspect_git_installation, inspect_git_inventory,
 )
+
+
+class DiscoveryEnvironmentTests(unittest.TestCase):
+    def test_discovery_excludes_migration_credentials(self):
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, 'ok', ''))
+        with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'synthetic-parent',
+                                     'NETBOX_REDIS_PASSWORD': 'synthetic-parent'}):
+            self.assertEqual(_run(['git', 'status'], cwd=Path('/'), runner=runner), 'ok')
+        self.assertNotIn('NETBOX_DB_PASSWORD', runner.call_args.kwargs['env'])
+        self.assertNotIn('NETBOX_REDIS_PASSWORD', runner.call_args.kwargs['env'])
 
 
 class GitInstallationTests(unittest.TestCase):

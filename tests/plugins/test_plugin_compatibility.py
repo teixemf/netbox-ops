@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from netbox_ops.plugin_compatibility import (
     CompatibilityDeclaration, CompatibilityError, DependencyPreflight,
@@ -265,8 +267,10 @@ class CompatibilityTests(unittest.TestCase):
                 for name, version in [('netbox-plugin-demo', '2.0.0'), ('django', '5.2.1'), ('psycopg', '3.2.10')]]}))
             return subprocess.CompletedProcess(command, 0, '', '')
 
-        result = isolated_dependency_preflight(['netbox-plugin-demo==2.0.0'],
-                                               ['django==5.2.1', 'psycopg[c,pool]==3.2.10'], '3.12.3', runner=run)
+        with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'synthetic-parent',
+                                     'NETBOX_SECRET_KEY': 'synthetic-parent'}):
+            result = isolated_dependency_preflight(['netbox-plugin-demo==2.0.0'],
+                                                   ['django==5.2.1', 'psycopg[c,pool]==3.2.10'], '3.12.3', runner=run)
         self.assertEqual(result.status, 'passed')
         command, kwargs = calls[0]
         self.assertIn('psycopg[c,pool]==3.2.10', command)
@@ -277,6 +281,8 @@ class CompatibilityTests(unittest.TestCase):
         self.assertIn('--isolated', command)
         self.assertEqual(kwargs['timeout'], 120)
         self.assertNotIn('PIP_INDEX_URL', kwargs['env'])
+        self.assertNotIn('NETBOX_DB_PASSWORD', kwargs['env'])
+        self.assertNotIn('NETBOX_SECRET_KEY', kwargs['env'])
 
     def test_core_only_report_exposes_safe_versions(self):
         def run(command, **kwargs):

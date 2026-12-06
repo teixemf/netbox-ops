@@ -104,7 +104,8 @@ class SharedInterfaceTests(InterfaceFixture):
         for reason, result in cases:
             with self.subTest(reason=reason, result_type=type(result)):
                 runner = Mock(side_effect=result) if isinstance(result, Exception) else Mock(return_value=result)
-                with patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1', 'GIT_DIR': private}):
+                with patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1', 'GIT_DIR': private,
+                                             'NETBOX_DB_PASSWORD': 'synthetic-parent'}):
                     with self.assertRaises(ReleaseCatalogueError) as error:
                         official_tags(runner=runner)
                 self.assertIs(error.exception.reason, reason)
@@ -114,6 +115,7 @@ class SharedInterfaceTests(InterfaceFixture):
                 self.assertEqual(options['timeout'], 60)
                 self.assertEqual(options['cwd'], '/')
                 self.assertFalse(options['check'])
+                self.assertNotIn('NETBOX_DB_PASSWORD', options['env'])
                 self.assertEqual({key: value for key, value in options['env'].items() if key.startswith('GIT_')},
                                  {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
                                   'GIT_TERMINAL_PROMPT': '0'})

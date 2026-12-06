@@ -1,8 +1,9 @@
 """Mocked official release lookup tests; no network or checkout changes."""
+import os
 import subprocess
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_git import OFFICIAL_REMOTE, PinnedStage, pin_release_stages
@@ -25,9 +26,11 @@ class PinReleaseTests(unittest.TestCase):
         return pin_release_stages(self.plan, runner=self.runner)
 
     def test_pins_in_plan_order_and_peels_annotated_tag(self):
-        self.assertEqual(self.pin(), (
-            PinnedStage('4.3.9', 'a' * 40), PinnedStage('4.4.1', 'c' * 40),
-        ))
+        with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'synthetic-parent'}):
+            self.assertEqual(self.pin(), (
+                PinnedStage('4.3.9', 'a' * 40), PinnedStage('4.4.1', 'c' * 40),
+            ))
+        self.assertNotIn('NETBOX_DB_PASSWORD', self.runner.call_args.kwargs['env'])
         args = self.runner.call_args.args[0]
         self.assertIn(OFFICIAL_REMOTE, args)
         self.assertIn('refs/tags/v4.4.1^{}', args)
