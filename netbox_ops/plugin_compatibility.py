@@ -60,6 +60,7 @@ class ReleaseCatalog:
     stable: tuple[ReleaseChoice, ...]
     latest: str | None
     warnings: tuple[str, ...]
+    coverage_complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -240,19 +241,32 @@ def discover_stable_releases(package: str, project: dict, python_version: str) -
         raise CompatibilityError('PyPI release listing unavailable')
     output: list[ReleaseChoice] = []
     skipped = 0
+    complete = True
+    published_keys = set()
     for version, files in releases.items():
         if not isinstance(version, str):
+            complete = False
             continue
-        if _release_key(version) is None:
+        key = _release_key(version)
+        if key is None:
+            # Only clearly classified prereleases can be excluded from coverage.
+            if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)*(?:a|b|rc|\.dev)[0-9]+', version, re.IGNORECASE):
+                complete = False
             if not any(marker in version.lower() for marker in ('a', 'b', 'rc', 'dev')):
                 skipped += 1
             continue
         if not isinstance(files, list):
             skipped += 1
             continue
+        if any(not isinstance(file, dict) or file.get('packagetype') not in ('bdist_wheel', 'sdist')
+               or type(file.get('yanked', False)) is not bool for file in files):
+            complete = False
         published = _published_files(files)
         if not published:
             continue
+        if key in published_keys:
+            complete = False
+        published_keys.add(key)
         python_checks = [_check_specifiers(entry.get('requires_python'), python_version)
                          for entry in published]
         if True in python_checks:
@@ -272,7 +286,7 @@ def discover_stable_releases(package: str, project: dict, python_version: str) -
     if not output:
         warnings.append(UpgradeMessage('No published non-yanked stable PyPI release found', 'catalogue_no_stable'))
     return ReleaseCatalog(package, tuple(output), output[0].version if output else None,
-                          tuple(warnings))
+                          tuple(warnings), complete and not warnings)
 
 
 def _netbox_requirements(requires_dist: object, target: str) -> tuple[list[CompatibilityEvidence], bool]:

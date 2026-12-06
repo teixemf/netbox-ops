@@ -13,7 +13,7 @@ from netbox_ops.upgrade_discovery import GitNetBoxInstallation
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_plan import NetBoxPathReason, UpgradePlanError
 from netbox_ops.upgrade_targets import (
-    MAX_PICKER_ASSESSMENTS, MAX_PICKER_ROWS, TargetModel, TargetSelection, discover_target_context,
+    MAX_PICKER_ASSESSMENTS, MAX_PICKER_ROWS, ReleaseAvailability, TargetModel, TargetSelection, discover_target_context,
 )
 from netbox_ops.upgrade_ui import UpgradeContext
 
@@ -96,6 +96,49 @@ class TargetModelTests(unittest.TestCase):
                          ('stack', '4.6.2', {'demo-plugin': '2.0.0'}))
         self.assertEqual([call.args for call in self.fetcher.call_args_list],
                          [('demo-plugin',), ('demo-plugin', '3.0.0'), ('demo-plugin', '2.0.0')])
+
+    def test_release_availability_uses_publication_independent_of_suggestion(self):
+        for tags, change_plugin in ((('v4.6.2',), True), (('v4.4.0',), True),
+                                    (('v4.6.2',), False), (('v4.4.0',), False)):
+            with self.subTest(tags=tags, change_plugin=change_plugin):
+                self.context = replace(self.context, tags=tags)
+                original = self.versions['demo-plugin']
+                if not change_plugin:
+                    self.versions['demo-plugin'] = {'1.0.0': original['1.0.0']}
+                self.fetcher.reset_mock()
+                result = self.run_request(self.model(), 'suggest')
+                self.assertEqual(result.releases, (
+                    ReleaseAvailability(None, '4.4.0', '4.6.2' if tags[0] == 'v4.6.2' else None, 'checked'),
+                    ReleaseAvailability('demo-plugin', '1.0.0', '3.0.0' if change_plugin else None, 'checked'),
+                ))
+                self.assertEqual(sum(call.args == ('demo-plugin',) for call in self.fetcher.call_args_list), 1)
+                self.versions['demo-plugin'] = original
+
+    def test_release_availability_keeps_incomplete_sources_and_confirmed_newer(self):
+        self.versions['demo-plugin']['custom-beta'] = ('', published())
+        result = self.run_request(self.model(), 'suggest')
+        self.assertEqual((result.releases[1].coverage, result.releases[1].newer), ('partial', '3.0.0'))
+        self.context = replace(self.context, tags=(), release_failure=ReleaseCatalogueReason.EMPTY)
+        self.fetcher.side_effect = TimeoutError('secret not for display')
+        result = self.run_request(self.model(), 'suggest')
+        self.assertEqual([item.coverage for item in result.releases], ['unavailable', 'unavailable'])
+        self.assertIn('PyPI release listing: request timed out', ' '.join(result.releases[1].diagnostics))
+        self.assertNotIn('secret', str(result))
+
+    def test_release_availability_for_uncomparable_unmapped_and_no_plugins(self):
+        inventory = self.context.inventory
+        packages = (replace(inventory.packages[0], version='custom'), inventory.packages[1])
+        self.context = replace(self.context, inventory=replace(inventory, packages=packages,
+                                                                enabled=('demo_plugin', 'unknown_plugin')))
+        result = self.run_request(self.model(), 'suggest')
+        self.assertEqual(result.releases[1], ReleaseAvailability('demo-plugin', 'custom', None, 'uncomparable'))
+        self.assertTrue(result.unmapped_releases)
+        self.context = replace(self.context, tags=('v4.4.0',), inventory=replace(inventory, enabled=()))
+        self.fetcher.reset_mock()
+        result = self.run_request(self.model(), 'suggest')
+        self.assertEqual(result.releases, (ReleaseAvailability(None, '4.4.0', None, 'checked'),))
+        self.assertFalse(result.unmapped_releases)
+        self.fetcher.assert_not_called()
 
     def test_completed_missing_evidence_is_review_not_partial(self):
         self.versions['demo-plugin']['3.0.0'] = ('', published())

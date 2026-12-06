@@ -158,21 +158,21 @@ fingerprints, technical fields such as `Requires-Dist` and `search_path`, and
 literal confirmation tokens retain their original values. Evidence supplied
 without a local diagnostic category is shown as technical data in PT-PT.
 The CLI and plan fingerprints retain their existing English text representation.
-First entry, explicit rediscovery and suggestions use a
-separate discovery progress view with PROGRESS, TASKS / STATUS and RESULT.
-Show observed inventory, release lookup, suggestions and assessment states,
-with a completed-task count and no invented progress. Discovery without findings
-opens the dashboard automatically. Completed checks with unresolved compatibility
-or conflicts show Review, count as completed, and require explicit Continue;
-this is not verified compatibility. Actual retrieval failures and exhausted
-lookup budgets show Partial, with F5 retry. RESULT names the affected component,
-target, source and observed reason; scroll with arrows/Page Up/Page Down or use
-D for all available evidence and versions. Missing upstream evidence is not
-proof of incompatibility or a promise that retry will fix it. Error categories
-are sanitized; when no specific diagnostic was recorded, say so. Enter is
-available only for an accepted current inventory and snapshot. Esc returns to
-the menu. Local target edits and reset retain the dashboard; no discovery panel
-replaces plan details.
+First entry, explicit rediscovery and suggestions use a separate discovery
+progress view with PROGRESS, TASKS / STATUS and RESULT. First entry shows
+installed inventory, official releases, and preparation of upgrade suggestions.
+Preparation covers suggestion lookup and preliminary assessment. Rediscovery
+that retains selected targets shows assessment without suggesting new targets.
+Failed or incomplete checks remain visible with F5 where a retry is available.
+
+The initial result lists verified newer stable releases from the official NetBox
+tags and PyPI catalogues checked for installed plugins. It identifies incomplete
+coverage and marks newer releases verified in a partial catalogue as observed.
+Use the arrow keys or Page Up/Page Down to scroll and D for inventory and release
+details. Press Enter to review options once the inventory and assessment are
+accepted. The dashboard starts with the prepared selection and shows any
+target-specific compatibility findings, with full evidence on D and E. Esc
+returns to the menu. Local target edits and reset retain the dashboard.
 A failed inventory refresh invalidates the previous review and hides stale rows.
 When safe local inventory is available with Git worktree blockers, the result
 shows the blockers and manual actions and allows read-only target selection.
