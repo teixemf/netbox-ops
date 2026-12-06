@@ -210,6 +210,7 @@ class RuntimeTests(unittest.TestCase):
             validate_upgrade_runtime(self.cfg, self.installation, Path('/usr/bin/python3.12'),
                                      ('example_plugin',), runner=self.runner, discover=discover,
                                      sql=self.sql, snapshot=snapshot)
+            self.assertTrue(self.sql.call_args.kwargs['isolated'])
             calls = self.runner.call_args_list
             self.assertEqual(len(calls), 6)
             for offset in (0, 3):

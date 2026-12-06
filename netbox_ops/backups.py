@@ -24,6 +24,7 @@ from typing import Callable
 
 from .backup_progress import BackupProgress, ProgressCallback, TaskCallback, batch_tasks, create_tasks, restore_tasks
 from .config import Configuration
+from .migration_environment import clean_tool_environment
 from .netbox_version import read_netbox_version
 from .platform import pg_binary, PlatformError
 from .services import (ExclusiveLock, ServiceError, SystemdServices,
@@ -81,32 +82,71 @@ def _backup_filename_time(path: Path) -> dt.datetime | None:
         return None
 
 
-def _run(argv: list[str], *, timeout: int = 600, stdin=None, stdout=None) -> str:
+def _run(argv: list[str], *, timeout: int = 600, stdin=None, stdout=None,
+         isolated: bool = False) -> str:
+    environment = {'env': clean_tool_environment()} if isolated else {}
     try:
         cp = subprocess.run(argv, stdin=stdin, stdout=stdout if stdout is not None else subprocess.PIPE,
-                            stderr=subprocess.PIPE, timeout=timeout, check=False)
+                            stderr=subprocess.PIPE, timeout=timeout, check=False, **environment)
     except (OSError, subprocess.TimeoutExpired) as exc:
+        if isolated:
+            raise BackupError('Isolated PostgreSQL client unavailable or timed out') from None
         raise BackupError(f'{argv[0]}: {exc}') from exc
     if cp.returncode:
+        if isolated:
+            raise BackupError('Isolated PostgreSQL client failed')
         raise BackupError(f'{argv[0]} (exit {cp.returncode}): '
                           f'{cp.stderr.decode("utf-8", "replace")[:1600]}')
     return cp.stdout.decode('utf-8', 'replace').strip() if stdout is None else ''
 
 
+def _isolated_pg_binary(name: str, cfg: Configuration | None) -> str:
+    """Resolve the opt-in client's executable without caller PATH overrides."""
+    try:
+        binary = Path(pg_binary(name, cfg.pg_bin_directory if cfg else None,
+                                search_path=clean_tool_environment()['PATH']))
+        if not binary.is_absolute():
+            raise ValueError
+        resolved = binary.resolve(strict=True)
+        for path in (binary, *binary.parents, resolved, *resolved.parents):
+            info = path.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError
+        if not stat.S_ISREG(resolved.stat().st_mode) or not os.access(resolved, os.X_OK):
+            raise ValueError
+        return str(binary)
+    except (OSError, RuntimeError, ValueError, PlatformError):
+        raise BackupError('Cannot verify isolated PostgreSQL client executable') from None
+
+
 def _pg(*args: str, timeout: int = 600, stdin=None, stdout=None,
-        cfg: Configuration | None = None) -> str:
+        cfg: Configuration | None = None, isolated: bool = False) -> str:
+    options = ['--port', str(cfg.postgres_port)] if cfg and cfg.postgres_port else []
+    if isolated:
+        # Keep this mode restricted to preflight and backup, not restore or DDL.
+        if args[0] not in ('psql', 'pg_dump'):
+            raise BackupError('Unsupported isolated PostgreSQL client')
+        command = _isolated_pg_binary(args[0], cfg)
+        # Clear the environment on both sides of runuser; pin the local socket
+        # and administrative role, and never prompt for a database password.
+        env = clean_tool_environment()
+        return _run(['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/env', '-i',
+                     'PATH=' + env['PATH'], 'LANG=' + env['LANG'], command,
+                     '--host=/var/run/postgresql', '--username=postgres', '--no-password',
+                     *options, *args[1:]], timeout=timeout, stdin=stdin, stdout=stdout, isolated=True)
     try:
         command = pg_binary(args[0], cfg.pg_bin_directory if cfg else None)
     except PlatformError as exc:
         raise BackupError(str(exc)) from exc
-    options = ['--port', str(cfg.postgres_port)] if cfg and cfg.postgres_port else []
     return _run(['runuser', '-u', 'postgres', '--', command, *options, *args[1:]],
                 timeout=timeout, stdin=stdin, stdout=stdout)
 
 
-def _sql(sql: str, database: str = 'postgres', cfg: Configuration | None = None) -> str:
+def _sql(sql: str, database: str = 'postgres', cfg: Configuration | None = None, *,
+         isolated: bool = False) -> str:
+    isolation = {'isolated': True} if isolated else {}
     return _pg('psql', '-X', '-v', 'ON_ERROR_STOP=1', '-A', '-t', '-d', database,
-               '-c', sql, timeout=90, cfg=cfg)
+               '-c', sql, timeout=90, cfg=cfg, **isolation)
 
 
 def _safe_directory(path: Path) -> Path:
@@ -160,19 +200,24 @@ def _json_bytes(manifest: dict) -> bytes:
     return json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2).encode('utf-8')
 
 
-def _db_dump(cfg: Configuration, target: Path) -> None:
+def _db_dump(cfg: Configuration, target: Path, *, isolated: bool = False) -> None:
+    isolation = {'isolated': True} if isolated else {}
     with target.open('wb') as output:
         _pg('pg_dump', '--format=custom', '--no-owner', '--no-acl', '--dbname',
-            cfg.database, stdout=output, timeout=3600, cfg=cfg)
+            cfg.database, stdout=output, timeout=3600, cfg=cfg, **isolation)
     if target.stat().st_size < 16:
         raise BackupError('Database dump is empty')
-    _check_dump(target, cfg=cfg)
+    _check_dump(target, cfg=cfg, **isolation)
 
 
-def _check_dump(source: Path, cfg: Configuration | None = None) -> None:
+def _check_dump(source: Path, cfg: Configuration | None = None, *, isolated: bool = False) -> None:
     with source.open('rb') as stream:
         if stream.read(5) != b'PGDMP':
             raise BackupError('Not a PostgreSQL custom-format dump (PGDMP)')
+    if isolated:
+        executable = _isolated_pg_binary('pg_restore', cfg)
+        _run([executable, '--list', str(source)], timeout=180, isolated=True)
+        return
     try:
         executable = pg_binary('pg_restore', cfg.pg_bin_directory if cfg else None)
     except PlatformError as exc:
@@ -1037,11 +1082,13 @@ class BackupManager:
                     tracker.done('restart_services', skipped=not active)
 
     def _backup(self, kind: str, progress: ProgressCallback | None = None,
-                *, purpose: str = 'manual', tracker: BackupProgress | None = None) -> BackupReport:
+                *, purpose: str = 'manual', tracker: BackupProgress | None = None,
+                isolated: bool = False) -> BackupReport:
+        isolation = {'isolated': True} if isolated else {}
         if tracker is None:
             tracker = BackupProgress(create_tasks(kind, quiesce=False), progress)
             with tracker.operation():
-                return self._backup(kind, purpose=purpose, tracker=tracker)
+                return self._backup(kind, purpose=purpose, tracker=tracker, **isolation)
         tracker.start('prepare')
         if purpose not in ('manual', 'pre_restore'):
             raise BackupError('Invalid backup purpose')
@@ -1054,7 +1101,7 @@ class BackupManager:
         try:
             if kind == 'db':
                 tracker.start('dump_db')
-                _db_dump(self.cfg, output)
+                _db_dump(self.cfg, output, **isolation)
                 tracker.done('dump_db')
                 tracker.start('finalize')
                 manifest = _base_manifest(kind, self.cfg, purpose)
@@ -1069,7 +1116,7 @@ class BackupManager:
                         tracker.start('dump_db')
                         dump = Path(temporary) / 'netbox.dump'
                         _new_file(Path(temporary), 'netbox.dump')
-                        _db_dump(self.cfg, dump)
+                        _db_dump(self.cfg, dump, **isolation)
                         tracker.done('dump_db')
                     tracker.start('archive_media')
                     archive_manifest = _create_archive(self.cfg, output, kind, dump, purpose)
@@ -1103,12 +1150,12 @@ class BackupManager:
                 write_audit(f'BACKUP ERROR kind={kind} error={type(exc).__name__}')
             raise
 
-    def verify(self, kind: str, source: Path) -> dict | None:
+    def verify(self, kind: str, source: Path, *, isolated: bool = False) -> dict | None:
         source = source.resolve(strict=True)
         if not source.is_file():
             raise BackupError(f'Backup is not a regular file: {source}')
         if kind == 'db':
-            _check_dump(source, cfg=self.cfg)
+            _check_dump(source, cfg=self.cfg, **({'isolated': True} if isolated else {}))
             return _sidecar_manifest(source)
         if kind == 'legacy':
             return _verify_legacy_archive(source)

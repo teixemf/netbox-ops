@@ -109,7 +109,7 @@ def default_units() -> dict[str, str]:
     return discover_service_units(detect_platform().family)
 
 
-def pg_binary(name: str, configured_bin_dir: Path | None = None) -> str:
+def pg_binary(name: str, configured_bin_dir: Path | None = None, *, search_path: str | None = None) -> str:
     """Find PG client tools without assuming the root PATH includes PGDG binaries.
 
     For custom PGDG installs with multiple versions, configure the binary
@@ -122,7 +122,7 @@ def pg_binary(name: str, configured_bin_dir: Path | None = None) -> str:
         if not candidate.is_file() or not os.access(candidate, os.X_OK):
             raise PlatformError(f'PostgreSQL executable missing: {candidate}')
         return str(candidate)
-    executable = shutil.which(name)
+    executable = shutil.which(name) if search_path is None else shutil.which(name, path=search_path)
     if executable:
         return executable
     candidates = sorted(Path('/usr').glob(f'pgsql-*/bin/{name}'))

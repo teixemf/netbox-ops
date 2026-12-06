@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from netbox_ops.backups import (BackupError, BackupManager, _create_archive,
+from netbox_ops.backups import (BackupError, BackupManager, _create_archive, _db_dump, _sql,
                                 _validate_archive, _services_stop_for_restore, _services_restart_after)
 from netbox_ops.config import DEFAULT_UNITS, Configuration, ConfigError, load_config
 from netbox_ops.cli import build_parser, perform_backup_action
@@ -343,6 +343,46 @@ class FileBackupTests(unittest.TestCase):
         systemd.stop.assert_not_called()
         drop.assert_called_once_with('nbo_stage_fake', cfg=self.cfg)
         self.assertEqual(self.ops.list_backups('db'), [])
+
+    def test_isolated_backup_and_identity_clients_share_clean_local_target(self):
+        cfg = Configuration(DEFAULT_UNITS, self.store, postgres_port=5544)
+        target = self.base / 'synthetic.dump'
+
+        def run(argv, **kwargs):
+            if '/usr/bin/pg_dump' in argv:
+                kwargs['stdout'].write(b'PGDMP' + b'x' * 16)
+            return SimpleNamespace(returncode=0, stdout=b'netbox|5544|1234.5', stderr=b'')
+
+        with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'caller-canary', 'PGHOST': 'caller-host',
+                                    'PGPORT': '1111', 'PGPASSWORD': 'caller-password'}), \
+                patch('netbox_ops.backups._isolated_pg_binary',
+                      side_effect=lambda name, cfg: '/usr/bin/' + name), \
+                patch('netbox_ops.backups.subprocess.run', side_effect=run) as runner:
+            self.assertEqual(_sql('SELECT 1', database='netbox', cfg=cfg, isolated=True),
+                             'netbox|5544|1234.5')
+            _db_dump(cfg, target, isolated=True)
+            self.assertEqual(len(runner.call_args_list), 3)
+            for call in runner.call_args_list:
+                self.assertEqual(set(call.kwargs['env']), {'PATH', 'HOME', 'LANG'})
+                self.assertNotIn('caller-', repr(call))
+            for call in runner.call_args_list[:2]:
+                command = call.args[0]
+                self.assertEqual(command[:6], ['/usr/sbin/runuser', '-u', 'postgres', '--',
+                                                '/usr/bin/env', '-i'])
+                self.assertIn('--host=/var/run/postgresql', command)
+                self.assertIn('--username=postgres', command)
+                self.assertIn('--no-password', command)
+                self.assertEqual(command[command.index('--port') + 1], '5544')
+                self.assertIn('netbox', command)
+            self.assertEqual(runner.call_args_list[2].args[0][:2], ['/usr/bin/pg_restore', '--list'])
+            self.assertEqual(os.environ['PGPASSWORD'], 'caller-password')
+
+    def test_isolated_database_client_failure_does_not_disclose_output(self):
+        with patch('netbox_ops.backups._isolated_pg_binary', return_value='/usr/bin/psql'), \
+                patch('netbox_ops.backups.subprocess.run',
+                      return_value=SimpleNamespace(returncode=1, stderr=b'synthetic-canary')):
+            with self.assertRaisesRegex(BackupError, '^Isolated PostgreSQL client failed$'):
+                _sql('SELECT 1', cfg=self.cfg, isolated=True)
 
     def test_db_archive_format_guard_precedes_psql(self):
         bad = self.base / 'bad.dump'

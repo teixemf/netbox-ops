@@ -178,7 +178,8 @@ def validate_upgrade_runtime(
                 or root.is_relative_to(backup) or backup.is_relative_to(media)
                 or media.is_relative_to(backup)):
             raise ValueError
-        expected = sql(_IDENTITY_SQL, database=cfg.database, cfg=cfg)
+        expected = sql(_IDENTITY_SQL, database=cfg.database, cfg=cfg,
+                       **({'isolated': True} if snapshot is not None else {}))
         if not expected.startswith(cfg.database + '|'):
             raise ValueError
         for name in ('netbox', 'netbox-rq'):
@@ -463,7 +464,8 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
             snapshot = resolve_migration_environment(cfg.migration_environment)
             if snapshot is None:
                 raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_SNAPSHOT)
-        expected = sql(_IDENTITY_SQL, database=cfg.database, cfg=cfg)
+        expected = sql(_IDENTITY_SQL, database=cfg.database, cfg=cfg,
+                       **({'isolated': True} if snapshot is not None else {}))
         if not expected.startswith(cfg.database + '|'):
             return LtreeEvidence('mismatch', (UpgradeMessage(
                 'Backup database identity does not match the configured database',

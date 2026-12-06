@@ -7,11 +7,13 @@ import os
 import stat
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from netbox_ops.config import Configuration
+from netbox_ops.migration_environment import MigrationEnvironmentPolicy
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_git import PinnedStage
 from netbox_ops.upgrade_recovery import _capture_quiesced_recovery
@@ -60,7 +62,7 @@ class UpgradeRecoveryTests(unittest.TestCase):
             'kind': 'combined', 'netbox_version': '4.4.0', 'database': 'netbox',
         }
 
-    def create_backup(self, kind):
+    def create_backup(self, kind, *, isolated=False):
         directory = self.manager_class.call_args.args[0].backup_directory
         archive = directory / 'netbox-combined-test.combined.tar.gz'
         for path in (archive, Path(str(archive) + '.json')):
@@ -100,6 +102,18 @@ class UpgradeRecoveryTests(unittest.TestCase):
         self.manager.backup.assert_not_called()
         self.systemd.stop.assert_not_called()
         self.systemd.start.assert_not_called()
+
+    def test_opt_in_recovery_uses_isolated_backup_without_copying_external_source(self):
+        source = self.root.parent / 'external.env'
+        source.write_text('NETBOX_DB_PASSWORD=external-canary')
+        self.cfg = replace(self.cfg, migration_environment=MigrationEnvironmentPolicy(
+            source, ('NETBOX_DB_PASSWORD',), self.root.parent / 'config.json'))
+        recovery = self.capture()
+        self.manager._backup.assert_called_once_with('combined', isolated=True)
+        self.manager.verify.assert_called_once_with('combined', recovery.archive)
+        self.assertNotIn('external-canary', recovery.manifest.read_text())
+        self.assertFalse((recovery.directory / source.name).exists())
+        self.assertEqual(source.read_text(), 'NETBOX_DB_PASSWORD=external-canary')
 
     def test_unapproved_pinned_stage_blocks_capture(self):
         self.pinned_stages = (PinnedStage('4.5.0', 'b' * 40),)
