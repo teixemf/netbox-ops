@@ -263,7 +263,7 @@ If an alternative Python is needed, its assessment also includes unchanged
 configured plugins. A plugin's individual OK covers that release alone.
 
 The alternative version is an example that satisfies the reviewed version
-ranges. Use D for stage findings and next actions. Validate checks the selected
+ranges. Use D for stage findings and next actions. Validate plan checks the selected
 targets with the installed interpreter and reviews their dependencies.
 
 A Git worktree blocker can coexist with a verified installed inventory. The
@@ -282,12 +282,12 @@ inventory failures have separate diagnostics. `upgrade inspect` can succeed
 with a complete local inventory and an explicit worktree blocker. Partial or
 failed inventory returns a nonzero exit status.
 
-Validate after edits, review the compact plan with D and technical evidence
+Use Validate plan after edits, review the compact plan with D and technical evidence
 with E before approving. If validation cannot verify the selected tag or a
 required intermediate release, the dashboard retains your target and clears
 the previous plan. Use D or E to see the reason and next action. Review the
 target or upgrade guide for confirmed path blockers. For a failed catalogue
-lookup, refresh or retry Validate. A fresh exact plan is required before review
+lookup, refresh or retry Validate plan. A fresh exact plan is required before review
 and execution. Unchanged rows are neutral when no changes are
 planned and no real conflict is known; this does not verify compatibility. An edited
 selection invalidates the previous plan. Execution requires the literal

@@ -552,7 +552,7 @@ class UpgradeDashboard:
             lines.append((t('ut_required_actions'), 'section'))
             lines.extend((self._message(blocker), 'failure') for blocker in dict.fromkeys(plan.blockers))
             if self._correctable_pins():
-                lines.append((t('ut_pin_review_from_plan'), 'title'))
+                lines.append((t('ut_pin_review_from_plan'), 'warning'))
             if self._ltree_action_review() is not None:
                 lines.append((t('ut_ltree_review_from_plan'), 'title'))
         for review in plan.dependency_reviews:
@@ -612,7 +612,7 @@ class UpgradeDashboard:
             elif plan.can_execute:
                 lines.append((t('ut_review_next'), 'muted'))
             if self._correctable_pins():
-                lines.append((t('ut_pin_review_from_plan'), 'title'))
+                lines.append((t('ut_pin_review_from_plan'), 'warning'))
         elif self.snapshot is not None and self.model is not None and self.snapshot.selection == self.model.selection:
             status = self.snapshot.status
             preliminary = (t('ut_preliminary_status', status=t('ut_' + status)), _STYLES[status])
@@ -713,7 +713,7 @@ class UpgradeDashboard:
         if path:
             reason, action = self._path_diagnostic(path, discovery=discovery, picker=picker)
             actions.extend([(reason, 'failure'), (action, 'muted')])
-        return [(self._name(row.component), 'title'),
+        return [(self._name(row.component), ''),
                 (f'{self.t("ut_col_current")}: {row.current}', 'muted'),
                 (f'{self.t("ut_col_target")}: {row.target}', 'muted'),
                 (self._status(row.assessment), _STYLES[row.assessment.status]),
@@ -749,11 +749,9 @@ class UpgradeDashboard:
         name = self._name(row.component)
         version = row.current if row.current == row.target else f'{row.current} → {row.target}'
         state, style = self._row_status(row)
-        result = [(f'{name}  {version}', 'title'), (state, style)]
+        result = [(f'{name}  {version}', ''), (state, style)]
         if row.plugin_path is not None:
             result.append((path_heading(row.plugin_path, t), 'warning'))
-        if row.component is not None and self.model is not None:
-            result.append((f'NetBox: {self.model.selection.netbox}', 'muted'))
         stage_finding = self._python_stage_finding(row.assessment.python_stages)
         reason = self._primary_reason(row) if style in ('warning', 'failure') else None
         if stage_finding and (stage_finding.status == 'conflict' or not reason or reason[1] != 'failure'):
@@ -846,7 +844,7 @@ class UpgradeDashboard:
             elif self.plan.warnings:
                 reason = (self._message(self.plan.warnings[0]), 'warning')
             if self._correctable_pins():
-                next_step = (t('ut_pin_review_from_plan'), 'title')
+                next_step = (t('ut_pin_review_from_plan'), 'warning')
             elif self._ltree_action_review() is not None:
                 next_step = (t('ut_ltree_review_from_plan'), 'title')
             elif self.plan.can_execute:
@@ -959,10 +957,7 @@ class UpgradeDashboard:
         if self._plan_matches():
             lines.extend(self._catalogue_lines())
         lines.append((t('ut_evidence_next'), 'muted'))
-        if self._correctable_pins():
-            return self.menu._show_lines(self.title, lines, t('ut_pin_details_hint'), allow_quit=True)
-        self.menu._show_lines(self.title, lines, self.t('ut_read_evidence_hint'), allow_quit=True)
-        return False
+        self.menu._show_lines(self.title, lines, t('ut_read_evidence_hint'), allow_quit=True)
 
     def _evidence(self, row):
         diagnostic = self._plan_diagnostic(self._rows()) or self._catalogue_lines()
@@ -1201,7 +1196,7 @@ class UpgradeDashboard:
                 menu._put(y, 3, ' ' * table_width, 'selected')
             for i, value in enumerate(values):
                 style = 'selected' if selected else ''
-                if i == 3 and (not selected or menu.colors):
+                if i in (2, 3) and (not selected or menu.colors):
                     style = status_style
                 menu._put(y, 3 + offsets[i], _clip(value, widths[i]), style)
             y += 1
@@ -1223,7 +1218,8 @@ class UpgradeDashboard:
             label = f'[{labels[i]}]' if enabled else f' {labels[i]} '
             focused = self.actions_focused and i == self.action
             menu._put(action_y + 1 + line, 4 + x, label,
-                      'selected' if focused and enabled else 'title' if enabled else 'muted')
+                      'selected' if focused and enabled else
+                      'warning' if enabled and actions[i] == 'pins' else 'title' if enabled else 'muted')
             if focused and not enabled:
                 menu._put(action_y + 1 + line, 3 + x, '›', 'section')
         if gap:
@@ -1277,7 +1273,7 @@ class UpgradeDashboard:
                 and self.model is not None and self.snapshot is not None
                 and self.snapshot.selection == self.model.selection)
 
-    def _discovery_result_lines(self, *, full=False):
+    def _discovery_result_lines(self, *, full=False, width=None):
         if self.future is not None:
             return self._catalogue_lines(action='wait') or [('—', 'muted')]
         if self.error:
@@ -1292,10 +1288,25 @@ class UpgradeDashboard:
             return lines or [(t('ut_release_undetermined'), 'warning')]
         unchecked = sum(item.coverage != 'checked' for item in snapshot.releases)
         incomplete = snapshot.unmapped_releases or unchecked
-        newer = [(t('ut_release_newer' if item.coverage == 'checked' else 'ut_release_newer_observed',
-                    component=self._name(item.component), installed=item.installed, newer=item.newer), 'title')
-                 for item in snapshot.releases if item.newer is not None]
-        lines.extend(newer)
+        newer = [item for item in snapshot.releases if item.newer is not None]
+        release_start = len(lines)
+        if newer:
+            count = len(newer)
+            summary = ('ut_release_count_observed' if incomplete else 'ut_release_count')
+            lines.append((t(summary + ('_one' if count == 1 else ''), count=count), ''))
+            entries = [(self._name(item.component),
+                        t('ut_release_versions' if item.coverage == 'checked' else 'ut_release_versions_observed',
+                          installed=item.installed, newer=item.newer)) for item in newer]
+            name_width = max(len(name) for name, _ in entries)
+            aligned = width is not None and name_width + 2 + max(len(value) for _, value in entries) <= width
+            for name, value in entries:
+                if aligned:
+                    lines.append((f'{name:<{name_width}}  {value}', ''))
+                elif width is not None and len(name) + 2 + len(value) > width:
+                    lines.extend([(name, ''), ('  ' + value, '')])
+                else:
+                    lines.append((f'{name}: {value}', ''))
+        release_end = len(lines)
         if incomplete:
             lines.append((t('ut_release_partial' if newer else 'ut_release_undetermined'), 'warning'))
             if unchecked:
@@ -1315,7 +1326,15 @@ class UpgradeDashboard:
                                                          else 'ut_release_' + item.coverage)),
                               'muted' if item.coverage == 'checked' else 'warning'))
                 lines.extend((self._message(note), 'warning') for note in item.diagnostics)
-        return list(dict.fromkeys(lines))
+        # Identical wrapped version rows may belong to different components.
+        # Deduplicate diagnostics, never the release rows themselves.
+        result = []
+        seen = set()
+        for index, line in enumerate(lines):
+            if release_start <= index < release_end or line not in seen:
+                result.append(line)
+            seen.add(line)
+        return result
 
     def _discovery_tasks(self):
         states = self._discovery_states
@@ -1365,7 +1384,8 @@ class UpgradeDashboard:
                        t('ut_discovery_partial') if incomplete else
                        t('ut_discovery_complete_review' if self._discovery_screen == 'full'
                          and self._discovery_request == 'suggest' else 'ut_discovery_finished'))
-        menu._put(4, 3, _clip(current, width), 'failure' if self.error else 'title')
+        menu._put(4, 3, _clip(current, width),
+                  'failure' if self.error else 'warning' if incomplete and not busy else 'title' if busy else '')
         length = min(50, width - len(count) - 3)
         filled = length * done // len(tasks) if tasks else 0
         menu._put(5, 3, '[' + '█' * filled + '░' * (length - filled) + '] ' + count,
@@ -1379,10 +1399,9 @@ class UpgradeDashboard:
         styles = {'done': 'success', 'running': 'title', 'failed': 'failure',
                   'partial': 'warning', 'review': 'warning'}
         for y, (task, state) in enumerate(tasks, task_y + 1):
-            prepared = task == 'prepare' and state == 'done'
-            label = t('ut_discovery_prepared') if prepared else labels[state]
+            label = labels[state]
             menu._put(y, 3, task_marker(state) + ' ' + label.ljust(status_width),
-                      'title' if prepared else styles.get(state, 'muted'))
+                      styles.get(state, 'muted'))
             if busy and state == 'running':
                 menu._pulse_task_marker(y, 3)
             x = 3 + status_width + 4
@@ -1391,7 +1410,7 @@ class UpgradeDashboard:
                 label = t('ut_discovery_' + task + '_short')
             menu._put(y, x, _clip(label, w - x - 3))
         result_y = task_y + len(tasks) + 1 + gap
-        lines = [(part, style) for text, style in self._discovery_result_lines()
+        lines = [(part, style) for text, style in self._discovery_result_lines(width=width)
                  for part in menu._backup_wrap(text, width)]
         result_height = min(len(lines) + 1, h - 2 - result_y)
         page = max(1, result_height - 1)
@@ -1621,7 +1640,7 @@ class UpgradeDashboard:
             # Only the VERSION cell carries focus. The status retains its own
             # semantic foreground and neutral notes remain on the panel.
             menu._put(y, 3, label.ljust(version_width) if index == cursor else label,
-                      'selected' if index == cursor else 'title' if index == 0 else '')
+                      'selected' if index == cursor else '')
             status = t('ut_' + row.assessment.status)
             menu._put(y, 4 + version_width, _clip(status, status_width), _STYLES[row.assessment.status])
             notes = self._picker_notes(row, latest, suggested, selected)
@@ -1919,8 +1938,8 @@ class UpgradeDashboard:
                     self.actions_focused = not self.actions_focused
                     self.action = 0
                 elif key in (ord('d'), ord('D')):
-                    if self.future is None and self._details(self._rows()[self.cursor]):
-                        self._review_plan_pins(pool)
+                    if self.future is None:
+                        self._details(self._rows()[self.cursor])
                 elif key in (ord('e'), ord('E')):
                     if self.future is None:
                         self._evidence(self._rows()[self.cursor])

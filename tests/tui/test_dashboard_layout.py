@@ -58,10 +58,16 @@ class DashboardLayoutTests(unittest.TestCase):
                 names = [t('tui_col_service'), t('tui_col_state'),
                          t('nbo_service_version').upper(), 'CPU', 'RAM']
                 self.assertEqual(list(headers), names)
-                row = {x: text for y, x, text, _ in screen.writes if y == 5}
+                menu.colors.update(text=40, success=60, muted=20)
+                menu._draw_platform_status(42, 4, 85, service_states(), {'netbox': '123.4%'}, '')
+                row_writes = [(x, text, attr) for y, x, text, attr in screen.writes if y == 5]
+                row = {x: text for x, text, _ in row_writes}
+                name_x = headers[names[0]][0]
+                self.assertIn((name_x, '● netbox', 40), row_writes)
+                self.assertIn((name_x, '●', 60), row_writes)
                 for name in names:
                     self.assertIn(headers[name][0], row)
-                self.assertEqual(row[headers[names[0]][0]], '● netbox')
+                self.assertEqual(row[headers[names[0]][0]], '●')
                 self.assertEqual(row[headers[names[1]][0]], t('tui_active'))
                 self.assertEqual(row[headers['CPU'][0]].strip(), '123.4%')
                 self.assertEqual(len(row[headers['CPU'][0]]), headers['CPU'][1])

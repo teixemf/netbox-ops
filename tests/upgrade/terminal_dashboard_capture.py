@@ -108,6 +108,35 @@ def capture(screen, language):
             result.append(dict(scenario='findings', height=h, width=w, color=bool(menu.colors),
                                lines=[screen.instr(y, 0).decode('utf-8', errors='replace').rstrip()
                                       for y in range(h)]))
+        # Exercise the approved multi-component result in actual curses.
+        names = ('netboxlabs-netbox-custom-objects', 'another-long-plugin-name-for-layout')
+        dashboard.snapshot = replace(dashboard.snapshot, releases=(
+            ReleaseAvailability(None, '4.4.0', '4.4.2', 'checked'),
+            *(ReleaseAvailability(name, '0.7.0', '1.0.1', 'checked') for name in names),
+        ))
+        dashboard._discovery_states.update(releases='done', suggestions='done', assessment='done')
+        for h, w in ((45, 160), (16, 50), (45, 160)):
+            curses.resizeterm(h, w)
+            assert dashboard._draw()
+            pages = []
+            while True:
+                lines = [screen.instr(y, 0).decode('utf-8', errors='replace').rstrip()
+                         for y in range(h)]
+                pages.append(lines)
+                if dashboard._discovery_result_offset >= dashboard._discovery_result_limit:
+                    break
+                curses.ungetch(curses.KEY_NPAGE)
+                dashboard._discovery_key(screen.getch(), None)
+                assert dashboard._draw()
+            status_attrs = [screen.inch(y, line.index('OK')) & curses.A_COLOR
+                            for y, line in enumerate(lines) if '● OK' in line]
+            data_attrs = [screen.inch(y, line.index(name)) & curses.A_COLOR
+                          for y, line in enumerate(lines) for name in names if name in line]
+            result.append(dict(scenario='release-layout', height=h, width=w, color=bool(menu.colors),
+                               lines=pages[0], pages=pages, status_attrs=status_attrs, data_attrs=data_attrs,
+                               expected_status=menu.colors.get('success_panel', menu.colors.get('success', 0)),
+                               expected_data=menu.colors.get('text_panel', menu.colors.get('text', 0)),
+                               offset=dashboard._discovery_result_offset))
         dashboard.future = Future()
         dashboard._discovery_states.update(releases='running', suggestions='pending', assessment='pending')
         # Read actual curses cell attributes, not only the FakeScreen calls.

@@ -143,6 +143,12 @@ class BackupProgressLayoutTests(unittest.TestCase):
             self.assertTrue(any('Previous database preserved' in text for _, _, text, _ in screen.frames[-1]))
             self.assertEqual(menu._backup_result_offset, 0)
             self.assertEqual(screen.frames[-1][-1][3], 0)  # monochrome fallback
+            menu.colors.update(text=40, text_panel=41, title=50, title_panel=51,
+                               success=60, success_panel=61)
+            draw()
+            self.assertTrue(any(long_path in text and attr == 41 for _, _, text, attr in screen.frames[-1]))
+            self.assertTrue(any(menu.t('nbo_job_success') == text and attr == 61
+                                for _, _, text, attr in screen.frames[-1]))
 
     def test_initial_plan_is_rendered_before_worker_and_acknowledgement_is_required(self):
         menu, screen = self.menu('en', (30, 100))

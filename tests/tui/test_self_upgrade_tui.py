@@ -59,7 +59,9 @@ class SelfUpgradeTuiTests(unittest.TestCase):
         self.assertIn('v0.6.0', entries[0][0])
         self.assertIn('installation blocked', entries[0][0])
         self.assertIn('downgrade blocked', entries[1][0])
-        self.assertIn('v0.6.0', str(choose.call_args_list[2].kwargs['overview']))
+        overview = choose.call_args_list[2].kwargs['overview']
+        self.assertIn((menu.t('self_upgrade_installed', version='0.5.0'), ''), overview)
+        self.assertIn((menu.t('self_upgrade_target', version='v0.6.0'), ''), overview)
         self.assertNotIn(menu.t('self_upgrade_install_reviewed'),
                          [label for label, _ in choose.call_args_list[2].args[1]])
         notes = '\n'.join(line for line, _ in show.call_args.args[1])
