@@ -342,6 +342,21 @@ class DependencyReviewTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             pickle.dumps(result)
 
+    def test_opt_in_ltree_requires_matching_database_identity(self):
+        self.live = replace(self.live, version='4.7.3', tag='v4.7.3')
+        plan = self.plugin_only()
+        snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-secret'}, b'a' * 32)
+        self.ltree.return_value = LtreeEvidence('installed', identity='b' * 64)
+        result, _, _ = self.opt_in_review(plan, snapshot)
+        self.assertIn('PostgreSQL ltree prerequisites or database identity unverified', result.blockers)
+        self.assertIs(self.ltree.call_args.kwargs['snapshot'], snapshot)
+        self.assertEqual(self.ltree.call_args.kwargs['base_python'], Path('/usr/bin/python3'))
+        self.assertFalse(result.can_execute)
+        self.ltree.return_value = LtreeEvidence('installed', identity='a' * 64)
+        verified, _, _ = self.opt_in_review(plan, snapshot)
+        self.assertNotIn('PostgreSQL ltree prerequisites or database identity unverified', verified.blockers)
+        self.assertFalse(verified.can_execute)
+
     def test_opt_in_missing_key_is_specific_blocker(self):
         result, _, runtime = self.opt_in_review(
             self.plugin_only(), None,

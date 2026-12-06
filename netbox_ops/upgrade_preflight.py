@@ -84,14 +84,15 @@ def _review_opt_in_environment(plan: UpgradePlan, cfg: Configuration, *, resolve
             if snapshot is None:
                 raise UpgradeExecutionError(UpgradeMessage(
                     'Migration environment must be explicitly resolved', 'migration_unresolved'))
-            base_python = base_resolver(plan.source.installation)
+            base_python = base_resolver(plan.source.installation, isolated=True)
             identity = runtime(fresh, plan.source.installation, base_python,
                                plan.source.inventory.enabled, snapshot=snapshot)
             binding = snapshot.approval_binding(
                 migration_configuration_identity(fresh), identity, base_python)
             details.append(UpgradeMessage('Migration environment verified', 'migration_verified'))
             if tuple(map(int, plan.current_netbox.split('.')[:2])) >= (4, 7):
-                observed = ltree_probe(fresh, plan.source.installation, snapshot=snapshot)
+                observed = ltree_probe(fresh, plan.source.installation, snapshot=snapshot,
+                                       base_python=base_python)
                 details.extend(observed.details)
                 if observed.status != 'installed' or observed.identity != identity:
                     blockers.append(UpgradeMessage(
@@ -102,7 +103,10 @@ def _review_opt_in_environment(plan: UpgradePlan, cfg: Configuration, *, resolve
         except MigrationEnvironmentError as exc:
             blockers.append(migration_environment_message(exc))
         except UpgradeExecutionError as exc:
-            blockers.append(diagnostic_error_message(exc))
+            # Only typed, locally constructed diagnostics may escape this boundary.
+            message = exc.args[0] if exc.args else None
+            blockers.append(message if isinstance(message, UpgradeMessage) else UpgradeMessage(
+                'Cannot verify migration environment', 'migration_review_failed'))
         except (OSError, ValueError, TypeError):
             blockers.append(UpgradeMessage(
                 'Cannot verify migration environment', 'migration_review_failed'))

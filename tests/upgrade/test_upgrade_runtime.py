@@ -126,9 +126,10 @@ class RuntimeTests(unittest.TestCase):
 
     def test_explicit_snapshot_only_used_for_migration_context(self):
         snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-secret'}, bytes(32))
-        validate_upgrade_runtime(self.cfg, self.installation, Path('/usr/bin/python3.12'),
-                                 ('example_plugin',), runner=self.runner, discover=self.discover,
-                                 sql=self.sql, snapshot=snapshot)
+        identity = validate_upgrade_runtime(self.cfg, self.installation, Path('/usr/bin/python3.12'),
+                                            ('example_plugin',), runner=self.runner, discover=self.discover,
+                                            sql=self.sql, snapshot=snapshot)
+        self.assertRegex(identity, r'^[0-9a-f]{64}$')
         for index, call in enumerate(self.runner.call_args_list):
             self.assertEqual(call.kwargs['env']['NBO_VERIFY_MIGRATION_ROLE'], str(index % 2))
             self.assertEqual(call.kwargs['user'], 1001)

@@ -384,7 +384,8 @@ def _ltree_admin_available(cfg: Configuration, identity: str, port: int) -> bool
 def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
                 runner: Callable = subprocess.run, discover: Callable = netbox_runtime,
                 sql: Callable = _sql, admin_probe: Callable = _ltree_admin_available,
-                snapshot: MigrationEnvironmentSnapshot | None = None) -> LtreeEvidence:
+                snapshot: MigrationEnvironmentSnapshot | None = None,
+                base_python: Path | None = None) -> LtreeEvidence:
     """Match the backup database and check the service and migration roles."""
     rows = []
     details = []
@@ -394,6 +395,8 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
         if cfg.migration_environment is not None and snapshot is None:
             cfg = reload_migration_configuration(cfg)
             snapshot = resolve_migration_environment(cfg.migration_environment)
+            if snapshot is None:
+                raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_SNAPSHOT)
         expected = sql(_IDENTITY_SQL, database=cfg.database, cfg=cfg)
         if not expected.startswith(cfg.database + '|'):
             return LtreeEvidence('mismatch', (UpgradeMessage(
@@ -414,7 +417,7 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
                     '{name}: service runs as root; probe refused',
                     'probe_root_refused', name=name)), identity)
             for migration, environment in ((False, runtime.environment),
-                                           (True, _application_environment(live.python, snapshot))):
+                                           (True, _application_environment(base_python or live.python, snapshot))):
                 env = dict(environment)
                 env['NBO_EXPECTED_DB'] = cfg.database
                 env['NBO_MIGRATION_CONTEXT'] = str(int(migration))

@@ -21,14 +21,16 @@ from .services import SystemdServices
 
 def resolve_base_python(
     installation: GitNetBoxInstallation, *, runner: Callable = subprocess.run,
+    isolated: bool = False,
 ) -> Path:
     """Select the venv's matching base Python, which survives venv removal."""
+    environment = {'env': upgrade_environment(installation.python)} if isolated else {}
     try:
         base = runner(
             [str(installation.python), '-I', '-S', '-c',
              'import sys; print(sys._base_executable)'],
             cwd=installation.root, capture_output=True, text=True, check=False,
-            timeout=15,
+            timeout=15, **environment,
         )
         if base.returncode:
             raise ValueError
@@ -53,7 +55,7 @@ def resolve_base_python(
             [str(selected), '-I', '-S', '-c',
              'import sys; print(".".join(map(str, sys.version_info[:3])))'],
             cwd=installation.root, capture_output=True, text=True, check=False,
-            timeout=15,
+            timeout=15, **environment,
         )
         if version.returncode or version.stdout.strip() != installation.python_version:
             raise ValueError
