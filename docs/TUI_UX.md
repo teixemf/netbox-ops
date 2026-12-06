@@ -19,7 +19,10 @@ other views should adopt these conventions incrementally, not via a rewrite.
   read-only navigation; it is not a confirmation token or a way to interrupt
   maintenance. Use the existing literal token confirmation, inline errors
   and cancellation behavior (#164).
-- Text carries status, colour only reinforces it. Distinguish ready/verified,
+- Text carries status, colour only reinforces it. Use neutral colours for data,
+  restrained teal for headings/focus/progress, success for genuine OK states,
+  amber for uncertainty and red for failures. Preserve meaningful confirmation
+  and focus exceptions. Distinguish ready/verified,
   uncertain, blocked and not checked. Compatibility is not authorization.
   Do not offer execution for blocked or absent plans.
 - Any target/selection edit or refresh invalidates its review. Review the
@@ -31,6 +34,12 @@ other views should adopt these conventions incrementally, not via a rewrite.
   elapsed time. Display validated completion or failure/recovery guidance.
   Self-upgrade submission is not installation success; show the recorded
   outcome and recovery state on reopening.
+
+Discovery results use a neutral count of observed newer releases and compact
+installed-to-newer rows, aligned when space allows and wrapped on narrow
+terminals. Qualify incomplete catalogue coverage; availability is not
+compatibility. Equivalent successfully completed progress tasks use OK in
+both languages.
 
 ## Confirmation and input panels
 
@@ -62,7 +71,7 @@ Plugins
   example-plugin     1.0.0      *2.0.0     Warning
 Components: 2 | Changes: 2
 UPGRADE OPERATIONS
-[Suggest targets] [Reset targets] [Validate] [Rediscover]
+[Suggest targets] [Reset targets] [Validate plan] [Rediscover]
  Review and execute
 COMPONENT DETAILS                 UPGRADE PLAN
 example-plugin                    Plan: Not checked
@@ -78,11 +87,13 @@ frame-background operation bar and separators, sharing separator rows with
 headings on short terminals. Enabled actions have brackets; a disabled
 focused action keeps its muted label and a distinct focus marker. Details
 remain accessible with D, including complete prerequisite reasons and stage evidence.
-An asterisk marks a changed target, not a checkbox. Move with arrows/j/k,
+An asterisk marks a changed target, not a checkbox. The target cell uses the
+same semantic colour as its status; component names and current versions stay
+neutral. In monochrome, text and focus remain explicit. Move with arrows/j/k,
 Home/End and Page Up/Down. Enter opens the version picker, D Details opens the scrollable plan overview, E opens complete technical evidence (including the fingerprint),
 P reviews local pins, and Tab or Shift+Tab switches between rows and actions.
 The plan overview prioritizes readiness, blockers and required actions ahead of
-warnings and stage validation. A contextual Review pins action appears only for
+warnings and stage validation. A contextual Correct plugin pins action appears only for
 correctable diagnostics. Unrun checks never appear as passed. On compact
 screens the readiness is retained in the overview and D provides scrollable
 untruncated reasons; the full execution review and approval are unchanged.
@@ -143,8 +154,9 @@ in a terminal from the repository root; use `pt` and `NO_COLOR=1` as needed.
 The regression suite captures 50x16, 80x24, 120x30, 160x45 and 240x60, including resize.
 On wide terminals, use roughly 60/40 aligned component and plan panels, with
 content-sized prerequisite names and neutral installed/required values. Colour
-only prerequisite status markers and text. Show the focused component/version
-and the primary reason, and reserve the global readiness, change counts and
+only prerequisite status markers and text. Show the focused component/version in neutral text and the primary reason.
+Avoid repeating the global NetBox version in the plugin summary. Reserve the
+global readiness, change counts and
 most relevant blocker or next action independently of focus. Keep counters
 separate from hints; D/E retain full plan and evidence, including on compact
 terminals. Wrap long reasons and requirements within the visible detail area.
@@ -189,8 +201,10 @@ Reset restores installed versions; rediscovery preserves valid intent and clears
 review. Full validation derives the exact changed pins and existing operation.
 A failed local requirements check names the affected package, declaration,
 installed version, stage, reason and next action in both CLI and TUI.
-Use D then Enter Review pins (or P / Review pins in the dashboard) for correctable exact
-pins, restricted to reliably mapped configured plugins. Non-plugin local
+Use the contextual Correct plugin pins dashboard action for correctable exact
+pins, or the existing P shortcut for manual pin review. D remains a read-only
+plan overview; Enter activates only the focused dashboard action. Corrections
+are restricted to reliably mapped configured plugins. Non-plugin local
 declarations (including bare names, exact pins, extras and comments) remain
 unchanged. Resolve supported declarations together with exact core and plugin
 pins, preferring installed bare-package versions when feasible. Review all

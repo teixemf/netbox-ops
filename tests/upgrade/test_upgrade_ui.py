@@ -841,8 +841,9 @@ class UpgradeTuiTests(InterfaceFixture):
             self.assertTrue(dashboard._draw())
             self.assertTrue(any('2/3' in text for _, _, text, _ in menu.stdscr.frames[-1]))
             lines = dashboard._discovery_result_lines()
-            self.assertTrue(any('demo-plugin: 1.0.0 → 3.0.0' in line and style == 'title'
+            self.assertTrue(any('demo-plugin: 1.0.0 → 3.0.0' in line and style == ''
                                 for line, style in lines))
+            self.assertIn((menu.t('ut_release_count_observed', count=2), ''), lines)
             self.assertIn((menu.t('ut_release_partial'), 'warning'), lines)
             self.assertGreater(dashboard._discovery_result_limit, 0)
             dashboard._discovery_key(curses.KEY_END, Mock())
@@ -860,6 +861,39 @@ class UpgradeTuiTests(InterfaceFixture):
             self.assertIs(dashboard.snapshot, result)
             self.assertIsNone(dashboard._discovery_screen)
             self.assertFalse(dashboard._enabled('execute'))
+
+    def test_discovery_complete_results_use_neutral_data_and_common_ok(self):
+        from netbox_ops.upgrade_targets import ReleaseAvailability
+
+        for language in LANGUAGES:
+            dashboard, menu = self._dashboard(dimensions=(45, 160), language=language)
+            model = dashboard.model
+            result = model.evaluate(model.request('suggest'))
+            long_name = 'netboxlabs-netbox-custom-objects'
+            result = replace(result, releases=(
+                ReleaseAvailability(None, '4.4.0', '4.4.2', 'checked'),
+                ReleaseAvailability(long_name, '0.7.0', '1.0.1', 'checked'),
+            ))
+            self.assertTrue(model.accept(result))
+            dashboard.snapshot = result
+            dashboard._discovery_screen = 'full'
+            dashboard._discovery_states = dict(inventory='done', releases='done',
+                                               suggestions='done', assessment='done')
+            menu.colors.update(text=40, title=50, success=60)
+            wide = dashboard._discovery_result_lines(width=154)
+            self.assertIn((menu.t('ut_release_count', count=2), ''), wide)
+            self.assertIn((f'{long_name}  0.7.0 → 1.0.1', ''), wide)
+            narrow = dashboard._discovery_result_lines(width=44)
+            self.assertIn((long_name, ''), narrow)
+            self.assertIn(('  0.7.0 → 1.0.1', ''), narrow)
+            self.assertTrue(dashboard._draw())
+            frame = menu.stdscr.frames[-1]
+            self.assertEqual(sum(menu.t('nbo_task_state_done') in text and attr == 60
+                                 for _, _, text, attr in frame), 3)
+            self.assertTrue(any(long_name in text and attr == 40 for _, _, text, attr in frame))
+            dashboard.snapshot = replace(result, releases=result.releases[:1])
+            self.assertIn((menu.t('ut_release_count_one', count=1), ''),
+                          dashboard._discovery_result_lines())
 
     def test_picker_scrolls_continuous_catalogue_and_keeps_status_colors(self):
         from concurrent.futures import Future
@@ -1459,8 +1493,10 @@ class UpgradeTuiTests(InterfaceFixture):
                 for row in rows:
                     self.assertEqual(dashboard._row_status(row), (menu.t('ut_unchanged'), 'muted'))
                     self.assertEqual(row.assessment.status, 'supported')
-                    self.assertIn((menu.t('ut_evidence_hint'), 'muted'),
-                                  dashboard._compact_component_lines(row, 55))
+                    details = dashboard._compact_component_lines(row, 55)
+                    self.assertIn((menu.t('ut_evidence_hint'), 'muted'), details)
+                    self.assertEqual(details[0], (f'{dashboard._name(row.component)}  {row.current}', ''))
+                    self.assertFalse(any(line.startswith('NetBox: ') for line, _ in details))
             conflict = replace(warning, status='conflict', evidence=(
                 CompatibilityEvidence('PluginConfig', 'Known incompatibility', 'blocks'),))
             blocked = replace(rows[1], assessment=conflict)
@@ -1915,6 +1951,7 @@ class UpgradeTuiTests(InterfaceFixture):
             self.assertEqual(details[:4], [menu.t('ut_plan'), dashboard._readiness()[0],
                                            menu.t('ut_required_actions'), 'Exact compatibility blocker'])
             self.assertEqual(details[4], menu.t('ut_pin_review_from_plan'))
+            self.assertEqual(show.call_args.args[2], menu.t('ut_read_evidence_hint'))
             self.assertIn(menu.t('upgrade_local_action_review_pin'), details[5])
             self.assertIn(warning, details)
             self.assertTrue(any(menu.t('migration_headline_gap') in line for line in details))
@@ -1952,6 +1989,12 @@ class UpgradeTuiTests(InterfaceFixture):
             summary = [(y, x, text, attr) for y, x, text, attr in frame
                        if y > panel_y and x == plan_x]
             self.assertTrue(any('Requires a different NetBox version' in text for _, _, text, _ in summary))
+            for row, expected in ((core, 30), (plugin, 20)):
+                row_y = next(y for y, _, text, _ in frame
+                             if text.strip() == dashboard._name(row.component))
+                target = ('*' if row.target != row.current else '') + row.target
+                self.assertTrue(any(y == row_y and text == target and attr == expected
+                                    for y, _, text, attr in frame))
             self.assertTrue(any('PostgreSQL' in text and '?' in text and attr == 40
                                 for _, _, text, attr in frame))
             self.assertTrue(any('additional requirement' in text for _, _, text, _ in frame))
