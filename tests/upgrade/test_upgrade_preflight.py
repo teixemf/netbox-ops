@@ -302,6 +302,8 @@ class DependencyReviewTests(unittest.TestCase):
     def plugin_only(self):
         local = self.root / 'local_requirements.txt'
         local.write_bytes(b'example-plugin==1.0\n')
+        self.resolver.return_value = DependencyPreflight(
+            'passed', 'resolved', True, (('django', '5.2.1'), ('example-plugin', '2.0')))
         return self.build(target=None, selected={'example-plugin': '2.0'},
                           inventory_packages=(*self.installed, InstalledPackage(
                               'example-plugin', '1.0', ('example_plugin',))),
@@ -324,10 +326,12 @@ class DependencyReviewTests(unittest.TestCase):
         self.assertIsNotNone(result.migration_environment_binding)
         self.assertIn('Migration environment verified', result.migration_environment_details)
         self.assertIn('Migration environment execution is not yet enabled', result.blockers)
-        resolve.assert_called_once()
+        self.assertEqual(resolve.call_count, 2)
         self.assertIs(runtime.call_args.kwargs['snapshot'], snapshot)
         self.ltree.assert_not_called()  # runtime validation is required even below 4.7.
-        self.resolver.assert_not_called()
+        self.resolver.assert_called_once()
+        self.assertEqual(result.dependency_reviews[0].resolution.status, 'passed')
+        self.assertIn(('example-plugin', '2.0'), result.dependency_reviews[0].exact_pins)
         repeated, _, _ = self.opt_in_review(plan, snapshot)
         self.assertEqual(result.fingerprint, repeated.fingerprint)
         rotated = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-changed'}, b'b' * 32)
@@ -335,6 +339,10 @@ class DependencyReviewTests(unittest.TestCase):
         different_db, _, _ = self.opt_in_review(plan, snapshot, identity='b' * 64)
         self.assertNotEqual(result.fingerprint, changed.fingerprint)
         self.assertNotEqual(result.fingerprint, different_db.fingerprint)
+        self.resolver.return_value = replace(self.resolver.return_value,
+            packages=(('django', '5.2.1'), ('example-plugin', '2.0'), ('transitive', '1.0')))
+        changed_dependencies, _, _ = self.opt_in_review(plan, snapshot)
+        self.assertNotEqual(result.fingerprint, changed_dependencies.fingerprint)
         rendered = '\n'.join(summary_lines(result, Translator('en'), details=True)) + repr(result)
         self.assertNotIn('synthetic-secret', rendered)
         self.assertNotIn(snapshot.revision.hex(), rendered)
@@ -356,6 +364,26 @@ class DependencyReviewTests(unittest.TestCase):
         verified, _, _ = self.opt_in_review(plan, snapshot)
         self.assertNotIn('PostgreSQL ltree prerequisites or database identity unverified', verified.blockers)
         self.assertFalse(verified.can_execute)
+        self.assertEqual(verified.dependency_reviews[0].ltree_identity, 'a' * 64)
+        self.assertEqual(verified.dependency_reviews[0].resolution.status, 'passed')
+
+    def test_opt_in_rotation_during_dependency_review_discards_binding(self):
+        plan = self.plugin_only()
+        policy = MigrationEnvironmentPolicy(Path('/etc/netbox/credentials.env'),
+                                            ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json'))
+        cfg = replace(self.cfg, migration_environment=policy)
+        snapshots = [MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-old'}, b'a' * 32),
+                     MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-new'}, b'b' * 32)]
+        with patch('netbox_ops.upgrade_preflight.reload_migration_configuration', return_value=cfg):
+            result = review_plan_dependencies(
+                plan, cfg, resolver=self.resolver, download=self.download,
+                resolve_environment=Mock(side_effect=snapshots), runtime_check=Mock(return_value='a' * 64),
+                base_resolver=Mock(return_value=Path('/usr/bin/python3')),
+            )
+        self.assertFalse(result.can_execute)
+        self.assertIsNone(result.migration_environment_binding)
+        self.assertEqual(result.migration_environment_details, ())
+        self.assertIn('migration environment configuration changed or unavailable', result.blockers)
 
     def test_opt_in_missing_key_is_specific_blocker(self):
         result, _, runtime = self.opt_in_review(

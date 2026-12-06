@@ -68,11 +68,13 @@ def _review_resolution(pins: PluginUpgrade, live, scratch: Path, resolver, downl
 
 
 def _review_opt_in_environment(plan: UpgradePlan, cfg: Configuration, *, resolve, runtime,
-                               base_resolver, ltree_probe) -> UpgradePlan:
-    """Read-only opt-in review; deliberately do not run the dependency resolver yet."""
+                               base_resolver, ltree_probe, review_dependencies) -> UpgradePlan:
+    """Bind the exact read-only runtime and dependency evidence to one revision."""
     blockers = list(plan.blockers)
     details = []
     binding = None
+    reviewed = plan
+    observed = LtreeEvidence('not-required')
     if any(stage.kind != 'plugins' for stage in plan.stages):
         blockers.append(UpgradeMessage(
             'Core and combined upgrades with external credentials are not supported',
@@ -98,9 +100,23 @@ def _review_opt_in_environment(plan: UpgradePlan, cfg: Configuration, *, resolve
                     blockers.append(UpgradeMessage(
                         'PostgreSQL ltree prerequisites or database identity unverified',
                         'migration_ltree_unverified'))
+            if not blockers:
+                # The common dependency review consumes the very same ltree
+                # observation; it must not resolve a second credential snapshot.
+                reviewed = review_dependencies(plan, fresh, lambda *_: observed)
+                blockers.extend(reviewed.blockers)
+                # Do not publish a verified binding if the source changed while
+                # the wheel-only resolver was running.
+                reloaded = reload_migration_configuration(fresh)
+                current = resolve(reloaded.migration_environment)
+                if current is None or not snapshot.matches_revision(current.revision):
+                    binding = None
+                    raise MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED)
             blockers.append(UpgradeMessage(
                 'Migration environment execution is not yet enabled', 'migration_execution_pending'))
         except MigrationEnvironmentError as exc:
+            binding = None
+            details = []
             blockers.append(migration_environment_message(exc))
         except UpgradeExecutionError as exc:
             # Only typed, locally constructed diagnostics may escape this boundary.
@@ -110,7 +126,7 @@ def _review_opt_in_environment(plan: UpgradePlan, cfg: Configuration, *, resolve
         except (OSError, ValueError, TypeError):
             blockers.append(UpgradeMessage(
                 'Cannot verify migration environment', 'migration_review_failed'))
-    draft = replace(plan, dependency_reviews=(), blockers=tuple(dict.fromkeys(blockers)),
+    draft = replace(reviewed, blockers=tuple(dict.fromkeys(blockers)),
                     migration_environment_binding=binding,
                     migration_environment_details=tuple(details))
     return replace(draft, fingerprint=_fingerprint(draft))
@@ -132,10 +148,20 @@ def review_plan_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
     """
     if not plan.stages:
         return plan
+    def review_dependencies(candidate, configuration, observe):
+        return _review_dependencies(candidate, configuration, pin=pin, core_reader=core_reader,
+                                    resolver=resolver, download=download, ltree_probe=observe)
+
     if cfg is not None and cfg.migration_environment is not None:
         return _review_opt_in_environment(
             plan, cfg, resolve=resolve_environment, runtime=runtime_check,
-            base_resolver=base_resolver, ltree_probe=ltree_probe)
+            base_resolver=base_resolver, ltree_probe=ltree_probe,
+            review_dependencies=review_dependencies)
+    return review_dependencies(plan, cfg, ltree_probe)
+
+
+def _review_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
+                         pin, core_reader, resolver, download, ltree_probe) -> UpgradePlan:
     warnings, blockers = list(plan.warnings), list(plan.blockers)
     reviews = []
     live = plan.source.installation

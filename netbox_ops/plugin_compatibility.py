@@ -26,6 +26,7 @@ from typing import Callable, Sequence
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
+from .migration_environment import CREDENTIAL_NAMES
 from .upgrade_messages import UpgradeMessage
 from .plugin_inventory import normalize_name
 from .upgrade_discovery import reviewed_python_range
@@ -687,7 +688,8 @@ def isolated_dependency_preflight(plugin_pins: Sequence[str], core_pins: Sequenc
         raise CompatibilityError('Resolver requires a numeric target Python version')
     executable = str(interpreter or sys.executable)
     env = {name: value for name, value in os.environ.items()
-           if not name.startswith(('PIP_', 'PYTHON')) and name not in ('VIRTUAL_ENV',)}
+           if not name.startswith(('PIP_', 'PYTHON'))
+           and name not in CREDENTIAL_NAMES and name != 'VIRTUAL_ENV'}
     env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_CACHE_DIR='1', PYTHONNOUSERSITE='1')
     with tempfile.TemporaryDirectory(prefix='netbox-ops-resolver-') as temp:
         report = Path(temp) / 'report.json'
