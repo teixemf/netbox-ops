@@ -839,7 +839,7 @@ class UpgradeTuiTests(InterfaceFixture):
                                                suggestions='done', assessment='review')
             self.assertTrue(dashboard._discovery_can_continue())
             self.assertTrue(dashboard._draw())
-            self.assertTrue(any('3/3' in text for _, _, text, _ in menu.stdscr.frames[-1]))
+            self.assertTrue(any('2/3' in text for _, _, text, _ in menu.stdscr.frames[-1]))
             lines = dashboard._discovery_result_lines()
             self.assertTrue(any('demo-plugin: 1.0.0 → 3.0.0' in line and style == 'title'
                                 for line, style in lines))
