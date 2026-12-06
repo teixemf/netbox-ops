@@ -9,7 +9,9 @@ from typing import Callable
 
 from .upgrade_messages import UpgradeMessage, diagnostic_error_message, diagnostic_prefix
 from .config import Configuration, migration_configuration_identity, reload_migration_configuration
-from .migration_environment import MigrationEnvironmentError, resolve_migration_environment
+from .migration_environment import (
+    MigrationEnvironmentError, MigrationEnvironmentReason, resolve_migration_environment,
+)
 from .plugin_compatibility import CompatibilityError, DependencyPreflight, isolated_dependency_preflight
 from .plugin_inventory import normalize_name
 from .plugin_upgrade import PluginUpgrade, RequirementOverlapError, diagnose_local_requirements, prepare_plugin_upgrade
