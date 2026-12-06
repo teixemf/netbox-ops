@@ -14,7 +14,8 @@ from unittest.mock import patch
 from netbox_ops.migration_environment import (
     CREDENTIAL_NAMES, MAX_DECLARATIONS, MAX_SOURCE_BYTES, MAX_VALUE_BYTES,
     MigrationEnvironmentError, MigrationEnvironmentPolicy, MigrationEnvironmentReason,
-    initialize_binding_key, parse_policy, resolve_migration_environment,
+    MigrationEnvironmentSnapshot, clean_upgrade_environment, initialize_binding_key,
+    parse_policy, resolve_migration_environment,
 )
 
 
@@ -72,20 +73,30 @@ class MigrationEnvironmentTests(unittest.TestCase):
 
     def test_literal_and_selection(self):
         snapshot = self.resolve()
-        base = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+        python = Path(sys.executable)
+        base = clean_upgrade_environment(python)
         original = dict(os.environ)
-        app = snapshot.application_environment(base)
+        with patch.dict(os.environ, {'NETBOX_SECRET_KEY': 'synthetic-parent',
+                                     'BASH_ENV': '/untrusted', 'PYTHONPATH': '/untrusted'}):
+            inherited = dict(os.environ)
+            app = snapshot.application_environment(python)
+            self.assertEqual(dict(os.environ), inherited)
+        self.assertEqual(dict(os.environ), original)
         self.assertEqual(set(app), set(base) | {'NETBOX_DB_PASSWORD'})
         self.assertEqual(app['NETBOX_DB_PASSWORD'], self.canary)
-        self.assertEqual(dict(os.environ), original)
-        self.assertEqual(base, {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
         self.assertFalse(CREDENTIAL_NAMES.intersection(base))
-        self.assert_reason(MigrationEnvironmentReason.INVALID_BASE,
+        self.assert_reason(MigrationEnvironmentReason.INVALID_SNAPSHOT,
                            lambda: snapshot.application_environment({'NETBOX_SECRET_KEY': 'x'}))
+        for values, revision in (({'PATH': '/untrusted'}, bytes(32)),
+                                 ({'NETBOX_DB_PASSWORD': ''}, bytes(32)),
+                                 ({'NETBOX_DB_PASSWORD': self.canary}, b'short')):
+            self.assert_reason(MigrationEnvironmentReason.INVALID_SNAPSHOT,
+                               lambda: MigrationEnvironmentSnapshot(values, revision))
 
     def test_actual_child_internal_external_hybrid(self):
-        base = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
-        app = self.resolve().application_environment(base)
+        python = Path(sys.executable)
+        base = clean_upgrade_environment(python)
+        app = self.resolve().application_environment(python)
         for script, env in (
             ("import os; assert 'NETBOX_DB_PASSWORD' not in os.environ; "
              "password='synthetic-internal'; assert password", base),
@@ -156,7 +167,7 @@ class MigrationEnvironmentTests(unittest.TestCase):
 
     def test_supported_literal_quotes_comments_and_empty_unlisted(self):
         self.write("# comment\n; comment\n\nNETBOX_DB_PASSWORD=\"literal space '$!\"\nOTHER=\n")
-        self.assertEqual(self.resolve().application_environment({})['NETBOX_DB_PASSWORD'],
+        self.assertEqual(self.resolve().application_environment(Path(sys.executable))['NETBOX_DB_PASSWORD'],
                          "literal space '$!")
 
     def test_reject_large_source(self):
@@ -218,6 +229,55 @@ class MigrationEnvironmentTests(unittest.TestCase):
         self.key.write_bytes(secrets.token_bytes(32))
         self.key.chmod(0o644)
         self.assert_reason(MigrationEnvironmentReason.KEY_UNSAFE, self.resolve)
+
+    def test_replacement_between_stat_and_open_is_refused(self):
+        real_open = os.open
+        replacement = self.directory / 'replacement'
+        replacement.write_text('NETBOX_DB_PASSWORD=synthetic-replacement\n')
+        replacement.chmod(0o600)
+
+        def replace_before_open(name, flags, *args, **kwargs):
+            if name == self.source.name and replacement.exists():
+                os.replace(replacement, self.source)
+            return real_open(name, flags, *args, **kwargs)
+
+        with patch('netbox_ops.migration_environment.os.open', side_effect=replace_before_open):
+            self.assert_reason(MigrationEnvironmentReason.SOURCE_UNSAFE, self.resolve)
+
+    def test_source_mutation_during_read_is_refused(self):
+        real_read = os.read
+        changed = False
+
+        def mutate_after_read(fd, size):
+            nonlocal changed
+            data = real_read(fd, size)
+            if data and not changed:
+                changed = True
+                self.write('NETBOX_DB_PASSWORD=synthetic-changed\n')
+            return data
+
+        with patch('netbox_ops.migration_environment.os.read', side_effect=mutate_after_read):
+            self.assert_reason(MigrationEnvironmentReason.SOURCE_UNSAFE, self.resolve)
+
+    def test_concurrent_key_winner_is_not_replaced(self):
+        self.key.unlink()
+        winner = secrets.token_bytes(32)
+
+        def publish_other_key(*args, **kwargs):
+            self.key.write_bytes(winner)
+            self.key.chmod(0o600)
+            raise FileExistsError
+
+        with patch('netbox_ops.migration_environment.os.link', side_effect=publish_other_key):
+            self.assertFalse(initialize_binding_key(self.key))
+        self.assertEqual(self.key.read_bytes(), winner)
+        self.assertFalse(list(self.directory.glob('.migration-environment-key-*')))
+
+    def test_invalid_key_paths_are_refused(self):
+        self.assert_reason(MigrationEnvironmentReason.KEY_UNSAFE,
+                           lambda: initialize_binding_key(Path('relative')))
+        self.assert_reason(MigrationEnvironmentReason.KEY_UNSAFE,
+                           lambda: initialize_binding_key(self.directory / 'absent' / 'key'))
 
     def test_key_init_requires_root(self):
         with patch('netbox_ops.migration_environment.os.geteuid', return_value=1001):

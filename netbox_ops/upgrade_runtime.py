@@ -14,6 +14,9 @@ from typing import Callable
 from .upgrade_messages import UpgradeMessage, diagnostic_prefix
 from .backups import _sql
 from .config import Configuration, DATABASE_PATTERN
+from .migration_environment import (
+    CREDENTIAL_NAMES, MigrationEnvironmentSnapshot, clean_upgrade_environment,
+)
 from .platform import pg_binary
 from .restore_environment import netbox_runtime
 from .upgrade_discovery import GitNetBoxInstallation
@@ -53,18 +56,72 @@ with connections['default'].cursor() as cursor:
 
 def upgrade_environment(base_python: Path) -> dict[str, str]:
     """Do not pass inherited service, Git or Python overrides to the root script."""
-    return {
-        'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-        'HOME': '/root', 'LANG': 'C.UTF-8', 'PYTHON': str(base_python),
-        'PIP_NO_INPUT': '1', 'GIT_TERMINAL_PROMPT': '0',
-    }
+    return clean_upgrade_environment(base_python)
+
+
+def _application_environment(base_python: Path, snapshot: MigrationEnvironmentSnapshot | None) -> dict[str, str]:
+    return (upgrade_environment(base_python) if snapshot is None
+            else snapshot.application_environment(base_python))
+
+
+def _diagnostic_probe(script: str) -> str:
+    """Classify a small fixed set of child failures without echoing exceptions."""
+    return """
+import json
+import os
+import sys
+import traceback
+try:
+    exec(compile(%r, '<netbox-ops-probe>', 'exec'))
+except Exception as exc:
+    allowed = %r
+    diagnostic = {'status': 'unknown', 'reason': 'probe_failed'}
+    visited = set()
+    for _ in range(8):
+        if exc is None or id(exc) in visited:
+            break
+        visited.add(id(exc))
+        if isinstance(exc, KeyError):
+            for frame, _line in traceback.walk_tb(exc.__traceback__):
+                if frame.f_code is type(os.environ).__getitem__.__code__:
+                    name = frame.f_locals.get('key')
+                    if isinstance(name, str) and name in allowed and name not in os.environ:
+                        diagnostic = {'status': 'unknown', 'reason': 'missing_variable', 'variable': name}
+                        break
+        if diagnostic['reason'] == 'missing_variable':
+            break
+        if getattr(exc, 'sqlstate', None) in ('28P01', '28000'):
+            diagnostic = {'status': 'unknown', 'reason': 'authentication'}
+        exc = exc.__cause__ or exc.__context__
+    print(json.dumps(diagnostic))
+    sys.exit(1)
+""" % (script, tuple(sorted(CREDENTIAL_NAMES)))
+
+
+def _probe_failure(result) -> UpgradeMessage:
+    """Untrusted subprocess output can select fixed messages, not their text."""
+    raw = result.stdout
+    if isinstance(raw, str) and len(raw) <= 1024:
+        try:
+            value = json.loads(raw)
+        except (ValueError, RecursionError):
+            value = None
+        if isinstance(value, dict) and value.get('status') == 'unknown':
+            if (set(value) == {'status', 'reason', 'variable'}
+                    and value['reason'] == 'missing_variable'
+                    and isinstance(value['variable'], str) and value['variable'] in CREDENTIAL_NAMES):
+                return UpgradeMessage('required environment variable missing: {variable}',
+                                      'probe_missing_variable', variable=value['variable'])
+            if value == {'status': 'unknown', 'reason': 'authentication'}:
+                return UpgradeMessage('database authentication failed', 'probe_authentication')
+    return UpgradeMessage('read-only database probe failed', 'probe_database_failed')
 
 
 def validate_upgrade_runtime(
     cfg: Configuration, installation: GitNetBoxInstallation, base_python: Path,
     enabled_plugins: tuple[str, ...],
     *, runner: Callable = subprocess.run, discover: Callable = netbox_runtime,
-    sql: Callable = _sql,
+    sql: Callable = _sql, snapshot: MigrationEnvironmentSnapshot | None = None,
 ) -> None:
     """Verify both writers and the upgrade script will use the backed-up DB/media.
 
@@ -104,19 +161,26 @@ def validate_upgrade_runtime(
             # Probe the actual service environment and the restricted script
             # environment as the non-root NetBox user. Never execute a
             # root-owned helper with environment read from a service process.
-            for environment in (runtime.environment, upgrade_environment(base_python)):
+            for environment in (runtime.environment, _application_environment(base_python, snapshot)):
                 env = dict(environment)
                 env['NBO_EXPECTED_DB'] = cfg.database
                 env['NBO_EXPECTED_MEDIA'] = str(media)
                 env['NBO_EXPECTED_PLUGINS'] = json.dumps(sorted(enabled_plugins))
                 result = runner(
-                    [str(runtime.python), '-c', _PROBE], cwd=runtime.working_directory,
+                    [str(runtime.python), '-c', _diagnostic_probe(_PROBE)], cwd=runtime.working_directory,
                     env=env, user=account.pw_uid, group=account.pw_gid,
                     extra_groups=os.getgrouplist(account.pw_name, account.pw_gid),
                     capture_output=True, text=True, timeout=60, check=False,
                 )
-                if result.returncode or result.stdout.strip() != expected:
+                if result.returncode:
+                    failure = _probe_failure(result)
+                    if failure.key in ('probe_missing_variable', 'probe_authentication'):
+                        raise UpgradeExecutionError(failure)
                     raise ValueError
+                if result.stdout.strip() != expected:
+                    raise ValueError
+    except UpgradeExecutionError:
+        raise
     except Exception:
         raise UpgradeExecutionError(
             'NetBox services, upgrade environment and local database/media backup targets '
@@ -195,6 +259,7 @@ class LtreeEvidence:
     identity: str = ''
     admin_port: int | None = None
     server_version_num: int | None = field(default=None, compare=False, repr=False)
+    migration_configuration_failed: bool = False
 
     @property
     def server_version(self) -> str | None:
@@ -291,7 +356,8 @@ def _ltree_admin_available(cfg: Configuration, identity: str, port: int) -> bool
 
 def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
                 runner: Callable = subprocess.run, discover: Callable = netbox_runtime,
-                sql: Callable = _sql, admin_probe: Callable = _ltree_admin_available) -> LtreeEvidence:
+                sql: Callable = _sql, admin_probe: Callable = _ltree_admin_available,
+                snapshot: MigrationEnvironmentSnapshot | None = None) -> LtreeEvidence:
     """Match the backup database and check the service and migration roles."""
     rows = []
     details = []
@@ -318,12 +384,12 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
                     '{name}: service runs as root; probe refused',
                     'probe_root_refused', name=name)), identity)
             for migration, environment in ((False, runtime.environment),
-                                           (True, upgrade_environment(live.python))):
+                                           (True, _application_environment(live.python, snapshot))):
                 env = dict(environment)
                 env['NBO_EXPECTED_DB'] = cfg.database
                 env['NBO_MIGRATION_CONTEXT'] = str(int(migration))
                 result = runner(
-                    [str(runtime.python), '-c', _LTREE_PROBE], cwd=runtime.working_directory,
+                    [str(runtime.python), '-c', _diagnostic_probe(_LTREE_PROBE)], cwd=runtime.working_directory,
                     env=env, user=account.pw_uid, group=account.pw_gid,
                     extra_groups=os.getgrouplist(account.pw_name, account.pw_gid),
                     capture_output=True, text=True, timeout=30, check=False,
@@ -331,7 +397,15 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
                 context = UpgradeMessage('migration', 'probe_migration') if migration else UpgradeMessage('service', 'probe_service')
                 prefix = UpgradeMessage('{name} / {context}', 'probe_context', name=name, context=context)
                 if result.returncode:
-                    return LtreeEvidence('unknown', (*details, diagnostic_prefix(prefix, UpgradeMessage('read-only database probe failed', 'probe_database_failed'))), identity)
+                    failure = _probe_failure(result)
+                    return LtreeEvidence(
+                        'unknown', (*details, diagnostic_prefix(prefix, failure)), identity,
+                        migration_configuration_failed=(migration and failure.key in
+                                                        ('probe_missing_variable', 'probe_authentication')),
+                    )
+                if not isinstance(result.stdout, str) or len(result.stdout) > 16384:
+                    return LtreeEvidence('unknown', (*details, diagnostic_prefix(prefix, UpgradeMessage(
+                        'invalid database probe response', 'probe_database_response'))), identity)
                 values = json.loads(result.stdout)
                 if isinstance(values, dict) and values.get('status') in ('unknown', 'mismatch'):
                     return LtreeEvidence(values['status'], (*details, diagnostic_prefix(prefix, UpgradeMessage('database settings or role could not be verified', 'probe_database_settings'))), identity)

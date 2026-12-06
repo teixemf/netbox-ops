@@ -680,6 +680,8 @@ class UpgradeDashboard:
                 parts = dict(detail.params)
                 message, context = parts['message'], parts['prefix']
                 probe_failed = getattr(message, 'key', None) == 'probe_database_failed'
+                if getattr(message, 'key', None) in ('probe_missing_variable', 'probe_authentication'):
+                    return [(self._message(detail), style)]
                 if probe_failed and not include_source:
                     role = dict(context.params).get('context') if isinstance(context, UpgradeMessage) else None
                     key = ('ut_ltree_migration_probe_short' if getattr(role, 'key', None) == 'probe_migration'

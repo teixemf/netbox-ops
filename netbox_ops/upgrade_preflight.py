@@ -117,8 +117,11 @@ def review_plan_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
                                 'extension prerequisites unverified; inspect database connection and permissions',
                                 'preflight_extension_unknown'),
                         }
-                        blockers.append(diagnostic_prefix(prefix, diagnostic_prefix(
-                            'PostgreSQL ltree', guidance.get(evidence.status, UpgradeMessage('unverified', 'preflight_unverified')))))
+                        if evidence.migration_configuration_failed and evidence.details:
+                            blockers.append(diagnostic_prefix(prefix, evidence.details[-1]))
+                        else:
+                            blockers.append(diagnostic_prefix(prefix, diagnostic_prefix(
+                                'PostgreSQL ltree', guidance.get(evidence.status, UpgradeMessage('unverified', 'preflight_unverified')))))
                 ltree = evidence.status
                 ltree_fields = dict(ltree_details=evidence.details, ltree_identity=evidence.identity,
                                     ltree_admin_port=evidence.admin_port)

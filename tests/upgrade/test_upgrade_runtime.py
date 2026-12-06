@@ -1,5 +1,7 @@
 """Read-only runtime preflight tests with all external processes mocked."""
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -9,7 +11,10 @@ from unittest.mock import Mock, patch
 
 from netbox_ops.config import Configuration
 from netbox_ops.upgrade_execution import UpgradeExecutionError, validate_netbox_only_pins
-from netbox_ops.upgrade_runtime import LtreeObservation, probe_ltree, validate_upgrade_runtime
+from netbox_ops.migration_environment import MigrationEnvironmentSnapshot
+from netbox_ops.upgrade_runtime import (
+    LtreeObservation, _diagnostic_probe, _probe_failure, probe_ltree, validate_upgrade_runtime,
+)
 
 
 class RuntimeTests(unittest.TestCase):
@@ -118,6 +123,82 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(result, replace(result, server_version_num=None))
                 self.assertEqual(self.runner.call_count, 4)
                 administrative.assert_not_called()
+
+    def test_explicit_snapshot_only_used_for_migration_context(self):
+        snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-secret'}, bytes(32))
+        validate_upgrade_runtime(self.cfg, self.installation, Path('/usr/bin/python3.12'),
+                                 ('example_plugin',), runner=self.runner, discover=self.discover,
+                                 sql=self.sql, snapshot=snapshot)
+        for index, call in enumerate(self.runner.call_args_list):
+            self.assertEqual(call.kwargs['user'], 1001)
+            self.assertEqual('NETBOX_DB_PASSWORD' in call.kwargs['env'], index % 2 == 1)
+            self.assertEqual('SECRET' in call.kwargs['env'], index % 2 == 0)
+        self.runner.reset_mock()
+        row = ['netbox|5432|1234.5', '160016', 'role', 'role', 'public',
+               'public', 'public', True, True, True, True, True, '127.0.0.1']
+        self.runner.return_value = SimpleNamespace(returncode=0, stdout=json.dumps(row))
+        observed = probe_ltree(self.cfg, self.installation, runner=self.runner,
+                               discover=self.discover, sql=self.sql, snapshot=snapshot)
+        self.assertEqual(observed.status, 'installed')
+        self.assertEqual(self.runner.call_count, 4)
+        for index, call in enumerate(self.runner.call_args_list):
+            self.assertEqual('NETBOX_DB_PASSWORD' in call.kwargs['env'], index % 2 == 1)
+            self.assertEqual('SECRET' in call.kwargs['env'], index % 2 == 0)
+
+    def test_real_child_missing_variable_diagnostic_is_bounded(self):
+        scripts = (
+            ("import os; os.environ['NETBOX_DB_PASSWORD']", 'probe_missing_variable'),
+            ("raise KeyError('NETBOX_DB_PASSWORD')", 'probe_database_failed'),
+            ("import os; os.environ['UNAPPROVED_SECRET_NAME']", 'probe_database_failed'),
+            ("raise RuntimeError('synthetic-secret')", 'probe_database_failed'),
+            ("class Failure(Exception):\n sqlstate='28P01'\nraise Failure('synthetic-secret')",
+             'probe_authentication'),
+        )
+        for script, key in scripts:
+            with self.subTest(key=key):
+                result = subprocess.run([sys.executable, '-I', '-c', _diagnostic_probe(script)],
+                                        env={'PATH': '/usr/bin:/bin'}, capture_output=True,
+                                        text=True, timeout=5, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, '')
+                failure = _probe_failure(result)
+                self.assertEqual(failure.key, key)
+                self.assertNotIn('synthetic-secret', result.stdout)
+                self.assertNotIn('UNAPPROVED_SECRET_NAME', result.stdout)
+                if key == 'probe_missing_variable':
+                    self.assertIn('NETBOX_DB_PASSWORD', str(failure))
+
+    def test_invalid_child_diagnostic_is_never_rendered(self):
+        for raw in ('not json', 'x' * 1025,
+                    '{"status":"unknown","reason":"missing_variable","variable":"synthetic-secret"}',
+                    '{"status":"unknown","reason":"missing_variable","variable":[]}',
+                    '{"status":"unknown","reason":"authentication","detail":"synthetic-secret"}'):
+            failure = _probe_failure(SimpleNamespace(stdout=raw))
+            self.assertEqual(failure.key, 'probe_database_failed')
+            self.assertNotIn('synthetic-secret', str(failure))
+
+    def test_migration_configuration_failure_preserves_service_observation(self):
+        row = ['netbox|5432|1234.5', '160016', 'role', 'role', 'public',
+               'public', 'public', True, True, True, True, True, '127.0.0.1']
+        failure = SimpleNamespace(returncode=1, stdout=json.dumps({
+            'status': 'unknown', 'reason': 'missing_variable', 'variable': 'NETBOX_DB_PASSWORD',
+        }), stderr='synthetic-secret')
+        self.runner.side_effect = [SimpleNamespace(returncode=0, stdout=json.dumps(row)), failure]
+        admin = Mock()
+        result = probe_ltree(self.cfg, self.installation, runner=self.runner,
+                             discover=self.discover, sql=self.sql, admin_probe=admin)
+        self.assertEqual(result.status, 'unknown')
+        self.assertTrue(result.migration_configuration_failed)
+        self.assertIsInstance(result.details[0], LtreeObservation)
+        self.assertIn('installed=True, usable=True', result.details[0])
+        self.assertIn('NETBOX_DB_PASSWORD', result.details[1])
+        self.assertNotIn('synthetic-secret', str(result.details))
+        self.assertIsNone(result.admin_port)
+        admin.assert_not_called()
+        self.assertEqual(self.runner.call_count, 2)
+        self.runner.side_effect = [SimpleNamespace(returncode=0, stdout='netbox|5432|1234.5'), failure]
+        with self.assertRaisesRegex(UpgradeExecutionError, 'NETBOX_DB_PASSWORD'):
+            self.verify()
 
     def test_probe_failure_does_not_disclose_environment(self):
         self.runner.side_effect = OSError('never log this')

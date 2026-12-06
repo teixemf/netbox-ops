@@ -51,6 +51,8 @@ def ltree_review_lines(review: LtreeInstallReview, t: Translator, *, localized=F
         lines.extend((t('upgrade_ltree_admin_review', database=review.database,
                         port=review.evidence.admin_port, backup=review.backup_directory),
                       t('upgrade_ltree_admin_fingerprint', fingerprint=review.fingerprint)))
+    elif review.evidence.migration_configuration_failed:
+        lines.append(t('upgrade_ltree_migration_configuration'))
     elif review.evidence.status not in ('installed', 'available'):
         lines.append(t('upgrade_ltree_admin_unavailable'))
     return lines

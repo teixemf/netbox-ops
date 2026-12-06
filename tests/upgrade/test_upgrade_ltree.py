@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from netbox_ops import upgrade_ltree as ltree
 from netbox_ops.config import Configuration, DEFAULT_UNITS
+from netbox_ops.i18n import Translator
 from netbox_ops.upgrade_discovery import GitWorktreeBlocker, UpgradeDiscoveryError
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_runtime import LtreeEvidence, _ltree_admin_sql
@@ -60,6 +61,19 @@ class LtreeInstallTests(unittest.TestCase):
         with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
             self.apply()
         self.manager._backup.assert_not_called()
+
+    def test_migration_configuration_failure_does_not_recommend_extension_install(self):
+        self.calls.probe_ltree.return_value = LtreeEvidence(
+            'unknown', ('migration configuration failure',), self.digest,
+            migration_configuration_failed=True,
+        )
+        review = ltree.build_ltree_review(self.cfg)
+        self.assertIsNone(review.fingerprint)
+        for language in ('en', 'pt'):
+            t = Translator(language)
+            lines = ltree.ltree_review_lines(review, t, localized=True)
+            self.assertIn(t('upgrade_ltree_migration_configuration'), lines)
+            self.assertNotIn(t('upgrade_ltree_admin_unavailable'), lines)
 
     def test_recovery_pending_blocks_mutation(self):
         self.calls.upgrade_recovery_pending.return_value = True

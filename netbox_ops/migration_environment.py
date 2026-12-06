@@ -41,7 +41,7 @@ class MigrationEnvironmentReason(str, Enum):
     KEY_MISSING = 'migration environment binding key missing'
     KEY_UNSAFE = 'migration environment binding key unsafe or unavailable'
     KEY_ROOT_REQUIRED = 'root required to initialize migration environment binding key'
-    INVALID_BASE = 'application base environment contains credential variables'
+    INVALID_SNAPSHOT = 'invalid migration environment snapshot'
 
 
 class MigrationEnvironmentError(Exception):
@@ -254,13 +254,29 @@ def initialize_binding_key(path: Path = BINDING_KEY_PATH) -> bool:
         raise MigrationEnvironmentError(MigrationEnvironmentReason.KEY_UNSAFE) from None
 
 
+def clean_upgrade_environment(base_python: Path) -> dict[str, str]:
+    """Fixed tool environment; never inherit caller or service variables."""
+    return {
+        'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        'HOME': '/root', 'LANG': 'C.UTF-8', 'PYTHON': str(base_python),
+        'PIP_NO_INPUT': '1', 'GIT_TERMINAL_PROMPT': '0',
+    }
+
+
 class MigrationEnvironmentSnapshot:
     """Short-lived immutable container; do not store on a plan or UI model."""
 
     __slots__ = ('_values', '_revision')
 
     def __init__(self, values: Mapping[str, str], revision: bytes):
-        object.__setattr__(self, '_values', MappingProxyType(dict(values)))
+        copied = dict(values)
+        if (not copied or not set(copied) <= CREDENTIAL_NAMES
+                or any(not isinstance(value, str) or not value
+                       or not value.isprintable() or len(value.encode('utf-8')) > MAX_VALUE_BYTES
+                       for value in copied.values())
+                or type(revision) is not bytes or len(revision) != 32):
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_SNAPSHOT)
+        object.__setattr__(self, '_values', MappingProxyType(copied))
         object.__setattr__(self, '_revision', revision)
 
     def __setattr__(self, name, value):
@@ -283,11 +299,11 @@ class MigrationEnvironmentSnapshot:
     def matches_revision(self, revision: bytes) -> bool:
         return isinstance(revision, bytes) and hmac.compare_digest(self._revision, revision)
 
-    def application_environment(self, clean: Mapping[str, str]) -> dict[str, str]:
-        """Accept only a clean environment built by the caller, not os.environ."""
-        if CREDENTIAL_NAMES.intersection(clean):
-            raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_BASE)
-        return dict(clean) | self._values
+    def application_environment(self, base_python: Path) -> dict[str, str]:
+        """Only extend the fixed baseline; never accept an arbitrary mapping."""
+        if not _absolute_path(base_python):
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_SNAPSHOT)
+        return clean_upgrade_environment(base_python) | self._values
 
 
 def resolve_migration_environment(
