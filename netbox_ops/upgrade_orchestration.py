@@ -116,6 +116,11 @@ def _execute_upgrade(
             except Exception:
                 pass  # A display failure must not interrupt maintenance.
 
+    # Opt-in plans may be reviewed but cannot run mutations until the
+    # executor owns the full snapshot lifecycle.
+    if ((isinstance(cfg, Configuration) and cfg.migration_environment is not None)
+            or getattr(plan, 'migration_environment_binding', None) is not None):
+        raise UpgradeExecutionError('Migration environment execution is not yet enabled')
     check_cancelled()
     report('preflight')
     if os.geteuid() != 0:

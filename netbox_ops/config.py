@@ -9,6 +9,9 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+from .migration_environment import (
+    MigrationEnvironmentError, MigrationEnvironmentPolicy, MigrationEnvironmentReason, parse_policy,
+)
 from .platform import default_units, discover_service_units, PlatformError, postgres_cluster_port, has_postgres_clusters, detect_platform
 
 CONFIG_PATH = Path('/etc/netbox-ops/config.json')
@@ -38,6 +41,7 @@ class Configuration:
     media_directory: Path = DEFAULT_MEDIA_DIR
     pg_bin_directory: Path | None = None
     postgres_port: int | None = None
+    migration_environment: MigrationEnvironmentPolicy | None = None
 
     @property
     def artifacts(self) -> tuple[tuple[str, Path, bool], ...]:
@@ -119,6 +123,22 @@ def _secure_config_text(path: Path) -> str | None:
             os.close(directory_fd)
 
 
+class _ConfigObject(dict):
+    """Preserve duplicate-key evidence without changing legacy JSON semantics."""
+
+    def __init__(self, pairs):
+        super().__init__(pairs)
+        self.has_duplicates = len(self) != len(pairs)
+
+
+def _has_duplicate_keys(value) -> bool:
+    if isinstance(value, _ConfigObject):
+        return value.has_duplicates or any(_has_duplicate_keys(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_duplicate_keys(item) for item in value)
+    return False
+
+
 def load_config(path: Path = CONFIG_PATH) -> Configuration:
     raw_config = _secure_config_text(path)
     # Explicit unit overrides always win. Discovery is cached per process to
@@ -139,9 +159,16 @@ def load_config(path: Path = CONFIG_PATH) -> Configuration:
                 if detect_platform().family == 'debian' else None)
         return Configuration(units, postgres_port=port)
     try:
-        data = json.loads(raw_config)
-        if not isinstance(data, dict) or set(data) - {'services', 'backup'}:
-            raise ValueError('top-level keys: only services and backup are supported')
+        data = json.loads(raw_config, object_pairs_hook=_ConfigObject)
+        if not isinstance(data, dict) or set(data) - {'services', 'backup', 'upgrade'}:
+            raise ValueError('top-level keys: only services, backup and upgrade are supported')
+        policy = None
+        if 'upgrade' in data:
+            upgrade = data['upgrade']
+            if (_has_duplicate_keys(data) or not isinstance(upgrade, dict)
+                    or set(upgrade) != {'migration_environment'}):
+                raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_POLICY)
+            policy = parse_policy(upgrade['migration_environment'], Path(path).absolute())
         overrides = data.get('services', {})
         if not isinstance(overrides, dict):
             raise ValueError('services must be an object')
@@ -196,6 +223,29 @@ def load_config(path: Path = CONFIG_PATH) -> Configuration:
                 raise ValueError('Cannot resolve Debian PostgreSQL cluster port; set backup.postgres_port')
         if media == directory or directory in media.parents or media in directory.parents:
             raise ValueError('backup and media directories must not overlap')
-        return Configuration(units, directory, database, owner, media, bin_directory, postgres_port)
+        return Configuration(units, directory, database, owner, media, bin_directory, postgres_port, policy)
+    except MigrationEnvironmentError as exc:
+        raise ConfigError(str(exc)) from None
     except (OSError, UnicodeError, ValueError, TypeError) as exc:
         raise ConfigError(f'{path}: {exc}') from exc
+
+
+def reload_migration_configuration(cfg: Configuration) -> Configuration:
+    """Re-read the exact approved opt-in config, never silently use defaults."""
+    policy = cfg.migration_environment
+    if policy is None:
+        return cfg
+    try:
+        fresh = load_config(policy.config_origin)
+    except (ConfigError, OSError, ValueError):
+        raise MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED) from None
+    if fresh != cfg:
+        raise MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED)
+    return fresh
+
+
+def migration_configuration_identity(cfg: Configuration) -> tuple:
+    """Nonsecret execution settings, bound alongside the environment revision."""
+    return (tuple(sorted(cfg.units.items())), str(cfg.backup_directory), cfg.database,
+            cfg.database_owner, str(cfg.media_directory), str(cfg.pg_bin_directory),
+            cfg.postgres_port)

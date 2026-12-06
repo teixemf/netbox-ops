@@ -33,7 +33,8 @@ def build_ltree_review(cfg: Configuration, *, root: Path = Path('/opt/netbox')) 
     live = inspect_git_installation(root)
     evidence = probe_ltree(cfg, live)
     fingerprint = None
-    if root == Path('/opt/netbox') and evidence.status == 'permission' and evidence.admin_port:
+    if (cfg.migration_environment is None and root == Path('/opt/netbox')
+            and evidence.status == 'permission' and evidence.admin_port):
         payload = (str(live.root), live.commit, live.version, str(live.python), live.python_version,
                    cfg.database, cfg.database_owner, str(cfg.backup_directory),
                    str(cfg.pg_bin_directory), cfg.postgres_port, sorted(cfg.units.items()),
@@ -61,6 +62,8 @@ def ltree_review_lines(review: LtreeInstallReview, t: Translator, *, localized=F
 def apply_ltree_review(cfg: Configuration, review: LtreeInstallReview, fingerprint: str, *,
                        progress: Callable[[str, int, int], None] | None = None) -> Path:
     """Verify the exact local target and backup before the single fixed DDL operation."""
+    if cfg.migration_environment is not None:
+        raise UpgradeExecutionError('Migration environment execution is not yet enabled')
     if os.geteuid() != 0 or not review.fingerprint or fingerprint != review.fingerprint:
         raise UpgradeExecutionError('Root and exact ltree installation approval are required')
 

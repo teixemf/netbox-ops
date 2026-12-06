@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from netbox_ops import upgrade_orchestration as orchestration
+from netbox_ops.config import Configuration, DEFAULT_UNITS
+from netbox_ops.migration_environment import MigrationEnvironmentBinding, MigrationEnvironmentPolicy
 from netbox_ops.upgrade_diagnostics import CommandFailure
 from netbox_ops.upgrade_discovery import GitWorktreeBlocker, UpgradeDiscoveryError
 from netbox_ops.upgrade_execution import UpgradeExecutionError
@@ -59,6 +61,22 @@ class OrchestrationTests(unittest.TestCase):
             Mock(), self.plan, Mock(), rebuild_plan=self.calls.rebuild,
             health_url='https://netbox.example/api/status/',
         )
+
+    def test_opt_in_execution_refused_before_rebuild_or_maintenance(self):
+        cfg = Configuration(DEFAULT_UNITS, migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        with self.assertRaisesRegex(UpgradeExecutionError, 'not yet enabled'):
+            orchestration.execute_plugin_upgrade(
+                cfg, self.plan, Mock(), rebuild_plan=self.calls.rebuild,
+                health_url='https://netbox.example/api/status/')
+        self.plan.migration_environment_binding = MigrationEnvironmentBinding(bytes(32))
+        with self.assertRaisesRegex(UpgradeExecutionError, 'not yet enabled'):
+            orchestration.execute_plugin_upgrade(
+                Configuration(DEFAULT_UNITS), self.plan, Mock(), rebuild_plan=self.calls.rebuild,
+                health_url='https://netbox.example/api/status/')
+        self.calls.rebuild.assert_not_called()
+        self.calls.stop_upgrade_writers.assert_not_called()
+        self.calls.begin_maintenance.assert_not_called()
 
     def test_success_orders_backup_stages_and_health(self):
         calls = self.calls

@@ -42,6 +42,7 @@ class MigrationEnvironmentReason(str, Enum):
     KEY_UNSAFE = 'migration environment binding key unsafe or unavailable'
     KEY_ROOT_REQUIRED = 'root required to initialize migration environment binding key'
     INVALID_SNAPSHOT = 'invalid migration environment snapshot'
+    CONFIG_CHANGED = 'migration environment configuration changed or unavailable'
 
 
 class MigrationEnvironmentError(Exception):
@@ -263,6 +264,37 @@ def clean_upgrade_environment(base_python: Path) -> dict[str, str]:
     }
 
 
+class MigrationEnvironmentBinding:
+    """Opaque approval input, not a credential snapshot or serializable record."""
+
+    __slots__ = ('_digest',)
+
+    def __init__(self, digest: bytes):
+        if type(digest) is not bytes or len(digest) != 32:
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_SNAPSHOT)
+        object.__setattr__(self, '_digest', digest)
+
+    def __setattr__(self, name, value):
+        raise AttributeError('migration environment binding is immutable')
+
+    def __delattr__(self, name):
+        raise AttributeError('migration environment binding is immutable')
+
+    def __repr__(self):
+        return '<MigrationEnvironmentBinding redacted>'
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError('migration environment binding cannot be serialized')
+
+    def __eq__(self, other):
+        return (isinstance(other, MigrationEnvironmentBinding)
+                and hmac.compare_digest(self._digest, other._digest))
+
+    def fingerprint_input(self) -> str:
+        """For incorporation into the existing plan fingerprint only."""
+        return self._digest.hex()
+
+
 class MigrationEnvironmentSnapshot:
     """Short-lived immutable container; do not store on a plan or UI model."""
 
@@ -298,6 +330,19 @@ class MigrationEnvironmentSnapshot:
 
     def matches_revision(self, revision: bytes) -> bool:
         return isinstance(revision, bytes) and hmac.compare_digest(self._revision, revision)
+
+    def approval_binding(self, configuration_identity: tuple, database_identity: str,
+                         base_python: Path) -> MigrationEnvironmentBinding:
+        """Bind the nonsecret runtime identity to this resolved credential revision."""
+        if (not _absolute_path(base_python) or not isinstance(database_identity, str)
+                or not re.fullmatch(r'[0-9a-f]{64}', database_identity)):
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_SNAPSHOT)
+        payload = json.dumps(
+            ['netbox-ops-migration-approval-v1', configuration_identity,
+             database_identity, str(base_python)],
+            ensure_ascii=False, separators=(',', ':'),
+        ).encode('utf-8')
+        return MigrationEnvironmentBinding(hmac.digest(self._revision, payload, hashlib.sha256))
 
     def application_environment(self, base_python: Path) -> dict[str, str]:
         """Only extend the fixed baseline; never accept an arbitrary mapping."""

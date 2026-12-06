@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from netbox_ops import upgrade_ltree as ltree
 from netbox_ops.config import Configuration, DEFAULT_UNITS
 from netbox_ops.i18n import Translator
+from netbox_ops.migration_environment import MigrationEnvironmentPolicy
 from netbox_ops.upgrade_discovery import GitWorktreeBlocker, UpgradeDiscoveryError
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_runtime import LtreeEvidence, _ltree_admin_sql
@@ -74,6 +75,16 @@ class LtreeInstallTests(unittest.TestCase):
             lines = ltree.ltree_review_lines(review, t, localized=True)
             self.assertIn(t('upgrade_ltree_migration_configuration'), lines)
             self.assertNotIn(t('upgrade_ltree_admin_unavailable'), lines)
+
+    def test_opt_in_review_never_authorizes_administrative_mutation(self):
+        cfg = replace(self.cfg, migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        review = ltree.build_ltree_review(cfg)
+        self.assertIsNone(review.fingerprint)
+        with self.assertRaisesRegex(UpgradeExecutionError, 'not yet enabled'):
+            ltree.apply_ltree_review(cfg, self.review, self.review.fingerprint)
+        self.manager._backup.assert_not_called()
+        self.calls._ltree_admin_sql.assert_not_called()
 
     def test_recovery_pending_blocks_mutation(self):
         self.calls.upgrade_recovery_pending.return_value = True
