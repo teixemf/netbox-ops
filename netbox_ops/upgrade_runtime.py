@@ -13,9 +13,10 @@ from typing import Callable
 
 from .upgrade_messages import UpgradeMessage, diagnostic_prefix
 from .backups import _sql
-from .config import Configuration, DATABASE_PATTERN
+from .config import Configuration, DATABASE_PATTERN, reload_migration_configuration
 from .migration_environment import (
-    CREDENTIAL_NAMES, MigrationEnvironmentSnapshot, clean_upgrade_environment,
+    CREDENTIAL_NAMES, MigrationEnvironmentError, MigrationEnvironmentReason,
+    MigrationEnvironmentSnapshot, clean_upgrade_environment, resolve_migration_environment,
 )
 from .platform import pg_binary
 from .restore_environment import netbox_runtime
@@ -48,7 +49,15 @@ if Path(settings.MEDIA_ROOT).resolve(strict=True) != Path(os.environ.pop('NBO_EX
     raise SystemExit(1)
 if sorted(settings.PLUGINS) != json.loads(os.environ.pop('NBO_EXPECTED_PLUGINS')):
     raise SystemExit(1)
+verify_role = os.environ.pop('NBO_VERIFY_MIGRATION_ROLE') == '1'
+if verify_role and (not db.get('USER') or not db.get('HOST')
+                    or str(db['HOST']).startswith('/')):
+    raise SystemExit(1)
 with connections['default'].cursor() as cursor:
+    if verify_role:
+        cursor.execute('SELECT session_user::text')
+        if cursor.fetchone()[0] != db['USER']:
+            raise SystemExit(1)
     cursor.execute(%r)
     print(cursor.fetchone()[0])
 """ % _IDENTITY_SQL
@@ -117,6 +126,14 @@ def _probe_failure(result) -> UpgradeMessage:
     return UpgradeMessage('read-only database probe failed', 'probe_database_failed')
 
 
+def migration_environment_message(error: MigrationEnvironmentError) -> UpgradeMessage:
+    if error.reason is MigrationEnvironmentReason.REQUIRED_VARIABLE and error.variable:
+        return UpgradeMessage('required environment variable missing: {variable}',
+                              'probe_missing_variable', variable=error.variable)
+    # Only the enum's fixed text is used. Never render an exception, path or source.
+    return UpgradeMessage(error.reason.value, 'migration_' + error.reason.name.lower())
+
+
 class _ClassifiedProbeFailure(Exception):
     """Internal signal carrying only a locally constructed diagnostic."""
 
@@ -126,13 +143,16 @@ def validate_upgrade_runtime(
     enabled_plugins: tuple[str, ...],
     *, runner: Callable = subprocess.run, discover: Callable = netbox_runtime,
     sql: Callable = _sql, snapshot: MigrationEnvironmentSnapshot | None = None,
-) -> None:
+) -> str | None:
     """Verify both writers and the upgrade script will use the backed-up DB/media.
 
     Support the standard Git layout, as the existing backup version detection
     reads /opt/netbox. A mismatched service, database, media path or environment
     is a blocker, not an unverified compatibility warning.
     """
+    if cfg.migration_environment is not None and snapshot is None:
+        raise UpgradeExecutionError(UpgradeMessage(
+            'Migration environment must be explicitly resolved', 'migration_unresolved'))
     try:
         root = installation.root
         if root != Path('/opt/netbox'):
@@ -165,8 +185,10 @@ def validate_upgrade_runtime(
             # Probe the actual service environment and the restricted script
             # environment as the non-root NetBox user. Never execute a
             # root-owned helper with environment read from a service process.
-            for environment in (runtime.environment, _application_environment(base_python, snapshot)):
+            for migration, environment in ((False, runtime.environment),
+                                           (True, _application_environment(base_python, snapshot))):
                 env = dict(environment)
+                env['NBO_VERIFY_MIGRATION_ROLE'] = str(int(migration and snapshot is not None))
                 env['NBO_EXPECTED_DB'] = cfg.database
                 env['NBO_EXPECTED_MEDIA'] = str(media)
                 env['NBO_EXPECTED_PLUGINS'] = json.dumps(sorted(enabled_plugins))
@@ -183,6 +205,7 @@ def validate_upgrade_runtime(
                     raise ValueError
                 if result.stdout.strip() != expected:
                     raise ValueError
+        return hashlib.sha256(expected.encode()).hexdigest() if snapshot is not None else None
     except _ClassifiedProbeFailure as exc:
         raise UpgradeExecutionError(exc.args[0]) from None
     except Exception:
@@ -368,6 +391,9 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
     versions = set()
     identity = ''
     try:
+        if cfg.migration_environment is not None and snapshot is None:
+            cfg = reload_migration_configuration(cfg)
+            snapshot = resolve_migration_environment(cfg.migration_environment)
         expected = sql(_IDENTITY_SQL, database=cfg.database, cfg=cfg)
         if not expected.startswith(cfg.database + '|'):
             return LtreeEvidence('mismatch', (UpgradeMessage(
@@ -429,6 +455,9 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
                 details.append(LtreeObservation('{prefix}: {message}', 'prefix', prefix=prefix, message=observation))
                 versions.add(int(version) if re.fullmatch(r'[0-9]{5,6}', version) else None)
                 rows.append((migration, schema, installed, usable, available, permitted, usage, address))
+    except MigrationEnvironmentError as exc:
+        return LtreeEvidence('unknown', (*details, migration_environment_message(exc)), identity,
+                             migration_configuration_failed=True)
     except subprocess.TimeoutExpired:
         return LtreeEvidence('unknown', (*details, UpgradeMessage('Read-only database/runtime probe timed out', 'probe_timeout')), identity)
     except Exception:
@@ -450,7 +479,9 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
     else:
         status = 'available'
     admin_port = None
-    if (status == 'permission' and all(row[1] == 'public' and row[6]
+    # Until the opt-in administrative review is bound to the same approved
+    # environment, do not offer its mutation path.
+    if (cfg.migration_environment is None and status == 'permission' and all(row[1] == 'public' and row[6]
             and row[7] in ('127.0.0.1', '::1') for row in rows)):
         try:
             port = int(expected.split('|')[1])

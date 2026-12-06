@@ -304,6 +304,7 @@ def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False, lo
         if details:
             lines.append('  ' + present(review.resolution.detail))
             lines.extend(f'  {name}=={version}' for name, version in review.exact_pins)
+    lines.extend(map(present, plan.migration_environment_details))
     lines.extend(t('upgrade_warning', message=present(warning)) for warning in plan.warnings)
     lines.extend(t('upgrade_blocker', message=present(blocker)) for blocker in plan.blockers)
     if details:

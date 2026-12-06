@@ -562,6 +562,7 @@ class UpgradeDashboard:
                                 reason=t('upgrade_local_' + item.reason),
                                 action=t('upgrade_local_action_' + item.action.replace('-', '_'))), 'failure'))
         lines.extend((self._message(warning), 'warning') for warning in dict.fromkeys(plan.warnings))
+        lines.extend((self._message(detail), 'muted') for detail in plan.migration_environment_details)
         lines.append((t('ut_validation'), 'section'))
         reviews = {review.version: review for review in plan.dependency_reviews}
         for stage in plan.stages:

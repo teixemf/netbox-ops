@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Callable
 
 from .upgrade_messages import UpgradeMessage, diagnostic_error_message, diagnostic_prefix
-from .config import Configuration
+from .config import Configuration, migration_configuration_identity, reload_migration_configuration
+from .migration_environment import MigrationEnvironmentError, resolve_migration_environment
 from .plugin_compatibility import CompatibilityError, DependencyPreflight, isolated_dependency_preflight
 from .plugin_inventory import normalize_name
 from .plugin_upgrade import PluginUpgrade, RequirementOverlapError, diagnose_local_requirements, prepare_plugin_upgrade
@@ -19,7 +20,10 @@ from .upgrade_diagnostics import CommandFailure
 from .upgrade_git import OFFICIAL_REMOTE, PinnedStage, pin_release_stages
 from .upgrade_plan import StageDependencyReview, UpgradePlan, _fingerprint
 from .upgrade_recovery import _read_config
-from .upgrade_runtime import LtreeEvidence, probe_ltree
+from .upgrade_runtime import (
+    LtreeEvidence, migration_environment_message, probe_ltree, validate_upgrade_runtime,
+)
+from .upgrade_stage import resolve_base_python
 
 
 def target_requirements(pinned: PinnedStage, scratch: Path, *, git: Callable = _run_git) -> bytes:
@@ -63,11 +67,59 @@ def _review_resolution(pins: PluginUpgrade, live, scratch: Path, resolver, downl
     return result
 
 
+def _review_opt_in_environment(plan: UpgradePlan, cfg: Configuration, *, resolve, runtime,
+                               base_resolver, ltree_probe) -> UpgradePlan:
+    """Read-only opt-in review; deliberately do not run the dependency resolver yet."""
+    blockers = list(plan.blockers)
+    details = []
+    binding = None
+    if any(stage.kind != 'plugins' for stage in plan.stages):
+        blockers.append(UpgradeMessage(
+            'Core and combined upgrades with external credentials are not supported',
+            'migration_core_unsupported'))
+    else:
+        try:
+            fresh = reload_migration_configuration(cfg)
+            snapshot = resolve(fresh.migration_environment)
+            if snapshot is None:
+                raise UpgradeExecutionError(UpgradeMessage(
+                    'Migration environment must be explicitly resolved', 'migration_unresolved'))
+            base_python = base_resolver(plan.source.installation)
+            identity = runtime(fresh, plan.source.installation, base_python,
+                               plan.source.inventory.enabled, snapshot=snapshot)
+            binding = snapshot.approval_binding(
+                migration_configuration_identity(fresh), identity, base_python)
+            details.append(UpgradeMessage('Migration environment verified', 'migration_verified'))
+            if tuple(map(int, plan.current_netbox.split('.')[:2])) >= (4, 7):
+                observed = ltree_probe(fresh, plan.source.installation, snapshot=snapshot)
+                details.extend(observed.details)
+                if observed.status != 'installed' or observed.identity != identity:
+                    blockers.append(UpgradeMessage(
+                        'PostgreSQL ltree prerequisites or database identity unverified',
+                        'migration_ltree_unverified'))
+            blockers.append(UpgradeMessage(
+                'Migration environment execution is not yet enabled', 'migration_execution_pending'))
+        except MigrationEnvironmentError as exc:
+            blockers.append(migration_environment_message(exc))
+        except UpgradeExecutionError as exc:
+            blockers.append(diagnostic_error_message(exc))
+        except (OSError, ValueError, TypeError):
+            blockers.append(UpgradeMessage(
+                'Cannot verify migration environment', 'migration_review_failed'))
+    draft = replace(plan, dependency_reviews=(), blockers=tuple(dict.fromkeys(blockers)),
+                    migration_environment_binding=binding,
+                    migration_environment_details=tuple(details))
+    return replace(draft, fingerprint=_fingerprint(draft))
+
+
 def review_plan_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
                              pin: Callable = pin_release_stages, core_reader: Callable = target_requirements,
                              resolver: Callable = isolated_dependency_preflight,
                              download: Callable = download_stage_wheels,
-                             ltree_probe: Callable = probe_ltree) -> UpgradePlan:
+                             ltree_probe: Callable = probe_ltree,
+                             resolve_environment: Callable = resolve_migration_environment,
+                             runtime_check: Callable = validate_upgrade_runtime,
+                             base_resolver: Callable = resolve_base_python) -> UpgradePlan:
     """Resolve all core and local pins and expose changes before approval.
 
     Build a temporary wheelhouse if the wheel-only dry run cannot handle the
@@ -76,6 +128,10 @@ def review_plan_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
     """
     if not plan.stages:
         return plan
+    if cfg is not None and cfg.migration_environment is not None:
+        return _review_opt_in_environment(
+            plan, cfg, resolve=resolve_environment, runtime=runtime_check,
+            base_resolver=base_resolver, ltree_probe=ltree_probe)
     warnings, blockers = list(plan.warnings), list(plan.blockers)
     reviews = []
     live = plan.source.installation

@@ -130,6 +130,7 @@ class RuntimeTests(unittest.TestCase):
                                  ('example_plugin',), runner=self.runner, discover=self.discover,
                                  sql=self.sql, snapshot=snapshot)
         for index, call in enumerate(self.runner.call_args_list):
+            self.assertEqual(call.kwargs['env']['NBO_VERIFY_MIGRATION_ROLE'], str(index % 2))
             self.assertEqual(call.kwargs['user'], 1001)
             self.assertEqual('NETBOX_DB_PASSWORD' in call.kwargs['env'], index % 2 == 1)
             self.assertEqual('SECRET' in call.kwargs['env'], index % 2 == 0)
