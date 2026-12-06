@@ -100,7 +100,7 @@ except Exception as exc:
 
 def _probe_failure(result) -> UpgradeMessage:
     """Untrusted subprocess output can select fixed messages, not their text."""
-    raw = result.stdout
+    raw = getattr(result, 'stdout', None)
     if isinstance(raw, str) and len(raw) <= 1024:
         try:
             value = json.loads(raw)
@@ -115,6 +115,10 @@ def _probe_failure(result) -> UpgradeMessage:
             if value == {'status': 'unknown', 'reason': 'authentication'}:
                 return UpgradeMessage('database authentication failed', 'probe_authentication')
     return UpgradeMessage('read-only database probe failed', 'probe_database_failed')
+
+
+class _ClassifiedProbeFailure(Exception):
+    """Internal signal carrying only a locally constructed diagnostic."""
 
 
 def validate_upgrade_runtime(
@@ -175,12 +179,12 @@ def validate_upgrade_runtime(
                 if result.returncode:
                     failure = _probe_failure(result)
                     if failure.key in ('probe_missing_variable', 'probe_authentication'):
-                        raise UpgradeExecutionError(failure)
+                        raise _ClassifiedProbeFailure(failure)
                     raise ValueError
                 if result.stdout.strip() != expected:
                     raise ValueError
-    except UpgradeExecutionError:
-        raise
+    except _ClassifiedProbeFailure as exc:
+        raise UpgradeExecutionError(exc.args[0]) from None
     except Exception:
         raise UpgradeExecutionError(
             'NetBox services, upgrade environment and local database/media backup targets '

@@ -205,6 +205,11 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(UpgradeExecutionError) as caught:
             self.verify()
         self.assertNotIn('never log this', str(caught.exception))
+        self.runner.side_effect = UpgradeExecutionError('synthetic-secret')
+        with self.assertRaises(UpgradeExecutionError) as caught:
+            self.verify()
+        self.assertNotIn('synthetic-secret', str(caught.exception))
+        self.assertEqual(_probe_failure(SimpleNamespace()).key, 'probe_database_failed')
 
 
 class NetBoxOnlyPinsTests(unittest.TestCase):
