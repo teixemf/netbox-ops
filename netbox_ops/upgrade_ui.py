@@ -348,6 +348,27 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
     import sys
     from .upgrade_process import UpgradeInterrupted
     try:
+        if args.action == 'environment':
+            from .config import reload_migration_configuration
+            from .migration_environment import MigrationEnvironmentError, initialize_binding_key
+            from .services import ExclusiveLock
+            from .upgrade_runtime import migration_environment_message
+
+            if cfg.migration_environment is None:
+                print(t('upgrade_environment_policy_required'), file=sys.stderr)
+                return 1
+            if os.geteuid() != 0:
+                print(t('upgrade_msg_migration_key_root_required'), file=sys.stderr)
+                return 1
+            try:
+                with ExclusiveLock():
+                    reload_migration_configuration(cfg)
+                    created = initialize_binding_key()
+            except MigrationEnvironmentError as exc:
+                print(render_upgrade_message(migration_environment_message(exc), t), file=sys.stderr)
+                return 1
+            print(t('upgrade_environment_key_created' if created else 'upgrade_environment_key_exists'))
+            return 0
         if args.action == 'pins':
             from .plugin_pin_ui import run_pin_cli
             return run_pin_cli(args, t)

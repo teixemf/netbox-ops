@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 
 from netbox_ops.cli import build_parser, dispatch
 from netbox_ops.config import Configuration, DEFAULT_UNITS
+from netbox_ops.migration_environment import MigrationEnvironmentPolicy
 from netbox_ops.i18n import LANGUAGES, Translator
 from netbox_ops.plugin_compatibility import PluginCompatibility, PluginReview
 from netbox_ops.plugin_inventory import (
@@ -2528,3 +2529,35 @@ class UpgradeTuiTests(InterfaceFixture):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+
+class MigrationEnvironmentCLITests(unittest.TestCase):
+    def test_explicit_key_setup_requires_policy_and_root(self):
+        args = build_parser().parse_args(['upgrade', 'environment', 'init'])
+        cfg = Configuration(DEFAULT_UNITS)
+        policy = MigrationEnvironmentPolicy(Path('/etc/netbox/credentials.env'),
+                                            ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json'))
+        configured = replace(cfg, migration_environment=policy)
+        with patch('netbox_ops.cli.load_config', return_value=cfg) as loader, \
+                patch('netbox_ops.migration_environment.initialize_binding_key') as init, \
+                patch('netbox_ops.services.ExclusiveLock'), \
+                patch('netbox_ops.config.reload_migration_configuration') as reload, \
+                patch('netbox_ops.upgrade_ui.os.geteuid', return_value=0) as uid, \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(dispatch(args, Translator('en')), 1)
+            init.assert_not_called()
+            self.assertIn(Translator('en')('upgrade_environment_policy_required'), error.getvalue())
+            loader.return_value = configured
+            uid.return_value = 1001
+            self.assertEqual(dispatch(args, Translator('en')), 1)
+            init.assert_not_called()
+            uid.return_value = 0
+            init.return_value = True
+            self.assertEqual(dispatch(args, Translator('en')), 0)
+            reload.assert_called_once_with(configured)
+            init.assert_called_once_with()
+            init.return_value = False
+            self.assertEqual(dispatch(args, Translator('pt')), 0)
+            self.assertIn(Translator('en')('upgrade_environment_key_created'), out.getvalue())
+            self.assertIn(Translator('pt')('upgrade_environment_key_exists'), out.getvalue())

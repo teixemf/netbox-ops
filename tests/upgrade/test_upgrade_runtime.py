@@ -9,11 +9,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from netbox_ops.config import Configuration
+from netbox_ops.config import Configuration, migration_configuration_identity
 from netbox_ops.upgrade_execution import UpgradeExecutionError, validate_netbox_only_pins
-from netbox_ops.migration_environment import MigrationEnvironmentSnapshot
+from netbox_ops.migration_environment import (
+    MigrationEnvironmentPolicy, MigrationEnvironmentSnapshot, MigrationEnvironmentError,
+    MigrationEnvironmentReason,
+)
 from netbox_ops.upgrade_runtime import (
-    LtreeObservation, _diagnostic_probe, _probe_failure, probe_ltree, validate_upgrade_runtime,
+    LtreeObservation, MigrationExecutionContext, _diagnostic_probe, _probe_failure, probe_ltree, validate_upgrade_runtime,
 )
 
 
@@ -51,6 +54,53 @@ class RuntimeTests(unittest.TestCase):
             self.cfg, self.installation, Path('/usr/bin/python3.12'), ('example_plugin',),
             runner=self.runner, discover=self.discover, sql=self.sql,
         )
+
+    def migration_context_fixture(self):
+        policy = MigrationEnvironmentPolicy(Path('/etc/netbox/credentials.env'),
+                                            ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json'))
+        cfg = replace(self.cfg, migration_environment=policy)
+        base = Path('/usr/bin/python3.12')
+        snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-canary'}, b'a' * 32)
+        binding = snapshot.approval_binding(migration_configuration_identity(cfg), 'a' * 64, base)
+        resolve = Mock(return_value=snapshot)
+        runtime = Mock(return_value='a' * 64)
+        reload = self.enterContext(patch('netbox_ops.upgrade_runtime.reload_migration_configuration',
+                                         return_value=cfg))
+        context = MigrationExecutionContext(
+            cfg, self.installation, base, ('example_plugin',), binding, resolve=resolve, runtime=runtime,
+        )
+        return context, binding, base, resolve, runtime, reload
+
+    def test_execution_context_retains_approved_snapshot(self):
+        context, binding, base, resolve, runtime, _ = self.migration_context_fixture()
+        self.assertTrue(context.matches_plan(binding, self.installation, base))
+        self.assertFalse(context.matches_plan(None, self.installation, base))
+        self.assertFalse(context.matches_plan(binding, self.installation, Path('/usr/bin/python3')))
+        self.assertEqual(context.application_environment()['NETBOX_DB_PASSWORD'], 'synthetic-canary')
+        self.assertNotIn('synthetic-canary', repr(context))
+        self.assertGreaterEqual(resolve.call_count, 5)
+        self.assertEqual(runtime.call_count, 2)
+
+    def test_execution_context_refuses_rotation_configuration_and_identity_drift(self):
+        context, _, _, resolve, runtime, reload = self.migration_context_fixture()
+        original = resolve.return_value
+        resolve.return_value = MigrationEnvironmentSnapshot(
+            {'NETBOX_DB_PASSWORD': 'synthetic-new'}, b'b' * 32)
+        with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
+            context.application_environment()
+        resolve.return_value = original
+        runtime.return_value = 'b' * 64
+        with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
+            context.revalidate()
+        runtime.return_value = 'a' * 64
+        resolve.side_effect = [original, MigrationEnvironmentSnapshot(
+            {'NETBOX_DB_PASSWORD': 'synthetic-new'}, b'b' * 32)]
+        with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
+            context.revalidate()
+        resolve.side_effect = None
+        reload.side_effect = MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED)
+        with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
+            context.revalidate()
 
     def test_checks_both_writers_and_exact_upgrade_environment(self):
         self.verify()

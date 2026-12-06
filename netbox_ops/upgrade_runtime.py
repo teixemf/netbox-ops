@@ -407,7 +407,8 @@ class MigrationExecutionContext:
         try:
             fresh = reload_migration_configuration(self._cfg)
             snapshot = self._resolve(fresh.migration_environment)
-            if snapshot is None or not isinstance(self._binding, MigrationEnvironmentBinding):
+            if (fresh.migration_environment is None or snapshot is None
+                    or not isinstance(self._binding, MigrationEnvironmentBinding)):
                 raise MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED)
             return snapshot
         except MigrationEnvironmentError:
@@ -422,7 +423,8 @@ class MigrationExecutionContext:
                                      snapshot=self._snapshot)
             actual = self._snapshot.approval_binding(
                 migration_configuration_identity(self._cfg), identity, self._base)
-            if actual != self._binding:
+            if (actual != self._binding
+                    or not self._snapshot.matches_revision(self._checked_snapshot().revision)):
                 raise MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED)
         except (MigrationEnvironmentError, UpgradeExecutionError, OSError, ValueError, TypeError):
             raise UpgradeExecutionError('Migration environment changed after approval') from None
