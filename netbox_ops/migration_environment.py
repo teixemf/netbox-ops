@@ -255,11 +255,18 @@ def initialize_binding_key(path: Path = BINDING_KEY_PATH) -> bool:
         raise MigrationEnvironmentError(MigrationEnvironmentReason.KEY_UNSAFE) from None
 
 
+def clean_tool_environment() -> dict[str, str]:
+    """Fixed administrative client environment, without application credentials."""
+    return {
+        'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        'HOME': '/root', 'LANG': 'C.UTF-8',
+    }
+
+
 def clean_upgrade_environment(base_python: Path) -> dict[str, str]:
     """Fixed tool environment; never inherit caller or service variables."""
     return {
-        'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-        'HOME': '/root', 'LANG': 'C.UTF-8', 'PYTHON': str(base_python),
+        **clean_tool_environment(), 'PYTHON': str(base_python),
         'PIP_NO_INPUT': '1', 'GIT_TERMINAL_PROMPT': '0',
     }
 

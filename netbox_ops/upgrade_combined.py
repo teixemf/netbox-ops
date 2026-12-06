@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import Configuration
+from .migration_environment import clean_tool_environment
 from .plugin_compatibility import (
     DependencyPreflight, PYPI_INDEX, isolated_dependency_preflight, review_plugin_upgrade,
 )
@@ -151,10 +152,11 @@ def _stop_ldap_builder(unit: str, *, cleanup: Callable = subprocess.run) -> None
     """The transient systemd unit is outside the caller's process group."""
     try:
         stopped = cleanup(['systemctl', 'stop', unit], timeout=25, check=False,
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, env=clean_tool_environment())
         if stopped.returncode:
             state = cleanup(['systemctl', 'show', '--property=LoadState,ActiveState', unit],
-                            timeout=15, check=False, capture_output=True, text=True)
+                            timeout=15, check=False, capture_output=True, text=True,
+                            env=clean_tool_environment())
             if 'LoadState=not-found' not in state.stdout.splitlines() and not (
                     not state.returncode and 'ActiveState=inactive' in state.stdout.splitlines()):
                 raise ValueError

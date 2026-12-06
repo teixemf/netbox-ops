@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Sequence
 
 from .config import Configuration, SERVICE_NAMES
+from .migration_environment import clean_tool_environment
 from .netbox_version import read_netbox_version
 from .platform import pg_binary, PlatformError
 
@@ -54,13 +55,19 @@ class ServiceState:
 
 
 class SystemdServices:
-    def __init__(self, config: Configuration, runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run):
+    def __init__(self, config: Configuration, runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+                 *, isolated: bool = False):
         self.config = config
         self.runner = runner
+        self._isolated = isolated
 
     def _run(self, args: list[str], timeout: int = 20) -> subprocess.CompletedProcess[str]:
+        # Only the opted-in caller chooses the isolated client. This does not
+        # modify the environment configured for the units managed by systemd.
+        environment = {'env': clean_tool_environment()} if self._isolated else {}
         try:
-            return self.runner(args, capture_output=True, text=True, check=False, timeout=timeout)
+            return self.runner(args, capture_output=True, text=True, check=False, timeout=timeout,
+                               **environment)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ServiceError(f'{args[0]}: {exc}') from exc
 

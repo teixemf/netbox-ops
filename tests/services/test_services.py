@@ -29,6 +29,22 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(all(s.healthy for s in states))
         self.assertEqual([x.args[0][1] for x in runner.call_args_list], ['show', 'show'])
 
+    def test_isolated_service_client_never_inherits_caller_environment(self):
+        runner = MagicMock(return_value=subprocess.CompletedProcess([], 0, GOOD_SYSTEMD_RESPONSE, ''))
+        config = Configuration(DEFAULT_UNITS)
+        with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'synthetic-canary',
+                                    'DBUS_SYSTEM_BUS_ADDRESS': 'synthetic-override'}):
+            manager = SystemdServices(config, runner=runner, isolated=True)
+            self.assertTrue(manager.start(['netbox'])[0].healthy)
+            self.assertEqual(len(runner.call_args_list), 2)
+            for call in runner.call_args_list:
+                self.assertEqual(set(call.kwargs['env']), {'PATH', 'HOME', 'LANG'})
+                self.assertNotIn('synthetic-canary', repr(call))
+            self.assertEqual(os.environ['NETBOX_DB_PASSWORD'], 'synthetic-canary')
+            runner.reset_mock()
+            SystemdServices(config, runner=runner).status(['netbox'])
+            self.assertNotIn('env', runner.call_args.kwargs)
+
     def test_missing_unit_is_unhealthy(self):
         response = GOOD_SYSTEMD_RESPONSE.replace('loaded', 'not-found').replace('active', 'inactive')
         runner = MagicMock(return_value=subprocess.CompletedProcess([], 0, response, ''))

@@ -1,5 +1,6 @@
 """Read-only runtime preflight tests with all external processes mocked."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -196,6 +197,28 @@ class RuntimeTests(unittest.TestCase):
         for index, call in enumerate(self.runner.call_args_list):
             self.assertEqual('NETBOX_DB_PASSWORD' in call.kwargs['env'], index % 2 == 1)
             self.assertEqual('SECRET' in call.kwargs['env'], index % 2 == 0)
+
+    def test_opt_in_service_discovery_client_isolated_from_application_probes(self):
+        snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'approved-canary'}, bytes(32))
+
+        def discover(cfg, runner):
+            runner(['systemctl', 'show', cfg.units['netbox']])
+            return self.runtime
+
+        with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'caller-canary',
+                                    'DBUS_SYSTEM_BUS_ADDRESS': 'caller-override'}):
+            validate_upgrade_runtime(self.cfg, self.installation, Path('/usr/bin/python3.12'),
+                                     ('example_plugin',), runner=self.runner, discover=discover,
+                                     sql=self.sql, snapshot=snapshot)
+            calls = self.runner.call_args_list
+            self.assertEqual(len(calls), 6)
+            for offset in (0, 3):
+                self.assertEqual(calls[offset].args[0][0], 'systemctl')
+                self.assertEqual(set(calls[offset].kwargs['env']), {'PATH', 'HOME', 'LANG'})
+                self.assertEqual(calls[offset + 1].kwargs['env']['SECRET'], 'never log this')
+                self.assertEqual(calls[offset + 2].kwargs['env']['NETBOX_DB_PASSWORD'], 'approved-canary')
+            self.assertNotIn('caller-canary', repr(calls))
+            self.assertEqual(os.environ['NETBOX_DB_PASSWORD'], 'caller-canary')
 
     def test_real_child_missing_variable_diagnostic_is_bounded(self):
         scripts = (

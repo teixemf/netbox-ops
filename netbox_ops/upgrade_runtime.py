@@ -9,6 +9,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from functools import partial
 from typing import Callable
 
 from .upgrade_messages import UpgradeMessage, diagnostic_prefix
@@ -18,7 +19,7 @@ from .config import (
 )
 from .migration_environment import (
     CREDENTIAL_NAMES, MigrationEnvironmentError, MigrationEnvironmentReason,
-    MigrationEnvironmentBinding, MigrationEnvironmentSnapshot, clean_upgrade_environment,
+    MigrationEnvironmentBinding, MigrationEnvironmentSnapshot, clean_tool_environment, clean_upgrade_environment,
     resolve_migration_environment,
 )
 from .platform import pg_binary
@@ -69,6 +70,11 @@ with connections['default'].cursor() as cursor:
 def upgrade_environment(base_python: Path) -> dict[str, str]:
     """Do not pass inherited service, Git or Python overrides to the root script."""
     return clean_upgrade_environment(base_python)
+
+
+def _service_probe_runner(runner: Callable, snapshot: MigrationEnvironmentSnapshot | None) -> Callable:
+    """Isolate systemctl discovery, not the subsequent non-root service probe."""
+    return runner if snapshot is None else partial(runner, env=clean_tool_environment())
 
 
 def _application_environment(base_python: Path, snapshot: MigrationEnvironmentSnapshot | None) -> dict[str, str]:
@@ -177,7 +183,7 @@ def validate_upgrade_runtime(
             raise ValueError
         for name in ('netbox', 'netbox-rq'):
             service_cfg = replace(cfg, units={**cfg.units, 'netbox': cfg.units[name]})
-            runtime = discover(service_cfg, runner=runner)
+            runtime = discover(service_cfg, runner=_service_probe_runner(runner, snapshot))
             if (runtime.python != installation.python
                     or runtime.working_directory != root / 'netbox'):
                 raise ValueError
@@ -465,7 +471,7 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
         identity = hashlib.sha256(expected.encode()).hexdigest()
         for name in ('netbox', 'netbox-rq'):
             service_cfg = replace(cfg, units={**cfg.units, 'netbox': cfg.units[name]})
-            runtime = discover(service_cfg, runner=runner)
+            runtime = discover(service_cfg, runner=_service_probe_runner(runner, snapshot))
             if runtime.python != live.python or runtime.working_directory != live.root / 'netbox':
                 return LtreeEvidence('mismatch', (*details, UpgradeMessage(
                     '{name}: service runtime differs from the inspected installation',
