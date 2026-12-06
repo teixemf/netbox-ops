@@ -2092,7 +2092,8 @@ class UpgradeTuiTests(InterfaceFixture):
                                      [(60, 240), (45, 160), (30, 120), (24, 80), (16, 50), (45, 160),
                                       (60, 240), (30, 120),
                                       (30, 120), (16, 50), (30, 120), (16, 50), (30, 120),
-                                      (16, 50), (30, 120), (30, 120), (30, 120)])
+                                      (16, 50), (30, 120), (45, 160), (16, 50), (45, 160),
+                                      (30, 120), (30, 120)])
                     low, peak = frames[-2:]
                     self.assertEqual((low['scenario'], peak['scenario']), ('pulse', 'pulse'))
                     self.assertEqual(low['lines'], peak['lines'])
@@ -2134,6 +2135,24 @@ class UpgradeTuiTests(InterfaceFixture):
                             self.assertFalse(any(t('ut_operations') in line for line in lines))
                             print(f"Actual discovery findings: {language} {frame['width']}x{frame['height']}\\n"
                                   + '\\n'.join(lines))
+                            continue
+                        if frame['scenario'] == 'release-layout':
+                            names = ('netboxlabs-netbox-custom-objects', 'another-long-plugin-name-for-layout')
+                            combined = '\n'.join(line for page in frame['pages'] for line in page)
+                            self.assertIn('4.4.0 → 4.4.2', combined)
+                            self.assertTrue(all(name in combined for name in names))
+                            self.assertGreaterEqual(combined.count('0.7.0 → 1.0.1'), 2)
+                            self.assertEqual(frame['status_attrs'], [frame['expected_status']] * 3)
+                            if frame['width'] == 160:
+                                self.assertEqual(frame['data_attrs'], [frame['expected_data']] * 2)
+                                self.assertEqual(frame['offset'], 0)
+                                self.assertEqual(len(frame['pages']), 1)
+                                if not monochrome:
+                                    self.assertNotEqual(frame['expected_status'], frame['expected_data'])
+                            else:
+                                self.assertGreater(len(frame['pages']), 1)
+                            print(f"Actual release layout: {language} {frame['width']}x{frame['height']} "
+                                  f"status={frame['status_attrs']} data={frame['data_attrs']}\n" + combined)
                             continue
                         if frame['scenario'] == 'discovery':
                             for key in ('nbo_progress_heading', 'nbo_task_header', 'nbo_result_heading'):
