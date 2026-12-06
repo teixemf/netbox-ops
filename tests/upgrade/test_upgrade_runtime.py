@@ -82,6 +82,24 @@ class RuntimeTests(unittest.TestCase):
         self.assertGreaterEqual(resolve.call_count, 5)
         self.assertEqual(runtime.call_count, 2)
 
+    def test_execution_context_ltree_uses_approved_snapshot_and_checks_rotation(self):
+        context, _, base, resolve, _, _ = self.migration_context_fixture()
+        original = resolve.return_value
+        evidence = SimpleNamespace(status='installed')
+        with patch('netbox_ops.upgrade_runtime.probe_ltree', return_value=evidence) as probe:
+            self.assertIs(context.ltree_evidence(), evidence)
+            self.assertIs(probe.call_args.kwargs['snapshot'], original)
+            self.assertEqual(probe.call_args.kwargs['base_python'], base)
+
+            def rotate(*args, **kwargs):
+                resolve.return_value = MigrationEnvironmentSnapshot(
+                    {'NETBOX_DB_PASSWORD': 'synthetic-new'}, b'b' * 32)
+                return evidence
+
+            probe.side_effect = rotate
+            with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
+                context.ltree_evidence()
+
     def test_execution_context_refuses_rotation_configuration_and_identity_drift(self):
         context, _, _, resolve, runtime, reload = self.migration_context_fixture()
         original = resolve.return_value

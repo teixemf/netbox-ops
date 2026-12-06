@@ -306,11 +306,173 @@ class PluginOrchestrationTests(unittest.TestCase):
         self.calls.inventory_plugins.return_value = self.inventory
         self.calls._capture_quiesced_recovery.return_value.directory = Path('/backup/pre-upgrade-test')
 
-    def execute(self):
+    def execute(self, cfg=None):
         return orchestration.execute_plugin_upgrade(
-            Mock(), self.plan, Mock(), rebuild_plan=self.calls.rebuild,
+            Mock() if cfg is None else cfg, self.plan, Mock(), rebuild_plan=self.calls.rebuild,
             health_url='https://netbox.example/api/status/',
         )
+
+    def prepare_gated_candidate(self, *, version='4.7.2'):
+        # Unit-only switch. Production plan and executor gates remain disabled;
+        # every service, backup, runtime and plugin mutation below is mocked.
+        self.enterContext(patch.object(orchestration, '_MIGRATION_EXECUTION_ENABLED', True))
+        cfg = Configuration(DEFAULT_UNITS, migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        binding = MigrationEnvironmentBinding(bytes(32))
+        self.plan.migration_environment_binding = binding
+        self.calls.rebuild.return_value = SimpleNamespace(migration_environment_binding=binding)
+        self.installation.version = version
+        self.plan.current_netbox = self.plan.target_netbox = version
+        self.plan.stages[0].netbox_version = version
+        self.plan.source.python_by_stage = ((version, '3.12.1'),)
+        self.plan.dependency_reviews = (SimpleNamespace(ltree='installed', ltree_identity='identity'),)
+        self.calls.read_netbox_health.return_value = replace(self.baseline, version=version)
+        self.calls.resolve_base_python.return_value = Path('/usr/bin/python3.12')
+        self.enterContext(patch.object(orchestration, 'MigrationExecutionContext',
+                                       self.calls.MigrationExecutionContext))
+        context = self.calls.MigrationExecutionContext.return_value
+        context.ltree_evidence.return_value = LtreeEvidence('installed', (), 'identity')
+        return cfg, context
+
+    def test_gated_candidate_reuses_context_under_lock_and_at_boundaries(self):
+        cfg, context = self.prepare_gated_candidate()
+
+        @contextmanager
+        def lock():
+            self.calls.lock_enter()
+            try:
+                yield
+            finally:
+                self.calls.lock_exit()
+
+        with patch.object(orchestration, 'ExclusiveLock', lock):
+            result = self.execute(cfg)
+        calls = self.calls
+        self.assertIs(result, calls._capture_quiesced_recovery.return_value)
+        calls.resolve_base_python.assert_called_once_with(self.installation, isolated=True)
+        calls.MigrationExecutionContext.assert_called_once_with(
+            cfg, self.installation, Path('/usr/bin/python3.12'), self.inventory.enabled,
+            self.plan.migration_environment_binding)
+        calls.SystemdServices.assert_called_once_with(cfg, isolated=True)
+        self.assertIs(calls.run_plugin_stage.call_args.kwargs['migration'], context)
+        calls.validate_upgrade_runtime.assert_not_called()
+        calls.run_combined_stage.assert_not_called()
+        self.assertEqual(context.ltree_evidence.call_count, 3)
+        names = [item[0] for item in calls.mock_calls]
+        ordered = ('lock_enter', 'rebuild', 'validate_execution_approval', 'MigrationExecutionContext',
+                   'preflight_plugin_upgrade', 'MigrationExecutionContext().revalidate',
+                   'begin_maintenance', 'stop_upgrade_writers', '_capture_quiesced_recovery',
+                   'run_plugin_stage', 'start_upgrade_writers', 'wait_for_netbox_health',
+                   'finish_maintenance', 'lock_exit')
+        positions = [names.index(name) for name in ordered]
+        self.assertEqual(positions, sorted(positions))
+        for left, right in (('begin_maintenance', 'stop_upgrade_writers'),
+                            ('stop_upgrade_writers', '_capture_quiesced_recovery'),
+                            ('_capture_quiesced_recovery', 'run_plugin_stage'),
+                            ('run_plugin_stage', 'start_upgrade_writers'),
+                            ('start_upgrade_writers', 'wait_for_netbox_health'),
+                            ('wait_for_netbox_health', 'finish_maintenance')):
+            self.assertIn('MigrationExecutionContext().revalidate',
+                          names[names.index(left) + 1:names.index(right)])
+
+    def test_gated_candidate_revalidates_pre_47_without_ltree(self):
+        cfg, context = self.prepare_gated_candidate(version='4.6.1')
+        self.execute(cfg)
+        context.ltree_evidence.assert_not_called()
+        self.assertGreaterEqual(context.revalidate.call_count, 7)
+        self.assertIs(self.calls.run_plugin_stage.call_args.kwargs['migration'], context)
+
+    def test_gated_candidate_refuses_fresh_binding_mismatch(self):
+        cfg, _ = self.prepare_gated_candidate()
+        self.calls.rebuild.return_value.migration_environment_binding = MigrationEnvironmentBinding(b'x' * 32)
+        with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
+            self.execute(cfg)
+        self.calls.MigrationExecutionContext.assert_not_called()
+        self.calls.begin_maintenance.assert_not_called()
+
+    def test_gated_candidate_refuses_incomplete_binding_and_core_combined(self):
+        cfg, _ = self.prepare_gated_candidate()
+        for executor in (orchestration.execute_netbox_upgrade, orchestration.execute_combined_upgrade):
+            with self.assertRaisesRegex(UpgradeExecutionError, 'not yet enabled'):
+                executor(cfg, self.plan, Mock(), rebuild_plan=self.calls.rebuild,
+                         health_url='https://netbox.example/api/status/')
+        self.plan.migration_environment_binding = None
+        with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
+            self.execute(cfg)
+        self.plan.migration_environment_binding = MigrationEnvironmentBinding(bytes(32))
+        with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
+            self.execute(Configuration(DEFAULT_UNITS))
+        self.calls.rebuild.assert_not_called()
+        self.calls.begin_maintenance.assert_not_called()
+
+    def test_gated_candidate_rotation_before_downtime_blocks_all_mutation(self):
+        cfg, context = self.prepare_gated_candidate()
+        context.revalidate.side_effect = UpgradeExecutionError('Migration environment changed after approval')
+        with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
+            self.execute(cfg)
+        self.calls.begin_maintenance.assert_not_called()
+        self.calls.stop_upgrade_writers.assert_not_called()
+
+    def test_gated_candidate_rotation_after_stop_blocks_backup(self):
+        cfg, context = self.prepare_gated_candidate()
+
+        def stop(*args):
+            context.revalidate.side_effect = UpgradeExecutionError('Migration environment changed after approval')
+
+        self.calls.stop_upgrade_writers.side_effect = stop
+        with self.assertRaisesRegex(UpgradeExecutionError, 'capture recovery.*changed after approval'):
+            self.execute(cfg)
+        self.calls._capture_quiesced_recovery.assert_not_called()
+        self.calls.run_plugin_stage.assert_not_called()
+        self.calls.start_upgrade_writers.assert_not_called()
+        self.calls.finish_maintenance.assert_not_called()
+
+    def test_gated_candidate_rotation_after_backup_retains_recovery(self):
+        cfg, context = self.prepare_gated_candidate()
+        recovery = self.calls._capture_quiesced_recovery.return_value
+
+        def backup(*args, **kwargs):
+            context.revalidate.side_effect = UpgradeExecutionError('Migration environment changed after approval')
+            return recovery
+
+        self.calls._capture_quiesced_recovery.side_effect = backup
+        with self.assertRaisesRegex(UpgradeExecutionError, 'pre-upgrade-test.*changed after approval'):
+            self.execute(cfg)
+        self.calls.run_plugin_stage.assert_not_called()
+        self.calls.start_upgrade_writers.assert_not_called()
+        self.calls.finish_maintenance.assert_not_called()
+
+    def test_gated_candidate_post_migration_ltree_mismatch_blocks_restart(self):
+        cfg, context = self.prepare_gated_candidate()
+        context.ltree_evidence.side_effect = [
+            LtreeEvidence('installed', (), 'identity'), LtreeEvidence('installed', (), 'identity'),
+            LtreeEvidence('installed', (), 'other-identity'),
+        ]
+        with self.assertRaisesRegex(UpgradeExecutionError, 'ltree not usable after migrations'):
+            self.execute(cfg)
+        self.calls.run_plugin_stage.assert_called_once()
+        self.calls.start_upgrade_writers.assert_not_called()
+        self.calls.finish_maintenance.assert_not_called()
+
+    def test_gated_candidate_rotation_after_start_or_health_requiesces_writers(self):
+        cfg, context = self.prepare_gated_candidate()
+        for boundary in ('start_upgrade_writers', 'wait_for_netbox_health'):
+            with self.subTest(boundary=boundary):
+                self.calls.reset_mock()
+                context.revalidate.side_effect = None
+                self.calls.start_upgrade_writers.side_effect = None
+                self.calls.wait_for_netbox_health.side_effect = None
+
+                def rotate(*args, **kwargs):
+                    context.revalidate.side_effect = UpgradeExecutionError(
+                        'Migration environment changed after approval')
+
+                getattr(self.calls, boundary).side_effect = rotate
+                with self.assertRaisesRegex(UpgradeExecutionError, 'writers stopped.*changed after approval'):
+                    self.execute(cfg)
+                self.assertEqual(self.calls.SystemdServices.return_value.stop.call_args_list,
+                                 [call(['netbox-rq']), call(['netbox'])])
+                self.calls.finish_maintenance.assert_not_called()
 
     def test_plugin_execution_reuses_recovery_and_never_changes_checkout(self):
         result = self.execute()

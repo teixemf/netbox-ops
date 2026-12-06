@@ -440,6 +440,13 @@ class MigrationExecutionContext:
                      live: GitNetBoxInstallation, base_python: Path) -> bool:
         return (binding == self._binding and live == self._live and base_python == self._base)
 
+    def ltree_evidence(self) -> LtreeEvidence:
+        """Observe ltree using the same snapshot as the approved migration commands."""
+        self.revalidate()
+        evidence = probe_ltree(self._cfg, self._live, snapshot=self._snapshot, base_python=self._base)
+        self.revalidate()
+        return evidence
+
     def application_environment(self) -> dict[str, str]:
         self.revalidate()
         return self._snapshot.application_environment(self._base)
