@@ -239,11 +239,13 @@ applied migrations; there is no automatic full rollback.
 
 ## CLI and terminal interface
 
-Upgrade NetBox first shows read-only inventory and discovery progress, then
-opens a single editable dashboard with planned changes, operations and overall
-readiness. Failed discovery stays on the progress screen with details and retry;
-partial results can continue only with an accepted current inventory and
-snapshot. Choose exact NetBox and/or plugin targets.
+Upgrade NetBox first shows read-only discovery progress and a summary of newer
+stable releases for NetBox and installed plugins, with any coverage gaps. Press
+Enter to review the prepared suggestions in the editable dashboard, which
+shows compatibility findings, planned changes, and overall readiness. Failed
+inventory discovery stays on the progress screen with details and retry.
+Partial results can continue with an accepted current inventory and snapshot.
+Choose exact NetBox and/or plugin targets in the dashboard.
 
 Release discovery reports lookup failures separately from empty or unusable
 tag data. Installed versions can still be shown when inventory is trustworthy.

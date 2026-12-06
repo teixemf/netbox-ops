@@ -19,7 +19,7 @@ from netbox_ops.plugin_compatibility import CompatibilityEvidence
 from netbox_ops.tui import CursesMenu
 from netbox_ops.upgrade_dashboard import UpgradeDashboard
 from netbox_ops.upgrade_discovery import Prerequisite
-from netbox_ops.upgrade_targets import TargetAssessment, TargetRow, TargetSnapshot
+from netbox_ops.upgrade_targets import ReleaseAvailability, TargetAssessment, TargetRow, TargetSnapshot
 from tests.upgrade.test_upgrade_ui import UpgradeTuiTests
 
 
@@ -100,7 +100,7 @@ def capture(screen, language):
         # diagnostic panel and its scroll indicator before returning to progress.
         dashboard.future = None
         dashboard.snapshot = replace(dashboard.snapshot, rows=tuple(replace(row, assessment=warning) for row in rows),
-                                     status='warning')
+                                     status='warning', releases=(ReleaseAvailability(None, '4.4.0', '4.4.2', 'checked'),))
         dashboard._discovery_states.update(releases='done', suggestions='done', assessment='review')
         for h, w in ((16, 50), (30, 120)):
             curses.resizeterm(h, w)

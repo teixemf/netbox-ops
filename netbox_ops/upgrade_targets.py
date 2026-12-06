@@ -143,6 +143,15 @@ class TargetRequest:
 
 
 @dataclass(frozen=True)
+class ReleaseAvailability:
+    component: str | None
+    installed: str | None
+    newer: str | None
+    coverage: str  # checked, partial, unavailable, uncomparable
+    diagnostics: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class TargetSnapshot:
     request: TargetRequest
     selection: TargetSelection
@@ -151,6 +160,8 @@ class TargetSnapshot:
     warnings: tuple[str, ...]
     partial: bool
     retrieval_diagnostics: tuple[str, ...] = ()
+    releases: tuple[ReleaseAvailability, ...] = ()
+    unmapped_releases: bool = False
 
 
 @dataclass(frozen=True)
@@ -721,6 +732,30 @@ class TargetModel:
                         'suggestion_uncertain', name=name))
         return replace(selection, plugins=tuple(sorted(proposed.items()))), notes, partial
 
+    def _release_availability(self, diagnostics) -> tuple[ReleaseAvailability, ...]:
+        """Freeze only catalogue facts already obtained by the existing worker."""
+        rows = [ReleaseAvailability(None, self.installed.netbox, next(iter(self.netbox_versions), None),
+                                    'checked' if self.context.tags and not self.context.release_failure
+                                    else 'unavailable')]
+        for name, installed in sorted(self.context.plugins):
+            installed_key = _release_key(installed)
+            listing = self._catalogues.get(name)
+            listing_diagnostics = tuple(note for note in diagnostics
+                                        if isinstance(note, UpgradeMessage) and (
+                                            note.key == 'prefix' and dict(note.params).get('prefix') == name
+                                            or note.key in ('listing_unchecked_plugin', 'listing_unavailable_plugin')
+                                            and dict(note.params).get('name') == name))
+            if installed_key is None:
+                rows.append(ReleaseAvailability(name, installed, None, 'uncomparable', listing_diagnostics))
+            elif listing is None:
+                rows.append(ReleaseAvailability(name, installed, None, 'unavailable', listing_diagnostics))
+            else:
+                newer = (listing.latest if listing.latest
+                         and _release_key(listing.latest) > installed_key else None)
+                rows.append(ReleaseAvailability(name, installed, newer,
+                                                'checked' if listing.coverage_complete else 'partial', listing_diagnostics))
+        return tuple(rows)
+
     def evaluate(self, request: TargetRequest, *, cancelled: Callable[[], bool] | None = None,
                  progress=None) -> TargetSnapshot | TargetCatalogue:
         """Call in one worker; accept only on the UI thread for the active request."""
@@ -780,7 +815,8 @@ class TargetModel:
         notes.extend(budget.diagnostics)
         return TargetSnapshot(request, selection, rows,
                               _status(row.assessment.status for row in rows),
-                              tuple(dict.fromkeys(notes)), partial, tuple(dict.fromkeys(budget.diagnostics)))
+                              tuple(dict.fromkeys(notes)), partial, tuple(dict.fromkeys(budget.diagnostics)),
+                              self._release_availability(notes), self.context.plugin_selection_incomplete)
 
     def _picker(self, request, budget, notes):
         name = request.component
