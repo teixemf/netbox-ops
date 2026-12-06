@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Callable
 
 from .config import Configuration
+from .migration_environment import CREDENTIAL_NAMES
 from .i18n import Translator
 from .plugin_inventory import (
     PluginInventory, PluginInventoryError, inventory_plugins, normalize_name, resolve_plugin_package,
@@ -40,7 +41,8 @@ _STABLE_TAG = re.compile(r'v([0-9]+)\.([0-9]+)\.([0-9]+)')
 
 def official_tags(*, runner: Callable = subprocess.run) -> tuple[str, ...]:
     """Discover stable releases without fetching or modifying the checkout."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith('GIT_') and k not in CREDENTIAL_NAMES}
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                GIT_TERMINAL_PROMPT='0')
     try:

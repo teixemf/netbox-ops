@@ -183,6 +183,7 @@ def _build_ldap_wheel(pin: str, live: GitNetBoxInstallation, directory: Path, *,
     ]
     try:
         result = run_checked('wheel.ldap', command, runner=runner, timeout=330,
+                             env=upgrade_environment(live.python),
                              stdin=subprocess.DEVNULL, capture_output=True)
     except BaseException:
         _stop_ldap_builder(unit)

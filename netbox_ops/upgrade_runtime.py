@@ -13,10 +13,13 @@ from typing import Callable
 
 from .upgrade_messages import UpgradeMessage, diagnostic_prefix
 from .backups import _sql
-from .config import Configuration, DATABASE_PATTERN, reload_migration_configuration
+from .config import (
+    Configuration, DATABASE_PATTERN, migration_configuration_identity, reload_migration_configuration,
+)
 from .migration_environment import (
     CREDENTIAL_NAMES, MigrationEnvironmentError, MigrationEnvironmentReason,
-    MigrationEnvironmentSnapshot, clean_upgrade_environment, resolve_migration_environment,
+    MigrationEnvironmentBinding, MigrationEnvironmentSnapshot, clean_upgrade_environment,
+    resolve_migration_environment,
 )
 from .platform import pg_binary
 from .restore_environment import netbox_runtime
@@ -379,6 +382,61 @@ def _ltree_admin_available(cfg: Configuration, identity: str, port: int) -> bool
         return _ltree_admin_sql(cfg, identity, port) == 't'
     except UpgradeExecutionError:
         return False
+
+
+class MigrationExecutionContext:
+    """Operation-local approved snapshot; caller must hold the exclusive lock.
+
+    Re-resolve on every check, but never switch to a different snapshot.
+    This is not a substitute for the existing plan or recovery checks.
+    """
+
+    __slots__ = ('_cfg', '_live', '_base', '_enabled', '_binding', '_snapshot', '_resolve', '_runtime')
+
+    def __init__(self, cfg: Configuration, live: GitNetBoxInstallation, base_python: Path,
+                 enabled: tuple[str, ...], binding: MigrationEnvironmentBinding, *,
+                 resolve: Callable = resolve_migration_environment,
+                 runtime: Callable = validate_upgrade_runtime):
+        self._cfg, self._live, self._base = cfg, live, base_python
+        self._enabled, self._binding = enabled, binding
+        self._resolve, self._runtime = resolve, runtime
+        self._snapshot = self._checked_snapshot()
+        self.revalidate()
+
+    def _checked_snapshot(self) -> MigrationEnvironmentSnapshot:
+        try:
+            fresh = reload_migration_configuration(self._cfg)
+            snapshot = self._resolve(fresh.migration_environment)
+            if snapshot is None or not isinstance(self._binding, MigrationEnvironmentBinding):
+                raise MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED)
+            return snapshot
+        except MigrationEnvironmentError:
+            raise UpgradeExecutionError('Migration environment changed after approval') from None
+
+    def revalidate(self) -> None:
+        current = self._checked_snapshot()
+        if not self._snapshot.matches_revision(current.revision):
+            raise UpgradeExecutionError('Migration environment changed after approval')
+        try:
+            identity = self._runtime(self._cfg, self._live, self._base, self._enabled,
+                                     snapshot=self._snapshot)
+            actual = self._snapshot.approval_binding(
+                migration_configuration_identity(self._cfg), identity, self._base)
+            if actual != self._binding:
+                raise MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED)
+        except (MigrationEnvironmentError, UpgradeExecutionError, OSError, ValueError, TypeError):
+            raise UpgradeExecutionError('Migration environment changed after approval') from None
+
+    def matches_plan(self, binding: MigrationEnvironmentBinding | None,
+                     live: GitNetBoxInstallation, base_python: Path) -> bool:
+        return (binding == self._binding and live == self._live and base_python == self._base)
+
+    def application_environment(self) -> dict[str, str]:
+        self.revalidate()
+        return self._snapshot.application_environment(self._base)
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError('migration execution context cannot be serialized')
 
 
 def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
