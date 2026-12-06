@@ -1,0 +1,229 @@
+"""Security primitives in disposable root-owned fixtures; no live services."""
+from __future__ import annotations
+
+import os
+import pickle
+import secrets
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from netbox_ops.migration_environment import (
+    CREDENTIAL_NAMES, MAX_DECLARATIONS, MAX_SOURCE_BYTES, MAX_VALUE_BYTES,
+    MigrationEnvironmentError, MigrationEnvironmentPolicy, MigrationEnvironmentReason,
+    initialize_binding_key, parse_policy, resolve_migration_environment,
+)
+
+
+@unittest.skipUnless(os.geteuid() == 0, 'disposable root fixture required')
+class MigrationEnvironmentTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(dir='/root', prefix='nbo-env-test-')
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.source = self.directory / 'credentials.env'
+        self.key = self.directory / 'binding.key'
+        self.config = self.directory / 'config.json'
+        self.canary = 'synthetic-$LITERAL!-' + secrets.token_hex(8)
+        self.policy = parse_policy(
+            {'file': str(self.source), 'allow': ['NETBOX_DB_PASSWORD']}, self.config,
+        )
+        self.write(f"NETBOX_DB_PASSWORD='{self.canary}'\n"
+                   'NETBOX_SECRET_KEY=synthetic-unselected\n'
+                   'BASH_ENV=/untrusted\nPYTHONPATH=/untrusted\n')
+        self.assertTrue(initialize_binding_key(self.key))
+
+    def write(self, text):
+        self.source.write_bytes(text.encode('utf-8') if isinstance(text, str) else text)
+        self.source.chmod(0o600)
+
+    def resolve(self, policy=None):
+        return resolve_migration_environment(policy or self.policy, key_path=self.key)
+
+    def assert_reason(self, reason, operation):
+        with self.assertRaises(MigrationEnvironmentError) as caught:
+            operation()
+        self.assertIs(caught.exception.reason, reason)
+        self.assertNotIn(self.canary, str(caught.exception))
+        return caught.exception
+
+    def test_policy_validation(self):
+        for data in ({}, {'file': 'relative', 'allow': ['NETBOX_DB_PASSWORD']},
+                     {'file': '/etc/../secret', 'allow': ['NETBOX_DB_PASSWORD']},
+                     {'file': str(self.source), 'allow': []},
+                     {'file': str(self.source), 'allow': ['NETBOX_DB_PASSWORD'] * 2},
+                     {'file': str(self.source), 'allow': ['NETBOX_CONFIGURATION']},
+                     {'file': str(self.source), 'allow': ['PATH']},
+                     {'file': str(self.source), 'allow': [[]]},
+                     {'file': str(self.source), 'allow': 'NETBOX_DB_PASSWORD'},
+                     {'file': str(self.source), 'allow': ['NETBOX_DB_PASSWORD'], 'value': 'x'}):
+            with self.subTest(case=type(data).__name__):
+                self.assert_reason(MigrationEnvironmentReason.INVALID_POLICY,
+                                   lambda: parse_policy(data, self.config))
+        with self.assertRaises(MigrationEnvironmentError):
+            MigrationEnvironmentPolicy(self.source, ('NETBOX_DB_PASSWORD',), Path('relative'))
+
+    def test_legacy_does_not_read_or_provision_anything(self):
+        with patch('netbox_ops.migration_environment._read_private', side_effect=AssertionError):
+            self.assertIsNone(resolve_migration_environment(None, key_path=self.key))
+
+    def test_literal_and_selection(self):
+        snapshot = self.resolve()
+        base = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+        original = dict(os.environ)
+        app = snapshot.application_environment(base)
+        self.assertEqual(set(app), set(base) | {'NETBOX_DB_PASSWORD'})
+        self.assertEqual(app['NETBOX_DB_PASSWORD'], self.canary)
+        self.assertEqual(dict(os.environ), original)
+        self.assertEqual(base, {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+        self.assertFalse(CREDENTIAL_NAMES.intersection(base))
+        self.assert_reason(MigrationEnvironmentReason.INVALID_BASE,
+                           lambda: snapshot.application_environment({'NETBOX_SECRET_KEY': 'x'}))
+
+    def test_actual_child_internal_external_hybrid(self):
+        base = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+        app = self.resolve().application_environment(base)
+        for script, env in (
+            ("import os; assert 'NETBOX_DB_PASSWORD' not in os.environ; "
+             "password='synthetic-internal'; assert password", base),
+            ("import os; assert os.environ['NETBOX_DB_PASSWORD'].startswith('synthetic-$LITERAL!-')", app),
+            ("import os; password=os.environ['NETBOX_DB_PASSWORD']; secret_key='synthetic-internal'; "
+             "assert password and secret_key and 'NETBOX_SECRET_KEY' not in os.environ", app),
+            ("import os; assert not {'NETBOX_DB_PASSWORD','NETBOX_SECRET_KEY','BASH_ENV',"
+             "'PYTHONPATH'} & os.environ.keys()", base),
+        ):
+            child = subprocess.run([sys.executable, '-I', '-c', script], env=env,
+                                   capture_output=True, timeout=5, check=False)
+            self.assertEqual(child.returncode, 0)
+            self.assertEqual(child.stdout + child.stderr, b'')
+
+    def test_snapshot_redacted_and_not_serializable(self):
+        snapshot = self.resolve()
+        self.assertNotIn(self.canary, repr(snapshot))
+        self.assertNotIn(snapshot.revision.hex(), repr(snapshot))
+        with self.assertRaises(TypeError):
+            pickle.dumps(snapshot)
+        with self.assertRaises(AttributeError):
+            snapshot._revision = b'changed'
+        with self.assertRaises(AttributeError):
+            del snapshot._values
+
+    def test_revision_stable_and_selected_value_rotation(self):
+        before = self.resolve()
+        self.assertTrue(before.matches_revision(self.resolve().revision))
+        self.write(f"NETBOX_DB_PASSWORD='{self.canary}'\nNETBOX_SECRET_KEY=synthetic-new\n")
+        self.assertTrue(before.matches_revision(self.resolve().revision))
+        self.write('NETBOX_DB_PASSWORD=synthetic-rotated\n')
+        self.assertFalse(before.matches_revision(self.resolve().revision))
+        self.assertFalse(before.matches_revision(None))
+
+    def test_revision_binds_origin_source_names_and_key(self):
+        before = self.resolve()
+        alternate = self.directory / 'other.env'
+        alternate.write_bytes(self.source.read_bytes())
+        alternate.chmod(0o600)
+        for policy in (
+            MigrationEnvironmentPolicy(alternate, self.policy.names, self.config),
+            MigrationEnvironmentPolicy(self.source, self.policy.names, self.directory / 'alternate.json'),
+            MigrationEnvironmentPolicy(self.source, ('NETBOX_SECRET_KEY', 'NETBOX_DB_PASSWORD'), self.config),
+        ):
+            self.assertFalse(before.matches_revision(self.resolve(policy).revision))
+        self.key.write_bytes(secrets.token_bytes(32))
+        self.assertFalse(before.matches_revision(self.resolve().revision))
+
+    def test_missing_and_empty_required_name(self):
+        for text in ('OTHER=synthetic\n', 'NETBOX_DB_PASSWORD=\n', "NETBOX_DB_PASSWORD=''\n"):
+            self.write(text)
+            error = self.assert_reason(MigrationEnvironmentReason.REQUIRED_VARIABLE, self.resolve)
+            self.assertEqual(error.variable, 'NETBOX_DB_PASSWORD')
+
+    def test_reject_unsupported_source_syntax(self):
+        for text in (
+            b'\xff', b'NETBOX_DB_PASSWORD=x\x00', 'NETBOX_DB_PASSWORD=x\r\n',
+            'NETBOX_DB_PASSWORD=x y\n', 'NETBOX_DB_PASSWORD="unclosed\n',
+            'NETBOX_DB_PASSWORD="x"trailing\n', 'NETBOX_DB_PASSWORD="x\\y"\n',
+            'NETBOX_DB_PASSWORD=x\\\ny\n', ' NETBOX_DB_PASSWORD=x\n',
+            'NETBOX_DB_PASSWORD=x\nNETBOX_DB_PASSWORD=y\n',
+            'NETBOX_DB_PASSWORD=x\nOTHER=a\nOTHER=b\n',
+            'NETBOX_DB_PASSWORD=' + 'x' * (MAX_VALUE_BYTES + 1),
+            'NETBOX_DB_PASSWORD=x\n' + ''.join(f'OTHER_{i}=x\n' for i in range(MAX_DECLARATIONS)),
+        ):
+            self.write(text)
+            self.assert_reason(MigrationEnvironmentReason.SOURCE_SYNTAX, self.resolve)
+
+    def test_supported_literal_quotes_comments_and_empty_unlisted(self):
+        self.write("# comment\n; comment\n\nNETBOX_DB_PASSWORD=\"literal space '$!\"\nOTHER=\n")
+        self.assertEqual(self.resolve().application_environment({})['NETBOX_DB_PASSWORD'],
+                         "literal space '$!")
+
+    def test_reject_large_source(self):
+        self.write(b'x' * (MAX_SOURCE_BYTES + 1))
+        self.assert_reason(MigrationEnvironmentReason.SOURCE_UNSAFE, self.resolve)
+
+    def test_source_missing_mode_owner_symlink_and_fifo(self):
+        self.source.unlink()
+        self.assert_reason(MigrationEnvironmentReason.SOURCE_MISSING, self.resolve)
+        self.write('NETBOX_DB_PASSWORD=synthetic\n')
+        self.source.chmod(0o644)
+        self.assert_reason(MigrationEnvironmentReason.SOURCE_UNSAFE, self.resolve)
+        self.source.chmod(0o600)
+        os.chown(self.source, 65534, 65534)
+        self.assert_reason(MigrationEnvironmentReason.SOURCE_UNSAFE, self.resolve)
+        os.chown(self.source, 0, 0)
+        link = self.directory / 'link.env'
+        link.symlink_to(self.source)
+        policy = MigrationEnvironmentPolicy(link, self.policy.names, self.config)
+        self.assert_reason(MigrationEnvironmentReason.SOURCE_UNSAFE, lambda: self.resolve(policy))
+        self.source.unlink()
+        os.mkfifo(self.source, 0o600)
+        self.assert_reason(MigrationEnvironmentReason.SOURCE_UNSAFE, self.resolve)
+
+    def test_directory_symlink_and_writable_parent(self):
+        nested = self.directory / 'nested'
+        nested.mkdir(mode=0o700)
+        source = nested / 'source'
+        source.write_bytes(self.source.read_bytes())
+        source.chmod(0o600)
+        link = self.directory / 'alias'
+        link.symlink_to(nested, target_is_directory=True)
+        policy = MigrationEnvironmentPolicy(link / 'source', self.policy.names, self.config)
+        self.assert_reason(MigrationEnvironmentReason.SOURCE_UNSAFE, lambda: self.resolve(policy))
+        nested.chmod(0o770)
+        policy = MigrationEnvironmentPolicy(source, self.policy.names, self.config)
+        self.assert_reason(MigrationEnvironmentReason.SOURCE_UNSAFE, lambda: self.resolve(policy))
+
+    def test_read_only_and_key_idempotence(self):
+        before = [(path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_mode)
+                  for path in (self.source, self.key)]
+        self.resolve()
+        self.assertFalse(initialize_binding_key(self.key))
+        self.assertEqual(before, [(path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_mode)
+                                  for path in (self.source, self.key)])
+        self.assertEqual(self.key.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(self.key.read_bytes()), 32)
+        self.assertFalse(list(self.directory.glob('.migration-environment-key-*')))
+
+    def test_missing_or_invalid_key_never_replaced_by_resolution(self):
+        self.key.unlink()
+        self.assert_reason(MigrationEnvironmentReason.KEY_MISSING, self.resolve)
+        self.assertFalse(self.key.exists())
+        self.key.write_bytes(b'bad')
+        self.key.chmod(0o600)
+        self.assert_reason(MigrationEnvironmentReason.KEY_UNSAFE, self.resolve)
+        self.assert_reason(MigrationEnvironmentReason.KEY_UNSAFE, lambda: initialize_binding_key(self.key))
+        self.assertEqual(self.key.read_bytes(), b'bad')
+        self.key.write_bytes(secrets.token_bytes(32))
+        self.key.chmod(0o644)
+        self.assert_reason(MigrationEnvironmentReason.KEY_UNSAFE, self.resolve)
+
+    def test_key_init_requires_root(self):
+        with patch('netbox_ops.migration_environment.os.geteuid', return_value=1001):
+            self.assert_reason(MigrationEnvironmentReason.KEY_ROOT_REQUIRED,
+                               lambda: initialize_binding_key(self.key))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,310 @@
+"""Opt-in migration credential primitives; no service or upgrade actions.
+
+Only explicitly approved names from a trusted root-managed source may be
+overlaid on a clean application subprocess environment. This module does
+not read the caller environment, execute configuration, or provision keys
+during resolution. Runtime integration must bind the revision to approval.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import stat
+from contextlib import contextmanager
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from types import MappingProxyType
+from typing import Mapping
+
+CREDENTIAL_NAMES = frozenset({
+    'NETBOX_DB_PASSWORD', 'NETBOX_SECRET_KEY', 'NETBOX_REDIS_PASSWORD',
+})
+BINDING_KEY_PATH = Path('/var/lib/netbox-ops/migration-environment.key')
+MAX_SOURCE_BYTES = 65536
+MAX_DECLARATIONS = 128
+MAX_VALUE_BYTES = 8192
+_KEY_BYTES = 32
+_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,127}')
+
+
+class MigrationEnvironmentReason(str, Enum):
+    INVALID_POLICY = 'invalid migration environment policy'
+    SOURCE_MISSING = 'migration environment source missing'
+    SOURCE_UNSAFE = 'migration environment source unsafe or unavailable'
+    SOURCE_SYNTAX = 'unsupported migration environment source syntax'
+    REQUIRED_VARIABLE = 'required migration environment variable missing or empty'
+    KEY_MISSING = 'migration environment binding key missing'
+    KEY_UNSAFE = 'migration environment binding key unsafe or unavailable'
+    KEY_ROOT_REQUIRED = 'root required to initialize migration environment binding key'
+    INVALID_BASE = 'application base environment contains credential variables'
+
+
+class MigrationEnvironmentError(Exception):
+    """Fixed diagnostic only; never attach source text, values or raw errors."""
+
+    def __init__(self, reason: MigrationEnvironmentReason, variable: str | None = None):
+        self.reason = reason
+        self.variable = variable if (
+            reason is MigrationEnvironmentReason.REQUIRED_VARIABLE
+            and variable in CREDENTIAL_NAMES
+        ) else None
+        super().__init__(reason.value + (': ' + self.variable if self.variable else ''))
+
+
+def _absolute_path(path: Path) -> bool:
+    return (isinstance(path, Path) and path.anchor == '/'
+            and path != Path('/') and '..' not in path.parts
+            and all(part.isprintable() for part in path.parts))
+
+
+@dataclass(frozen=True)
+class MigrationEnvironmentPolicy:
+    """Nonsecret policy only; the config loader must establish origin trust."""
+
+    source: Path
+    names: tuple[str, ...]
+    config_origin: Path
+
+    def __post_init__(self):
+        if (not _absolute_path(self.source) or not _absolute_path(self.config_origin)
+                or not isinstance(self.names, tuple) or not self.names
+                or any(not isinstance(name, str) or name not in CREDENTIAL_NAMES
+                       for name in self.names)
+                or len(set(self.names)) != len(self.names)):
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_POLICY)
+        object.__setattr__(self, 'names', tuple(sorted(self.names)))
+
+
+def parse_policy(data: object, config_origin: Path) -> MigrationEnvironmentPolicy:
+    """Parse only the optional migration_environment object, not secret values."""
+    if (not isinstance(data, dict) or set(data) != {'file', 'allow'}
+            or not isinstance(data['file'], str) or not isinstance(data['allow'], list)):
+        raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_POLICY)
+    return MigrationEnvironmentPolicy(Path(data['file']), tuple(data['allow']), config_origin)
+
+
+class _UnsafePath(Exception):
+    pass
+
+
+def _check_directory(info: os.stat_result) -> None:
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise _UnsafePath
+
+
+@contextmanager
+def _trusted_parent(path: Path):
+    """Walk trusted directories using descriptors; never follow symlinks."""
+    if not _absolute_path(path):
+        raise _UnsafePath
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open('/', flags)
+    try:
+        _check_directory(os.fstat(fd))
+        for part in path.parts[1:-1]:
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+            _check_directory(os.fstat(fd))
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _check_private_file(info: os.stat_result, limit: int) -> None:
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)
+            or not 0 <= info.st_size <= limit):
+        raise _UnsafePath
+
+
+def _file_revision(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
+
+
+def _read_private_at(directory_fd: int, name: str, limit: int) -> bytes:
+    # Reject known special files before opening, then verify the opened object.
+    # Trusted ancestors exclude unprivileged replacement; an administrator
+    # changing files concurrently can still cause a safe refusal.
+    initial = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    _check_private_file(initial, limit)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    fd = os.open(name, flags, dir_fd=directory_fd)
+    try:
+        before = os.fstat(fd)
+        _check_private_file(before, limit)
+        if _file_revision(before) != _file_revision(initial):
+            raise _UnsafePath
+        raw = bytearray()
+        while len(raw) <= limit:
+            chunk = os.read(fd, min(8192, limit + 1 - len(raw)))
+            if not chunk:
+                break
+            raw.extend(chunk)
+        after = os.fstat(fd)
+        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if (len(raw) != before.st_size or len(raw) > limit
+                or _file_revision(before) != _file_revision(after)
+                or _file_revision(before) != _file_revision(current)):
+            raise _UnsafePath
+        return bytes(raw)
+    finally:
+        os.close(fd)
+
+
+def _read_private(path: Path, limit: int, *, missing: MigrationEnvironmentReason,
+                  unsafe: MigrationEnvironmentReason) -> bytes:
+    try:
+        with _trusted_parent(path) as fd:
+            return _read_private_at(fd, path.name, limit)
+    except FileNotFoundError:
+        raise MigrationEnvironmentError(missing) from None
+    except (OSError, _UnsafePath):
+        raise MigrationEnvironmentError(unsafe) from None
+
+
+def _parse_values(raw: bytes, names: tuple[str, ...]) -> dict[str, str]:
+    """Restricted literal EnvironmentFile subset, not shell or full systemd syntax."""
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeError:
+        raise MigrationEnvironmentError(MigrationEnvironmentReason.SOURCE_SYNTAX) from None
+    seen = set()
+    selected = {}
+    for line in text.split('\n'):
+        if any(not char.isprintable() for char in line):
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.SOURCE_SYNTAX)
+        if not line.strip() or line.lstrip().startswith(('#', ';')):
+            continue
+        name, sep, value = line.partition('=')
+        if (not sep or not _NAME.fullmatch(name) or name in seen
+                or len(seen) >= MAX_DECLARATIONS):
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.SOURCE_SYNTAX)
+        seen.add(name)
+        if value.startswith(("'", '"')):
+            quote = value[0]
+            if len(value) < 2 or not value.endswith(quote) or quote in value[1:-1] or '\\' in value:
+                raise MigrationEnvironmentError(MigrationEnvironmentReason.SOURCE_SYNTAX)
+            value = value[1:-1]
+        elif any(char.isspace() or char in "'\"\\" for char in value):
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.SOURCE_SYNTAX)
+        if len(value.encode('utf-8')) > MAX_VALUE_BYTES:
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.SOURCE_SYNTAX)
+        if name in names:
+            selected[name] = value
+    for name in names:
+        if not selected.get(name):
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.REQUIRED_VARIABLE, name)
+    return selected
+
+
+def _validate_key(raw: bytes) -> bytes:
+    if len(raw) != _KEY_BYTES:
+        raise MigrationEnvironmentError(MigrationEnvironmentReason.KEY_UNSAFE)
+    return raw
+
+
+def _read_key(path: Path) -> bytes:
+    return _validate_key(_read_private(path, _KEY_BYTES,
+                                      missing=MigrationEnvironmentReason.KEY_MISSING,
+                                      unsafe=MigrationEnvironmentReason.KEY_UNSAFE))
+
+
+def initialize_binding_key(path: Path = BINDING_KEY_PATH) -> bool:
+    """Explicit administrative setup only; return False for a valid existing key.
+
+    Publish a fully written private file with no-clobber link creation. A
+    malformed existing key is refused, never overwritten or repaired.
+    """
+    if os.geteuid() != 0:
+        raise MigrationEnvironmentError(MigrationEnvironmentReason.KEY_ROOT_REQUIRED)
+    try:
+        with _trusted_parent(path) as directory_fd:
+            try:
+                _validate_key(_read_private_at(directory_fd, path.name, _KEY_BYTES))
+                return False
+            except FileNotFoundError:
+                pass
+            temporary = '.migration-environment-key-' + secrets.token_hex(16)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+            fd = os.open(temporary, flags, 0o600, dir_fd=directory_fd)
+            try:
+                with os.fdopen(fd, 'wb') as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(secrets.token_bytes(_KEY_BYTES))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                try:
+                    os.link(temporary, path.name, src_dir_fd=directory_fd,
+                            dst_dir_fd=directory_fd, follow_symlinks=False)
+                except FileExistsError:
+                    _validate_key(_read_private_at(directory_fd, path.name, _KEY_BYTES))
+                    return False
+                return True
+            finally:
+                os.unlink(temporary, dir_fd=directory_fd)
+                os.fsync(directory_fd)
+    except (OSError, _UnsafePath):
+        raise MigrationEnvironmentError(MigrationEnvironmentReason.KEY_UNSAFE) from None
+
+
+class MigrationEnvironmentSnapshot:
+    """Short-lived immutable container; do not store on a plan or UI model."""
+
+    __slots__ = ('_values', '_revision')
+
+    def __init__(self, values: Mapping[str, str], revision: bytes):
+        object.__setattr__(self, '_values', MappingProxyType(dict(values)))
+        object.__setattr__(self, '_revision', revision)
+
+    def __setattr__(self, name, value):
+        raise AttributeError('migration environment snapshot is immutable')
+
+    def __delattr__(self, name):
+        raise AttributeError('migration environment snapshot is immutable')
+
+    def __repr__(self):
+        return '<MigrationEnvironmentSnapshot redacted>'
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError('migration environment snapshot cannot be serialized')
+
+    @property
+    def revision(self) -> bytes:
+        """Opaque approval input; never render or persist as a standalone tag."""
+        return self._revision
+
+    def matches_revision(self, revision: bytes) -> bool:
+        return isinstance(revision, bytes) and hmac.compare_digest(self._revision, revision)
+
+    def application_environment(self, clean: Mapping[str, str]) -> dict[str, str]:
+        """Accept only a clean environment built by the caller, not os.environ."""
+        if CREDENTIAL_NAMES.intersection(clean):
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_BASE)
+        return dict(clean) | self._values
+
+
+def resolve_migration_environment(
+    policy: MigrationEnvironmentPolicy | None, *, key_path: Path = BINDING_KEY_PATH,
+) -> MigrationEnvironmentSnapshot | None:
+    """Read without writes; legacy policy requires neither source nor key."""
+    if policy is None:
+        return None
+    raw = _read_private(policy.source, MAX_SOURCE_BYTES,
+                        missing=MigrationEnvironmentReason.SOURCE_MISSING,
+                        unsafe=MigrationEnvironmentReason.SOURCE_UNSAFE)
+    values = _parse_values(raw, policy.names)
+    key = _read_key(key_path)
+    payload = json.dumps(
+        ['netbox-ops-migration-environment-v1', str(policy.config_origin),
+         str(policy.source), sorted(values.items())],
+        ensure_ascii=False, separators=(',', ':'),
+    ).encode('utf-8')
+    revision = hmac.digest(key, payload, hashlib.sha256)
+    return MigrationEnvironmentSnapshot(values, revision)
