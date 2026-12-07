@@ -284,6 +284,46 @@ class CompatibilityTests(unittest.TestCase):
         self.assertNotIn('NETBOX_DB_PASSWORD', kwargs['env'])
         self.assertNotIn('NETBOX_SECRET_KEY', kwargs['env'])
 
+    def test_opt_in_resolver_uses_verified_interpreter_and_minimal_environment(self):
+        interpreter = Path('/opt/netbox/venv/bin/python')
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append((command, kwargs))
+            Path(command[command.index('--report') + 1]).write_text(json.dumps({'install': [
+                {'metadata': {'name': 'Django', 'version': '5.2'}}]}))
+            return subprocess.CompletedProcess(command, 0, '', '')
+
+        with patch.dict(os.environ, {'PATH': '/untrusted', 'NETBOX_DB_PASSWORD': 'canary',
+                                    'HTTPS_PROXY': 'https://untrusted.invalid',
+                                    'LD_PRELOAD': '/untrusted.so', 'PIP_CONFIG_FILE': '/untrusted'}), patch(
+                'netbox_ops.plugin_compatibility.trusted_discovery_executable',
+                return_value=str(interpreter)) as trusted:
+            result = isolated_dependency_preflight([], ['Django==5.2'], '3.12',
+                                                  runner=run, interpreter=interpreter, isolated=True)
+        self.assertEqual(result.status, 'passed')
+        trusted.assert_called_once_with(str(interpreter))
+        command, kwargs = calls[0]
+        self.assertEqual(command[0], str(interpreter))
+        self.assertEqual(set(kwargs['env']), {
+            'PATH', 'HOME', 'LANG', 'PIP_CONFIG_FILE', 'PIP_NO_CACHE_DIR',
+            'PIP_NO_INPUT', 'PYTHONNOUSERSITE',
+        })
+        self.assertEqual(kwargs['env']['PATH'], '/usr/sbin:/usr/bin:/sbin:/bin')
+        self.assertEqual(kwargs['env']['PIP_CONFIG_FILE'], os.devnull)
+        self.assertNotIn('canary', repr(calls))
+
+    def test_opt_in_resolver_never_falls_back_to_unverified_python(self):
+        def run(*args, **kwargs):
+            self.fail('Unverified interpreter reached subprocess')
+
+        for interpreter in (None, Path('relative/python'), Path('/missing/netbox/python')):
+            with self.subTest(interpreter=interpreter):
+                result = isolated_dependency_preflight([], ['Django==5.2'], '3.12',
+                                                      runner=run, interpreter=interpreter, isolated=True)
+                self.assertEqual(result.status, 'unknown')
+                self.assertFalse(result.checked_core)
+
     def test_core_only_report_exposes_safe_versions(self):
         def run(command, **kwargs):
             Path(command[command.index('--report') + 1]).write_text(json.dumps({'install': [

@@ -17,7 +17,10 @@ from pathlib import Path
 from typing import Callable
 
 from .config import Configuration
-from .migration_environment import clean_tool_environment, run_isolated_discovery
+from .migration_environment import (
+    clean_tool_environment, isolated_dependency_environment, run_isolated_discovery,
+    trusted_discovery_executable,
+)
 from .plugin_compatibility import (
     DependencyPreflight, PYPI_INDEX, isolated_dependency_preflight, review_plugin_upgrade,
 )
@@ -151,9 +154,12 @@ with tempfile.TemporaryDirectory(prefix='nbo-ldap-') as temp:
 """
 
 
-def _stop_ldap_builder(unit: str, *, cleanup: Callable = subprocess.run) -> None:
+def _stop_ldap_builder(unit: str, *, cleanup: Callable = subprocess.run,
+                       isolated: bool = False) -> None:
     """The transient systemd unit is outside the caller's process group."""
     try:
+        if isolated:
+            cleanup = partial(run_isolated_discovery, runner=cleanup)
         stopped = cleanup(['systemctl', 'stop', unit], timeout=25, check=False,
                           capture_output=True, text=True, env=clean_tool_environment())
         if stopped.returncode:
@@ -168,13 +174,21 @@ def _stop_ldap_builder(unit: str, *, cleanup: Callable = subprocess.run) -> None
 
 
 def _build_ldap_wheel(pin: str, live: GitNetBoxInstallation, directory: Path, *,
-                      runner: Callable = run_managed) -> Path:
+                      runner: Callable = run_managed, isolated: bool = False) -> Path:
     match = re.fullmatch(r'python-ldap==([0-9]+(?:\.[0-9]+){0,4}(?:\.post[0-9]+)?)', pin)
     if match is None:
         raise UpgradeExecutionError('LDAP wheel build requires an exact verified python-ldap version')
+    executable = str(live.python)
+    launcher = 'systemd-run'
+    if isolated:
+        try:
+            executable = trusted_discovery_executable(executable)
+            launcher = trusted_discovery_executable(launcher)
+        except OSError:
+            raise UpgradeExecutionError('Cannot verify isolated LDAP wheel executables') from None
     unit = 'netbox-ops-ldap-' + secrets.token_hex(8) + '.service'
     command = [
-        'systemd-run', '--quiet', '--wait', '--pipe', '--collect', '--unit=' + unit,
+        launcher, '--quiet', '--wait', '--pipe', '--collect', '--unit=' + unit,
         '--property=DynamicUser=yes', '--property=NoNewPrivileges=yes',
         '--property=ProtectSystem=strict', '--property=ProtectHome=yes',
         '--property=PrivateTmp=yes', '--property=PrivateDevices=yes',
@@ -184,14 +198,19 @@ def _build_ldap_wheel(pin: str, live: GitNetBoxInstallation, directory: Path, *,
         '--property=InaccessiblePaths=-/opt/netbox/netbox -/var/lib/netbox-ops -/etc/netbox-ops',
         '/usr/bin/env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=/tmp',
         'LANG=C.UTF-8', 'PIP_CONFIG_FILE=/dev/null', 'PIP_NO_CACHE_DIR=1',
-        str(live.python), '-I', '-c', _LDAP_WHEEL_BUILD, pin, PYPI_INDEX,
+        executable, '-I', '-c', _LDAP_WHEEL_BUILD, pin, PYPI_INDEX,
     ]
+    env = isolated_dependency_environment() if isolated else upgrade_environment(live.python)
+    if isolated:
+        # The transient service has a separate env -i boundary as before.
+        # Also restrict helper lookup inside that boundary to system tools.
+        command[command.index('PATH=/usr/local/bin:/usr/bin:/bin')] = 'PATH=/usr/bin:/bin'
     try:
         result = run_checked('wheel.ldap', command, runner=runner, timeout=330,
-                             env=upgrade_environment(live.python),
+                             env=env,
                              stdin=subprocess.DEVNULL, capture_output=True)
     except BaseException:
-        _stop_ldap_builder(unit)
+        _stop_ldap_builder(unit, **({'isolated': True} if isolated else {}))
         raise
     name, separator, raw = result.stdout.partition(b'\n')
     try:
@@ -209,7 +228,8 @@ def _build_ldap_wheel(pin: str, live: GitNetBoxInstallation, directory: Path, *,
 
 
 def download_stage_wheels(pins: PluginUpgrade, live: GitNetBoxInstallation,
-                          directory: Path, *, runner: Callable = run_managed) -> None:
+                          directory: Path, *, runner: Callable = run_managed,
+                          isolated: bool = False) -> None:
     """Prepare one wheel set for core, plugins and the upstream pip bootstrap.
 
     Resolve together before downtime; the official script installs core and
@@ -218,8 +238,14 @@ def download_stage_wheels(pins: PluginUpgrade, live: GitNetBoxInstallation,
     A known python-ldap version is built separately in an unprivileged unit;
     no arbitrary additional source distributions are allowed.
     """
+    executable = str(live.python)
+    if isolated:
+        try:
+            executable = trusted_discovery_executable(executable)
+        except OSError:
+            raise UpgradeExecutionError('Cannot verify isolated wheel interpreter') from None
     directory.mkdir(mode=0o700)
-    env = upgrade_environment(live.python)
+    env = isolated_dependency_environment() if isolated else upgrade_environment(live.python)
     env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_CACHE_DIR='1')
     # Only the exact upstream core pin may authorize building psycopg-c.
     # Plugin requirements alone cannot enable source builds.
@@ -231,10 +257,11 @@ def download_stage_wheels(pins: PluginUpgrade, live: GitNetBoxInstallation,
     source_options = ['--no-binary=psycopg-c'] if build_psycopg else []
     ldap_options = []
     if pins.ldap_source_pin:
-        _build_ldap_wheel(pins.ldap_source_pin, live, directory, runner=runner)
+        _build_ldap_wheel(pins.ldap_source_pin, live, directory, runner=runner,
+                          **({'isolated': True} if isolated else {}))
         ldap_options = ['--find-links', str(directory), pins.ldap_source_pin]
     command = [
-        str(live.python), '-I', '-m', 'pip', '--isolated', 'wheel',
+        executable, '-I', '-m', 'pip', '--isolated', 'wheel',
         '--only-binary=:all:', *source_options, '--no-input', '--disable-pip-version-check',
         '--no-cache-dir', '--index-url', PYPI_INDEX, '--wheel-dir', str(directory),
         '--timeout', '20', '--retries', '2',

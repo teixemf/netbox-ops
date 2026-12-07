@@ -26,7 +26,9 @@ from typing import Callable, Sequence
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-from .migration_environment import CREDENTIAL_NAMES
+from .migration_environment import (
+    CREDENTIAL_NAMES, isolated_dependency_environment, trusted_discovery_executable,
+)
 from .upgrade_messages import UpgradeMessage
 from .plugin_inventory import normalize_name
 from .upgrade_discovery import reviewed_python_range
@@ -669,7 +671,8 @@ def isolated_dependency_preflight(plugin_pins: Sequence[str], core_pins: Sequenc
                                   python_version: str, *, runner: Callable = run_managed,
                                   interpreter: Path | None = None,
                                   wheelhouse: Path | None = None,
-                                  allow_unpinned: bool = False) -> DependencyPreflight:
+                                  allow_unpinned: bool = False,
+                                  isolated: bool = False) -> DependencyPreflight:
     """Use pip's dry-run wheel-only resolver; no installation or builds.
 
     A caller must supply vetted target NetBox core pins and every plugin pin
@@ -687,10 +690,20 @@ def isolated_dependency_preflight(plugin_pins: Sequence[str], core_pins: Sequenc
     if match is None:
         raise CompatibilityError('Resolver requires a numeric target Python version')
     executable = str(interpreter or sys.executable)
-    env = {name: value for name, value in os.environ.items()
-           if not name.startswith(('PIP_', 'PYTHON'))
-           and name not in CREDENTIAL_NAMES and name != 'VIRTUAL_ENV'}
-    env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_CACHE_DIR='1', PYTHONNOUSERSITE='1')
+    if isolated:
+        try:
+            if interpreter is None:
+                raise OSError
+            executable = trusted_discovery_executable(executable)
+        except OSError:
+            return DependencyPreflight('unknown', UpgradeMessage(
+                'Isolated resolver unavailable or timed out', 'resolver_unavailable'))
+        env = isolated_dependency_environment()
+    else:
+        env = {name: value for name, value in os.environ.items()
+               if not name.startswith(('PIP_', 'PYTHON'))
+               and name not in CREDENTIAL_NAMES and name != 'VIRTUAL_ENV'}
+        env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_CACHE_DIR='1', PYTHONNOUSERSITE='1')
     with tempfile.TemporaryDirectory(prefix='netbox-ops-resolver-') as temp:
         report = Path(temp) / 'report.json'
         index = ['--no-index', '--find-links', str(wheelhouse)] if wheelhouse is not None else ['--index-url', PYPI_INDEX]

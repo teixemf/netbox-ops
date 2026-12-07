@@ -268,6 +268,7 @@ def trusted_discovery_executable(command: str) -> str:
     fixed = {
         'git': '/usr/bin/git', 'systemctl': '/usr/bin/systemctl',
         'journalctl': '/usr/bin/journalctl', 'pg_lsclusters': '/usr/bin/pg_lsclusters',
+        'systemd-run': '/usr/bin/systemd-run',
     }
     try:
         path = Path(fixed.get(command, command))
@@ -296,6 +297,15 @@ def run_isolated_discovery(command, *, runner, **kwargs):
                            GIT_NO_REPLACE_OBJECTS='1', GIT_ALLOW_PROTOCOL='https')
     kwargs.pop('env', None)
     return runner([executable, *command[1:]], env=environment, **kwargs)
+
+
+def isolated_dependency_environment() -> dict[str, str]:
+    """Minimal environment for pip and its compiler/tool subprocesses."""
+    return {
+        **clean_tool_environment(), 'PATH': '/usr/sbin:/usr/bin:/sbin:/bin',
+        'PIP_CONFIG_FILE': os.devnull, 'PIP_NO_CACHE_DIR': '1',
+        'PIP_NO_INPUT': '1', 'PYTHONNOUSERSITE': '1',
+    }
 
 
 def clean_upgrade_environment(base_python: Path) -> dict[str, str]:

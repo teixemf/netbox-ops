@@ -28,6 +28,11 @@ from .upgrade_runtime import (
 from .upgrade_stage import resolve_base_python
 
 
+# Keep the plan and execution gates independent. Only disposable tests may
+# patch these module-private constants in process, never through CLI/config/env.
+_MIGRATION_PLAN_EXECUTION_ENABLED = False
+
+
 def target_requirements(pinned: PinnedStage, scratch: Path, *, git: Callable = _run_git) -> bytes:
     """Fetch a shallow official tag into private scratch, not the active repo."""
     scratch.mkdir(mode=0o700)
@@ -41,7 +46,8 @@ def target_requirements(pinned: PinnedStage, scratch: Path, *, git: Callable = _
     return git(scratch, ['show', pinned.commit + ':requirements.txt']).encode('utf-8')
 
 
-def _review_resolution(pins: PluginUpgrade, live, scratch: Path, resolver, download) -> DependencyPreflight:
+def _review_resolution(pins: PluginUpgrade, live, scratch: Path, resolver, download, *,
+                       isolated: bool = False) -> DependencyPreflight:
     """Prefer installed bare local versions; retry the actual declaration if necessary."""
     preferred = {pin.split('==', 1)[0]: pin for pin in pins.preferred_local}
     candidates = []
@@ -50,12 +56,14 @@ def _review_resolution(pins: PluginUpgrade, live, scratch: Path, resolver, downl
     candidates.append(pins)
     for attempt, candidate in enumerate(candidates):
         options = {'allow_unpinned': True} if any('==' not in pin for pin in candidate.local_pins) else {}
+        isolation = {'isolated': True} if isolated else {}
+        options.update(isolation)
         result = resolver(candidate.local_pins, candidate.core_pins, live.python_version,
                           interpreter=live.python, **options)
         if result.status == 'unknown':
             wheelhouse = scratch / f'wheels-{attempt}'
             try:
-                download(candidate, live, wheelhouse)
+                download(candidate, live, wheelhouse, **isolation)
             except CommandFailure as exc:
                 if exc.command_id == 'wheel.ldap':
                     result = DependencyPreflight('unknown', exc.safe_message())
@@ -114,8 +122,9 @@ def _review_opt_in_environment(plan: UpgradePlan, cfg: Configuration, *, resolve
                 if current is None or not snapshot.matches_revision(current.revision):
                     binding = None
                     raise MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED)
-            blockers.append(UpgradeMessage(
-                'Migration environment execution is not yet enabled', 'migration_execution_pending'))
+            if not _MIGRATION_PLAN_EXECUTION_ENABLED:
+                blockers.append(UpgradeMessage(
+                    'Migration environment execution is not yet enabled', 'migration_execution_pending'))
         except MigrationEnvironmentError as exc:
             binding = None
             details = []
@@ -239,7 +248,9 @@ def _review_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
                     continue
                 scratch = Path(temp) / f'resolver-{index}'
                 scratch.mkdir(mode=0o700)
-                result = _review_resolution(pins, live, scratch, resolver, download)
+                result = _review_resolution(
+                    pins, live, scratch, resolver, download,
+                    isolated=cfg is not None and cfg.migration_environment is not None)
                 if result.status == 'blocked':
                     blockers.append(diagnostic_prefix(prefix, UpgradeMessage('Python dependency resolution confirmed a conflict', 'preflight_conflict')))
                 elif result.status != 'passed' or not result.checked_core:

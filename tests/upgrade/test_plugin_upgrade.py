@@ -250,6 +250,22 @@ class PluginUpgradeTests(_PluginFixture):
         self.assertEqual(resolver.call_args.args[:2], (prepared.local_pins, prepared.core_pins))
         self.assertEqual(resolver.call_args.kwargs['interpreter'], self.installation.python)
 
+    def test_bound_preflight_isolates_wheel_download_and_resolver(self):
+        (self.root / 'requirements.txt').write_bytes(CORE)
+        (self.root / 'local_requirements.txt').write_bytes(LOCAL)
+        plan = replace(self.plan, migration_environment_binding=MigrationEnvironmentBinding(bytes(32)))
+        resolver = Mock(return_value=DependencyPreflight('passed', 'resolved', True))
+        download = Mock()
+        wheelhouse = self.root / 'wheels'
+        prepared = preflight_plugin_upgrade(
+            plan, self.approval, resolver=resolver, download=download, wheelhouse=wheelhouse)
+        self.assertEqual(prepared.wheelhouse, wheelhouse)
+        self.assertEqual(download.call_args.args[1:], (self.installation, wheelhouse))
+        self.assertEqual(download.call_args.kwargs, {'isolated': True})
+        self.assertEqual(resolver.call_args.kwargs, {
+            'interpreter': self.installation.python, 'wheelhouse': wheelhouse, 'isolated': True,
+        })
+
     @unittest.skipUnless(os.geteuid() == 0, 'Root ownership required for atomic pin update')
     def test_atomic_write_and_stale_source(self):
         path = self.root / 'local_requirements.txt'

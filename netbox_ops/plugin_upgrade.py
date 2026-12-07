@@ -380,12 +380,14 @@ def preflight_plugin_upgrade(plan: UpgradePlan, approval: ExecutionApproval,
         raise UpgradeExecutionError('NetBox core requirements are missing')
     prepared = prepare_plugin_upgrade(plan, _read_config(root, 'local_requirements.txt'), core)
     prepared = bind_reviewed_dependencies(plan, 0, installation.commit, core, prepared)
+    isolation = {'isolated': True} if plan.migration_environment_binding is not None else {}
     if wheelhouse is not None:
         if download is None:
             raise UpgradeExecutionError('Plugin wheel preparation is unavailable')
-        download(prepared, installation, wheelhouse)
+        download(prepared, installation, wheelhouse, **isolation)
         prepared = replace(prepared, wheelhouse=wheelhouse)
     options = {'wheelhouse': wheelhouse} if wheelhouse is not None else {}
+    options.update(isolation)
     result = resolver(prepared.local_pins, prepared.core_pins,
                       installation.python_version, interpreter=installation.python, **options)
     verify_reviewed_resolution(plan, 0, result)

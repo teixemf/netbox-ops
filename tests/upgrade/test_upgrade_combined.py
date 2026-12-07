@@ -12,7 +12,8 @@ from unittest.mock import Mock, patch
 from netbox_ops.plugin_compatibility import DependencyPreflight, PluginCompatibility, PluginReview
 from netbox_ops.plugin_inventory import InstalledPackage, PluginInventory
 from netbox_ops.upgrade_combined import (
-    _build_ldap_wheel, download_stage_wheels, prepare_combined_stages, recheck_combined_stage, run_combined_stage,
+    _build_ldap_wheel, _stop_ldap_builder, download_stage_wheels, prepare_combined_stages,
+    recheck_combined_stage, run_combined_stage,
     probe_server_versions,
 )
 from netbox_ops.config import Configuration, DEFAULT_UNITS
@@ -203,6 +204,56 @@ class CombinedStageTests(unittest.TestCase):
                 _build_ldap_wheel('python-ldap==3.4.8', self.install, self.root, runner=runner)
         unit = next(arg.split('=', 1)[1] for arg in runner.call_args.args[0] if arg.startswith('--unit='))
         stop.assert_called_once_with(unit)
+
+    def test_opt_in_wheel_build_checks_executable_and_uses_minimal_environment(self):
+        pins = self.prepare()[1].pins
+        directory = self.root / 'isolated-wheel-download'
+
+        def fetch(command, **kwargs):
+            (directory / 'fixture.whl').touch()
+            return SimpleNamespace(returncode=0)
+
+        runner = Mock(side_effect=fetch)
+        with patch('netbox_ops.upgrade_combined.trusted_discovery_executable',
+                   return_value=str(self.install.python)) as trusted:
+            download_stage_wheels(pins, self.install, directory, runner=runner, isolated=True)
+        trusted.assert_called_once_with(str(self.install.python))
+        self.assertEqual(runner.call_args.args[0][0], str(self.install.python))
+        self.assertEqual(runner.call_args.kwargs['env']['PATH'], '/usr/sbin:/usr/bin:/sbin:/bin')
+        self.assertNotIn('NETBOX_DB_PASSWORD', runner.call_args.kwargs['env'])
+
+    def test_opt_in_ldap_launcher_and_failure_cleanup_are_isolated(self):
+        runner = Mock(return_value=SimpleNamespace(returncode=1))
+        with patch('netbox_ops.upgrade_combined.trusted_discovery_executable',
+                   side_effect=[str(self.install.python), '/usr/bin/systemd-run']), patch(
+                'netbox_ops.upgrade_combined._stop_ldap_builder') as stop:
+            with self.assertRaisesRegex(UpgradeExecutionError, 'Isolated python-ldap wheel build'):
+                _build_ldap_wheel('python-ldap==3.4.8', self.install, self.root,
+                                  runner=runner, isolated=True)
+        command = runner.call_args.args[0]
+        self.assertEqual(command[0], '/usr/bin/systemd-run')
+        self.assertIn('PATH=/usr/bin:/bin', command)
+        self.assertIn(str(self.install.python), command)
+        unit = next(arg.split('=', 1)[1] for arg in command if arg.startswith('--unit='))
+        stop.assert_called_once_with(unit, isolated=True)
+        cleanup = Mock(return_value=SimpleNamespace(returncode=0))
+        with patch('netbox_ops.migration_environment.trusted_discovery_executable',
+                   return_value='/usr/bin/systemctl'):
+            _stop_ldap_builder(unit, cleanup=cleanup, isolated=True)
+        self.assertEqual(cleanup.call_args.args[0], ['/usr/bin/systemctl', 'stop', unit])
+        self.assertEqual(cleanup.call_args.kwargs['env']['PATH'], '/usr/sbin:/usr/bin:/sbin:/bin')
+
+    def test_opt_in_wheel_build_refuses_untrusted_interpreter_before_writes(self):
+        pins = self.prepare()[1].pins
+        directory = self.root / 'rejected-wheel-download'
+        runner = Mock()
+        with patch('netbox_ops.upgrade_combined.trusted_discovery_executable',
+                   side_effect=OSError('synthetic-secret')):
+            with self.assertRaisesRegex(UpgradeExecutionError, 'Cannot verify isolated wheel interpreter') as error:
+                download_stage_wheels(pins, self.install, directory, runner=runner, isolated=True)
+        self.assertNotIn('synthetic-secret', str(error.exception))
+        self.assertFalse(directory.exists())
+        runner.assert_not_called()
 
     def test_psycopg_build_failure_has_safe_prerequisite_hint(self):
         pins = self.prepare()[1].pins

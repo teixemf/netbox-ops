@@ -330,6 +330,7 @@ class DependencyReviewTests(unittest.TestCase):
         self.assertIs(runtime.call_args.kwargs['snapshot'], snapshot)
         self.ltree.assert_not_called()  # runtime validation is required even below 4.7.
         self.resolver.assert_called_once()
+        self.assertTrue(self.resolver.call_args.kwargs['isolated'])
         self.assertEqual(result.dependency_reviews[0].resolution.status, 'passed')
         self.assertIn(('example-plugin', '2.0'), result.dependency_reviews[0].exact_pins)
         repeated, _, _ = self.opt_in_review(plan, snapshot)
@@ -349,6 +350,35 @@ class DependencyReviewTests(unittest.TestCase):
         self.assertNotIn(result.migration_environment_binding.fingerprint_input(), rendered)
         with self.assertRaises(TypeError):
             pickle.dumps(result)
+
+    def test_opt_in_wheel_fallback_and_retry_are_isolated(self):
+        plan = self.plugin_only()
+        passed = self.resolver.return_value
+        self.resolver.side_effect = [DependencyPreflight('unknown', 'network'), passed]
+        snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-secret'}, b'a' * 32)
+        result, _, _ = self.opt_in_review(plan, snapshot)
+        self.assertFalse(result.can_execute)
+        self.assertEqual(result.dependency_reviews[0].resolution.status, 'passed')
+        self.assertEqual(self.resolver.call_count, 2)
+        self.assertTrue(all(call.kwargs['isolated'] for call in self.resolver.call_args_list))
+        self.download.assert_called_once()
+        self.assertTrue(self.download.call_args.kwargs['isolated'])
+        self.assertEqual(self.download.call_args.args[2], self.resolver.call_args.kwargs['wheelhouse'])
+
+    def test_private_plan_gate_allows_only_verified_plugin_plan(self):
+        plan = self.plugin_only()
+        snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-secret'}, b'a' * 32)
+        with patch('netbox_ops.upgrade_preflight._MIGRATION_PLAN_EXECUTION_ENABLED', True):
+            verified, _, _ = self.opt_in_review(plan, snapshot)
+            self.assertTrue(verified.can_execute)
+            self.assertIsNotNone(verified.migration_environment_binding)
+            core, resolve, runtime = self.opt_in_review(self.build(), snapshot)
+            self.assertFalse(core.can_execute)
+            resolve.assert_not_called()
+            runtime.assert_not_called()
+        blocked, _, _ = self.opt_in_review(plan, snapshot)
+        self.assertFalse(blocked.can_execute)
+        self.assertIn('Migration environment execution is not yet enabled', blocked.blockers)
 
     def test_opt_in_ltree_requires_matching_database_identity(self):
         self.live = replace(self.live, version='4.7.3', tag='v4.7.3')
