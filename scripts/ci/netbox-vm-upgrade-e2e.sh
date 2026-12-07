@@ -14,7 +14,21 @@ esac
 [[ $(id -u) == 0 && -f /run/netbox-ops-ci-e2e ]]
 [[ $(cat /run/netbox-ops-ci-e2e) == netbox-ci-e2e ]]
 case "$(systemd-detect-virt --vm)" in qemu|kvm) ;; *) exit 1 ;; esac
-case "$scenario" in netbox|plugins|combined|cross-minor|failure) ;; *) exit 2 ;; esac
+migration_case=''
+case "$scenario" in
+  netbox|plugins|combined|cross-minor|failure) ;;
+  migration-internal|migration-external|migration-hybrid|migration-rotate-stop|migration-rotate-backup)
+    [[ "$fixture" == fresh ]]
+    migration_case=${scenario#migration-}
+    scenario=plugins
+    ;;
+  migration-pre47-admin)
+    [[ "$fixture" == fresh && "$source_version" == 4.4.10 ]]
+    migration_case=pre47-admin
+    scenario=cross-minor
+    ;;
+  *) exit 2 ;;
+esac
 root=/opt/netbox
 cli=(/usr/local/sbin/netbox-ops --lang en)
 status_url=http://127.0.0.1/api/status/
@@ -139,6 +153,12 @@ wait_health() {
   return 1
 }
 wait_health "$old"
+if [[ -n "$migration_case" ]]; then
+  # The pinned real source fixture, but a separate disposable overlay
+  # and a dedicated test-only in-process executor. Never patch product files.
+  python3 -I /opt/netbox-ops/scripts/ci/migration-environment-e2e.py "$migration_case"
+  exit 0
+fi
 printf 'Source fixture: %s; NetBox %s; revision %s\n' "$fixture" "$old" "$(git -C "$root" rev-parse HEAD)"
 if [[ "$scenario" == cross-minor ]]; then
   printf 'Source dependency list SHA256: %s\n' "$("$root/venv/bin/python" -m pip list --format=freeze | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"

@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(github.workflow == 'Full regression' && '["netbox","plugins","combined","cross-minor","failure","cross-minor-fresh"]' || '["netbox","plugins","combined","cross-minor","failure"]') }}
+        scenario: ${{ fromJSON(github.workflow == 'Full regression' && '["netbox","plugins","combined","cross-minor","failure","cross-minor-fresh","migration-internal","migration-external","migration-hybrid","migration-rotate-stop","migration-rotate-backup","migration-pre47-admin"]' || '["netbox","plugins","combined","cross-minor","failure","migration-internal","migration-external","migration-hybrid","migration-rotate-stop","migration-rotate-backup","migration-pre47-admin"]') }}
     env:
       NETBOX_VM_BASELINE_VERSION: ${{ matrix.scenario == 'cross-minor' && '4.4.9' || '4.7.3' }}
       NETBOX_VM_CROSS_MINOR_SOURCE: ${{ matrix.scenario == 'cross-minor' && '4.4.9' || '4.4.10' }}
@@ -47,6 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           for script in scripts/ci/netbox-vm-{host,guest,upgrade-e2e}.sh; do bash -n "$script" || exit; done
+          python3 -m py_compile scripts/ci/migration-environment-e2e.py
           source scripts/ci/netbox-vm-baseline.env
           if [[ "$NETBOX_VM_BASELINE_VERSION" == 4.4.9 ]]; then BASELINE_TAG=$CROSS_MINOR_BASELINE_TAG; fi
           if [[ ! "$BASELINE_TAG" =~ ^netbox-ubuntu2404-netbox[0-9]+-schema-v[0-9]+$ ]]; then
