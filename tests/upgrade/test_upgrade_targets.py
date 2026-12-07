@@ -6,6 +6,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from netbox_ops.config import Configuration, DEFAULT_UNITS
+from netbox_ops.migration_environment import MigrationEnvironmentPolicy
 from netbox_ops.plugin_compatibility import DependencyPreflight, assess_compatibility
 from netbox_ops.plugin_inventory import InstalledPackage, PluginInventory
 from netbox_ops.upgrade_diagnostics import ReleaseCatalogueError, ReleaseCatalogueReason
@@ -758,12 +760,21 @@ class TargetModelTests(unittest.TestCase):
             raise ReleaseCatalogueError(ReleaseCatalogueReason.COMMAND_FAILED)
         with (patch('netbox_ops.upgrade_targets.discover_context', return_value=self.context),
               patch('netbox_ops.upgrade_targets.official_tags', side_effect=releases)):
-            context = discover_target_context(Mock(), progress=notify)
+            context = discover_target_context(Configuration(DEFAULT_UNITS), progress=notify)
         self.assertEqual(context.tags, ())
         self.assertEqual([event[:2] for event in events],
                          [('inventory', 'running'), ('inventory', 'done'),
                           ('releases', 'running'), ('releases', 'failed')])
         self.assertIs(events[-1][2].release_failure, ReleaseCatalogueReason.COMMAND_FAILED)
+
+    def test_opt_in_target_discovery_uses_isolated_remote_lookup(self):
+        cfg = replace(Configuration(DEFAULT_UNITS), migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        with patch('netbox_ops.upgrade_targets.discover_context', return_value=self.context), patch(
+                'netbox_ops.upgrade_targets.official_tags', return_value=('v4.4.2',)) as releases:
+            context = discover_target_context(cfg)
+        releases.assert_called_once_with(isolated=True)
+        self.assertEqual(context.tags, ('v4.4.2',))
 
     def test_discovery_cancellation_before_remote_lookup(self):
         from concurrent.futures import CancelledError
