@@ -3,15 +3,19 @@ from __future__ import annotations
 import io
 import json
 import os
+import ssl
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.request import HTTPSHandler, ProxyHandler, Request
 
 from netbox_ops.plugin_compatibility import (
     CompatibilityDeclaration, CompatibilityError, DependencyPreflight,
     _check_specifiers, assess_compatibility, assess_python_feasibility, assess_upgrade_stages,
-    discover_stable_releases, fetch_pypi_json, isolated_dependency_preflight,
+    _metadata_tls_context, _NoReleaseRedirect, discover_stable_releases, fetch_pypi_json,
+    isolated_dependency_preflight, isolated_metadata_open,
 )
 
 
@@ -283,6 +287,61 @@ class CompatibilityTests(unittest.TestCase):
         self.assertNotIn('PIP_INDEX_URL', kwargs['env'])
         self.assertNotIn('NETBOX_DB_PASSWORD', kwargs['env'])
         self.assertNotIn('NETBOX_SECRET_KEY', kwargs['env'])
+
+    def test_opt_in_metadata_transport_uses_no_proxy_or_redirect(self):
+        request = Request('https://pypi.org/pypi/example/json')
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        opener = Mock()
+        with patch.dict(os.environ, {'HTTPS_PROXY': 'https://untrusted.invalid',
+                                    'HTTP_PROXY': 'http://untrusted.invalid'}), patch(
+                'netbox_ops.plugin_compatibility._metadata_tls_context', return_value=context), patch(
+                'netbox_ops.plugin_compatibility.build_opener', return_value=opener) as factory:
+            result = isolated_metadata_open(request, timeout=8)
+        proxy, https, redirect = factory.call_args.args
+        self.assertIsInstance(proxy, ProxyHandler)
+        self.assertEqual(proxy.proxies, {})
+        self.assertIsInstance(https, HTTPSHandler)
+        self.assertIs(https._context, context)
+        self.assertIsInstance(redirect, _NoReleaseRedirect)
+        self.assertIsNone(redirect.redirect_request(request, None, 302, '', {}, 'https://pypi.org/other'))
+        opener.open.assert_called_once_with(request, timeout=8)
+        self.assertIs(result, opener.open.return_value)
+
+    def test_opt_in_metadata_rejects_non_https_hosts_and_credentials(self):
+        requests = [
+            Request('http://pypi.org/pypi/demo/json'),
+            Request('https://pypi.org.untrusted.invalid/'),
+            Request('https://canary@pypi.org/'),
+            Request('https://pypi.org:8443/'),
+            Request('https://pypi.org/#fragment'),
+            Request('https://pypi.org/', headers={'Authorization': 'canary'}),
+            Request('https://pypi.org/', data=b'canary'),
+        ]
+        with patch('netbox_ops.plugin_compatibility.build_opener') as factory:
+            for request in requests:
+                with self.assertRaisesRegex(OSError, 'Unsupported isolated metadata request') as error:
+                    isolated_metadata_open(request, timeout=8)
+                self.assertNotIn('canary', str(error.exception))
+            factory.assert_not_called()
+
+    def test_opt_in_tls_uses_system_trust_without_caller_keylog_or_ca(self):
+        with tempfile.TemporaryDirectory() as temp:
+            keylog = Path(temp) / 'keys'
+            with patch.dict(os.environ, {
+                    'SSL_CERT_FILE': str(Path(temp) / 'missing-ca'),
+                    'SSL_CERT_DIR': temp, 'SSLKEYLOGFILE': str(keylog)}):
+                context = _metadata_tls_context()
+            self.assertTrue(context.check_hostname)
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertGreaterEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+            self.assertIsNone(context.keylog_filename)
+            self.assertTrue(context.get_ca_certs())
+            self.assertFalse(keylog.exists())
+
+    def test_opt_in_tls_fails_closed_without_system_trust(self):
+        with patch('netbox_ops.plugin_compatibility._SYSTEM_CA_BUNDLES', (Path('/missing/ca-bundle'),)):
+            with self.assertRaisesRegex(OSError, 'Cannot verify system metadata trust bundle'):
+                _metadata_tls_context()
 
     def test_opt_in_resolver_uses_verified_interpreter_and_minimal_environment(self):
         interpreter = Path('/opt/netbox/venv/bin/python')

@@ -13,6 +13,8 @@ import io
 import json
 import os
 import re
+import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -24,7 +26,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Sequence
 from urllib.parse import quote, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener, urlopen
 
 from .migration_environment import (
     CREDENTIAL_NAMES, isolated_dependency_environment, trusted_discovery_executable,
@@ -1005,6 +1007,57 @@ def parse_plugin_config(source_text: str, module: str, version: str,
 class _NoReleaseRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+_METADATA_HOSTS = frozenset({
+    'pypi.org', 'files.pythonhosted.org', 'api.github.com', 'raw.githubusercontent.com',
+})
+_SYSTEM_CA_BUNDLES = (
+    Path('/etc/ssl/certs/ca-certificates.crt'),
+    Path('/etc/pki/tls/certs/ca-bundle.crt'),
+)
+
+
+def _metadata_tls_context() -> ssl.SSLContext:
+    """Load only the system trust bundle, not caller CA or key-log variables."""
+    try:
+        for path in _SYSTEM_CA_BUNDLES:
+            if not path.exists():
+                continue
+            resolved = path.resolve(strict=True)
+            for candidate in (path, *path.parents, resolved, *resolved.parents):
+                info = candidate.stat()
+                if info.st_uid != 0 or info.st_mode & 0o022:
+                    raise ValueError
+            if not stat.S_ISREG(resolved.stat().st_mode):
+                raise ValueError
+            # create_default_context also consults SSLKEYLOGFILE; construct
+            # the verified client context explicitly and use a fixed CA file.
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_verify_locations(cafile=str(resolved))
+            return context
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise OSError('Cannot verify system metadata trust bundle') from None
+
+
+def isolated_metadata_open(request: Request, *, timeout: float):
+    """Bounded callers keep their size/identity checks; deny proxy and redirects."""
+    try:
+        url = urlsplit(request.full_url)
+        if (url.scheme != 'https' or url.hostname not in _METADATA_HOSTS
+                or url.username is not None or url.password is not None
+                or url.port not in (None, 443) or url.fragment
+                or request.get_method() != 'GET' or request.data is not None
+                or any(name.lower() in ('authorization', 'proxy-authorization', 'cookie')
+                       for name, _ in request.header_items())):
+            raise ValueError
+    except (ValueError, AttributeError):
+        raise OSError('Unsupported isolated metadata request') from None
+    opener = build_opener(ProxyHandler({}), HTTPSHandler(context=_metadata_tls_context()),
+                          _NoReleaseRedirect())
+    return opener.open(request, timeout=timeout)
 
 
 def _distribution_gate(metadata: dict, version: str, opener: Callable) -> CompatibilityDeclaration | None:

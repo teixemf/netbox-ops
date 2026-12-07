@@ -18,7 +18,9 @@ from netbox_ops.cli import build_parser, dispatch
 from netbox_ops.config import Configuration, DEFAULT_UNITS
 from netbox_ops.migration_environment import MigrationEnvironmentPolicy
 from netbox_ops.i18n import LANGUAGES, Translator
-from netbox_ops.plugin_compatibility import PluginCompatibility, PluginReview
+from netbox_ops.plugin_compatibility import (
+    PluginCompatibility, PluginReview, isolated_metadata_open, review_plugin_upgrade,
+)
 from netbox_ops.plugin_inventory import (
     DeclaredRequirement, InstalledPackage, PinProposal, PluginInventory, PluginInventoryError,
 )
@@ -33,7 +35,7 @@ from netbox_ops.upgrade_plan import build_upgrade_plan
 from netbox_ops.upgrade_tui import netbox_overview
 from netbox_ops.upgrade_ui import (
     UpgradeContext, alternative_release_choices, discover_context, execute_plan, make_plan, official_tags,
-    parse_plugins, summary_lines,
+    parse_plugins, review_plan_paths, summary_lines,
 )
 from tests.helpers.fake_screen import FakeScreen
 
@@ -281,6 +283,36 @@ class SharedInterfaceTests(InterfaceFixture):
         with patch('netbox_ops.upgrade_ui.fetch_pypi_json', return_value=project):
             choices = alternative_release_choices(self.context, 'example-plugin')
         self.assertEqual([(c.version, c.status) for c in choices], [('3.0.0', 'blocked'), ('2.0.0', 'ok')])
+
+    def test_opt_in_metadata_routes_alternative_choices_and_full_review(self):
+        cfg = replace(self.cfg, migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        context = replace(self.context, cfg=cfg)
+        project = {'releases': {
+            '2.0.0': [{'packagetype': 'bdist_wheel', 'requires_python': '>=3.12'}],
+        }}
+        with patch('netbox_ops.upgrade_ui.fetch_pypi_json', return_value=project) as fetch:
+            choices = alternative_release_choices(context, 'example-plugin')
+        self.assertEqual([choice.version for choice in choices], ['2.0.0'])
+        fetch.assert_called_once_with('example-plugin', opener=isolated_metadata_open)
+        plan = self.build('plugins', None, {'example-plugin': '2.0.0'})
+        with patch('netbox_ops.upgrade_ui.build_upgrade_plan', return_value=plan) as build:
+            self.assertIs(make_plan(context, 'plugins', None, {'example-plugin': '2.0.0'}), plan)
+        reviewer = build.call_args.kwargs['reviewer']
+        self.assertIs(reviewer.func, review_plugin_upgrade)
+        self.assertIs(reviewer.keywords['fetcher'].keywords['opener'], isolated_metadata_open)
+        self.assertIs(reviewer.keywords['docs_fetcher'].keywords['opener'], isolated_metadata_open)
+
+    def test_opt_in_path_advisories_use_isolated_opener_even_without_binding(self):
+        plan = self.build('plugins', None, {'example-plugin': '2.0.0'})
+        self.assertIsNone(plan.migration_environment_binding)
+        with patch('netbox_ops.upgrade_ui.PluginPathReview') as review:
+            review.return_value.assess.return_value = ()
+            self.assertIs(review_plan_paths(plan, isolated=True), plan)
+            review.assert_called_once_with(plan.source.inventory, opener=isolated_metadata_open)
+            review.reset_mock()
+            self.assertIs(review_plan_paths(plan), plan)
+            review.assert_called_once_with(plan.source.inventory)
 
     def test_wrong_fingerprint_or_unknown_confirmation_never_executes(self):
         plan = replace(self.build(), requires_strong_confirmation=True)

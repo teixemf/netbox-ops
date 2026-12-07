@@ -14,7 +14,10 @@ from .i18n import Translator
 from .plugin_inventory import (
     PluginInventory, PluginInventoryError, inventory_plugins, normalize_name, resolve_plugin_package,
 )
-from .plugin_compatibility import CompatibilityError, ReleaseChoice, discover_stable_releases, fetch_pypi_json
+from .plugin_compatibility import (
+    CompatibilityError, ReleaseChoice, discover_stable_releases, fetch_pypi_json,
+    fetch_release_declaration, isolated_metadata_open, review_plugin_upgrade,
+)
 from .upgrade_combined import probe_server_versions
 from .upgrade_messages import render_upgrade_evidence, render_upgrade_message
 from .upgrade_diagnostics import (
@@ -187,8 +190,11 @@ def alternative_release_choices(context: UpgradeContext, package: str) -> tuple[
     name = normalize_name(package)
     if name not in dict(context.plugins):
         raise UpgradeExecutionError('Select a reliably mapped installed configured plugin')
+    options = ({'opener': isolated_metadata_open}
+               if context.cfg is not None and context.cfg.migration_environment is not None else {})
     try:
-        listing = discover_stable_releases(name, fetch_pypi_json(name), context.installation.python_version)
+        listing = discover_stable_releases(
+            name, fetch_pypi_json(name, **options), context.installation.python_version)
     except (CompatibilityError, OSError, ValueError):
         raise UpgradeExecutionError('Cannot retrieve alternative plugin releases') from None
     return listing.stable
@@ -237,23 +243,31 @@ def make_plan(context: UpgradeContext, operation: str, target: str | None,
         raise UpgradeExecutionError('Select only reliably mapped installed configured plugins')
     if operation != 'plugins' and not context.tags:
         raise ReleaseCatalogueError(context.release_failure or ReleaseCatalogueReason.EMPTY)
+    options = {}
+    if context.cfg is not None and context.cfg.migration_environment is not None:
+        options['reviewer'] = partial(
+            review_plugin_upgrade,
+            fetcher=partial(fetch_pypi_json, opener=isolated_metadata_open),
+            docs_fetcher=partial(fetch_release_declaration, opener=isolated_metadata_open),
+        )
     plan = build_upgrade_plan(
         context.installation, inventory, target_netbox=target,
         # Plugin-only plans do not use the NetBox release catalogue. Match
         # CLI preview and locked rebuild even when the TUI has discovered tags.
         selected_plugins=selected, available_tags=() if operation == 'plugins' else context.tags,
-        postgres_version=context.postgres, redis_version=context.redis,
+        postgres_version=context.postgres, redis_version=context.redis, **options,
     )
     return review_plan_dependencies(plan, context.cfg)
 
 
-def review_plan_paths(plan: UpgradePlan) -> UpgradePlan:
+def review_plan_paths(plan: UpgradePlan, *, isolated: bool = False) -> UpgradePlan:
     """Attach documentary evidence for display, outside the locked planner."""
     inventory = plan.source.inventory
     current = dict(_configured_packages(inventory))
     selected = tuple((item.package, item.proposed_version if item.selected else item.installed_version)
                      for item in plan.plugins if item.enabled)
-    review = PluginPathReview(inventory)
+    options = {'opener': isolated_metadata_open} if isolated else {}
+    review = PluginPathReview(inventory, **options)
     paths = review.assess(plan.current_netbox, plan.target_netbox, plan.source.installation.python_version,
                           current, selected, target_python=dict(plan.source.python_by_stage).get(plan.target_netbox))
     return replace(plan, plugin_paths=paths) if paths else plan
@@ -412,7 +426,8 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
                   args.netbox_version if args.action == 'stack' else None)
         if args.action != 'plugins' and target is None:
             target = context.targets[0] if context.targets else None
-        plan = review_plan_paths(make_plan(context, args.action, target, selected))
+        options = {'isolated': True} if cfg.migration_environment is not None else {}
+        plan = review_plan_paths(make_plan(context, args.action, target, selected), **options)
         for line in summary_lines(plan, t, details=args.details):
             print(line)
         if not args.execute:

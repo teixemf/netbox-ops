@@ -18,7 +18,7 @@ from .config import Configuration
 from .plugin_compatibility import (
     CompatibilityError, CompatibilityEvidence, PythonFeasibility, PythonRequirements, ReleaseCatalog,
     _published_files, _release_key, assess_python_feasibility, discover_stable_releases, fetch_pypi_json,
-    fetch_release_declaration, review_plugin_upgrade,
+    fetch_release_declaration, isolated_metadata_open, review_plugin_upgrade,
 )
 from .plugin_upgrade_paths import PathAdvisory, PluginPathReview
 from .upgrade_diagnostics import ReleaseCatalogueError
@@ -240,8 +240,8 @@ class TargetModel:
     response. Raw metadata and assessed combinations use bounded LRU caches.
     A failed fetch may be retried on the next request.
     """
-    def __init__(self, context: UpgradeContext, *, fetcher: Callable = fetch_pypi_json,
-                 docs_fetcher: Callable = partial(fetch_release_declaration, preliminary=True),
+    def __init__(self, context: UpgradeContext, *, fetcher: Callable | None = None,
+                 docs_fetcher: Callable | None = None,
                  max_remote_lookups: int = MAX_REMOTE_LOOKUPS,
                  previous: TargetSelection | None = None,
                  ltree_probe: Callable = probe_ltree, runtime_changed: bool = False,
@@ -277,9 +277,18 @@ class TargetModel:
             if set(old) - set(dict(plugins)):
                 self._refresh_warnings.append(UpgradeMessage('Previously selected plugins are no longer eligible', 'previous_ineligible'))
             self.selection = TargetSelection(target, tuple(plugins))
-        self._fetcher, self._docs_fetcher = fetcher, docs_fetcher
+        # Save only explicit injection overrides. Recompute the defaults on
+        # refresh so a newly opted-in configuration cannot retain legacy transport.
+        self._fetcher_override, self._docs_fetcher_override = fetcher, docs_fetcher
         self._path_opener = path_opener
-        self._path_review = PluginPathReview(context.inventory, opener=path_opener)
+        isolated = context.cfg is not None and context.cfg.migration_environment is not None
+        options = {'opener': isolated_metadata_open} if isolated else {}
+        self._fetcher = fetcher if fetcher is not None else (
+            partial(fetch_pypi_json, **options) if isolated else fetch_pypi_json)
+        self._docs_fetcher = docs_fetcher if docs_fetcher is not None else partial(
+            fetch_release_declaration, preliminary=True, **options)
+        self._path_review = PluginPathReview(
+            context.inventory, opener=path_opener if path_opener is not None else options.get('opener'))
         self._ltree_probe = ltree_probe
         self._ltree_evidence: LtreeEvidence | None = None
         self._limit = max_remote_lookups
@@ -295,7 +304,7 @@ class TargetModel:
         self._picker_assessments = OrderedDict()
 
     def refreshed(self, context: UpgradeContext) -> TargetModel:
-        return TargetModel(context, fetcher=self._fetcher, docs_fetcher=self._docs_fetcher,
+        return TargetModel(context, fetcher=self._fetcher_override, docs_fetcher=self._docs_fetcher_override,
                            max_remote_lookups=self._limit, previous=self.selection,
                            ltree_probe=self._ltree_probe, path_opener=self._path_opener,
                            runtime_changed=(self.runtime_changed or
