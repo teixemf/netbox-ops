@@ -271,6 +271,38 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(failure.key, 'probe_database_failed')
             self.assertNotIn('synthetic-secret', str(failure))
 
+    def test_opt_in_admin_eligibility_requires_explicit_snapshot_and_local_schema(self):
+        cfg = replace(self.cfg, migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-canary'}, b'a' * 32)
+        base = Path('/usr/bin/python3.12')
+        admin = Mock(return_value=True)
+        for allowed, supplied, schema, address, expected in (
+                (False, True, 'public', '127.0.0.1', None),
+                (True, False, 'public', '127.0.0.1', None),
+                (True, True, 'private', '127.0.0.1', None),
+                (True, True, 'public', '192.0.2.1', None),
+                (True, True, 'public', '127.0.0.1', 5432)):
+            with self.subTest(allowed=allowed, supplied=supplied, schema=schema, address=address):
+                admin.reset_mock()
+                self.runner.return_value = SimpleNamespace(returncode=0, stdout=json.dumps([
+                    'netbox|5432|1234.5', '160016', 'role', 'role', schema,
+                    'public', '', False, False, True, False, True, address,
+                ]))
+                with patch('netbox_ops.upgrade_runtime.reload_migration_configuration', return_value=cfg), patch(
+                        'netbox_ops.upgrade_runtime.resolve_migration_environment', return_value=snapshot):
+                    evidence = probe_ltree(
+                        cfg, self.installation, runner=self.runner, discover=self.discover, sql=self.sql,
+                        admin_probe=admin, snapshot=snapshot if supplied else None, base_python=base,
+                        allow_migration_admin=allowed)
+                self.assertEqual(evidence.status, 'permission')
+                self.assertEqual(evidence.admin_port, expected)
+                if expected is None:
+                    admin.assert_not_called()
+                else:
+                    admin.assert_called_once_with(cfg, 'netbox|5432|1234.5', 5432, isolated=True)
+                    self.assertNotIn('synthetic-canary', repr(admin.call_args))
+
     def test_migration_configuration_failure_preserves_service_observation(self):
         row = ['netbox|5432|1234.5', '160016', 'role', 'role', 'public',
                'public', 'public', True, True, True, True, True, '127.0.0.1']

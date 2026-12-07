@@ -13,7 +13,7 @@ from functools import partial
 from typing import Callable
 
 from .upgrade_messages import UpgradeMessage, diagnostic_prefix
-from .backups import _sql
+from .backups import _isolated_pg_binary, _sql
 from .config import (
     Configuration, DATABASE_PATTERN, migration_configuration_identity, reload_migration_configuration,
 )
@@ -339,15 +339,16 @@ _LTREE_ADMIN_GUARD = f"""
 
 
 def _ltree_admin_sql(cfg: Configuration, identity: str, port: int, *, install: bool = False,
-                     runner: Callable = subprocess.run) -> str:
+                     runner: Callable = subprocess.run, isolated: bool = False) -> str:
     """Run only the fixed local catalogue check or extension transaction."""
     if (not DATABASE_PATTERN.fullmatch(cfg.database) or not 1 <= port <= 65535
             or cfg.postgres_port not in (None, port)
             or not re.fullmatch(re.escape(cfg.database) + r'\|' + str(port) + r'\|[0-9]+(?:\.[0-9]+)?', identity)
-            or any(name.startswith('PG') for name in os.environ)):
+            or (not isolated and any(name.startswith('PG') for name in os.environ))):
         raise UpgradeExecutionError('Cannot verify a local PostgreSQL administrative connection')
     try:
-        binary = Path(pg_binary('psql', cfg.pg_bin_directory))
+        binary = Path(_isolated_pg_binary('psql', cfg) if isolated
+                      else pg_binary('psql', cfg.pg_bin_directory))
         if not binary.is_absolute():
             raise ValueError
         for path in (binary, *binary.parents, binary.resolve(strict=True), *binary.resolve(strict=True).parents):
@@ -375,7 +376,8 @@ def _ltree_admin_sql(cfg: Configuration, identity: str, port: int, *, install: b
                             "\\else\nROLLBACK;\nSELECT 'blocked';\n\\endif\n")
         else:
             transaction += f"SELECT ({_LTREE_ADMIN_GUARD});\nROLLBACK;\n"
-        result = runner(command, input=transaction, cwd='/', env=upgrade_environment(binary),
+        environment = clean_tool_environment() if isolated else upgrade_environment(binary)
+        result = runner(command, input=transaction, cwd='/', env=environment,
                         capture_output=True, text=True, timeout=60, check=False)
         if result.returncode:
             raise ValueError
@@ -384,9 +386,11 @@ def _ltree_admin_sql(cfg: Configuration, identity: str, port: int, *, install: b
         raise UpgradeExecutionError('Cannot verify or use the local PostgreSQL administrative connection') from None
 
 
-def _ltree_admin_available(cfg: Configuration, identity: str, port: int) -> bool:
+def _ltree_admin_available(cfg: Configuration, identity: str, port: int, *,
+                           isolated: bool = False) -> bool:
     try:
-        return _ltree_admin_sql(cfg, identity, port) == 't'
+        options = {'isolated': True} if isolated else {}
+        return _ltree_admin_sql(cfg, identity, port, **options) == 't'
     except UpgradeExecutionError:
         return False
 
@@ -440,10 +444,12 @@ class MigrationExecutionContext:
                      live: GitNetBoxInstallation, base_python: Path) -> bool:
         return (binding == self._binding and live == self._live and base_python == self._base)
 
-    def ltree_evidence(self) -> LtreeEvidence:
+    def ltree_evidence(self, *, administrative: bool = False) -> LtreeEvidence:
         """Observe ltree using the same snapshot as the approved migration commands."""
         self.revalidate()
-        evidence = probe_ltree(self._cfg, self._live, snapshot=self._snapshot, base_python=self._base)
+        options = {'allow_migration_admin': True} if administrative else {}
+        evidence = probe_ltree(self._cfg, self._live, snapshot=self._snapshot,
+                               base_python=self._base, **options)
         self.revalidate()
         return evidence
 
@@ -459,8 +465,14 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
                 runner: Callable = subprocess.run, discover: Callable = netbox_runtime,
                 sql: Callable = _sql, admin_probe: Callable = _ltree_admin_available,
                 snapshot: MigrationEnvironmentSnapshot | None = None,
-                base_python: Path | None = None) -> LtreeEvidence:
+                base_python: Path | None = None,
+                allow_migration_admin: bool = False) -> LtreeEvidence:
     """Match the backup database and check the service and migration roles."""
+    # Do not silently upgrade an implicitly resolved diagnostic snapshot into
+    # an administrative review. The dedicated caller supplies both inputs.
+    migration_admin_requested = (cfg.migration_environment is not None
+                                 and allow_migration_admin
+                                 and snapshot is not None and base_python is not None)
     rows = []
     details = []
     versions = set()
@@ -557,13 +569,15 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
     else:
         status = 'available'
     admin_port = None
-    # Until the opt-in administrative review is bound to the same approved
-    # environment, do not offer its mutation path.
-    if (cfg.migration_environment is None and status == 'permission' and all(row[1] == 'public' and row[6]
+    # Only the dedicated, environment-bound review may request an opt-in
+    # administrative eligibility check. The probe itself never executes DDL.
+    admin_allowed = cfg.migration_environment is None or migration_admin_requested
+    if (admin_allowed and status == 'permission' and all(row[1] == 'public' and row[6]
             and row[7] in ('127.0.0.1', '::1') for row in rows)):
         try:
             port = int(expected.split('|')[1])
-            if admin_probe(cfg, expected, port):
+            options = {'isolated': True} if snapshot is not None else {}
+            if admin_probe(cfg, expected, port, **options):
                 admin_port = port
         except (ValueError, IndexError, UpgradeExecutionError):
             pass  # The native path remains blocked; no speculative admin action.
