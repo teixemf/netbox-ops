@@ -20,7 +20,7 @@ from .config import (
 from .migration_environment import (
     CREDENTIAL_NAMES, MigrationEnvironmentError, MigrationEnvironmentReason,
     MigrationEnvironmentBinding, MigrationEnvironmentSnapshot, clean_tool_environment, clean_upgrade_environment,
-    resolve_migration_environment,
+    resolve_migration_environment, run_isolated_discovery,
 )
 from .platform import pg_binary
 from .restore_environment import netbox_runtime
@@ -74,7 +74,7 @@ def upgrade_environment(base_python: Path) -> dict[str, str]:
 
 def _service_probe_runner(runner: Callable, snapshot: MigrationEnvironmentSnapshot | None) -> Callable:
     """Isolate systemctl discovery, not the subsequent non-root service probe."""
-    return runner if snapshot is None else partial(runner, env=clean_tool_environment())
+    return runner if snapshot is None else partial(run_isolated_discovery, runner=runner)
 
 
 def _application_environment(base_python: Path, snapshot: MigrationEnvironmentSnapshot | None) -> dict[str, str]:

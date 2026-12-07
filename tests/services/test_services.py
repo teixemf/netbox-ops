@@ -33,11 +33,14 @@ class ServiceTests(unittest.TestCase):
         runner = MagicMock(return_value=subprocess.CompletedProcess([], 0, GOOD_SYSTEMD_RESPONSE, ''))
         config = Configuration(DEFAULT_UNITS)
         with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'synthetic-canary',
-                                    'DBUS_SYSTEM_BUS_ADDRESS': 'synthetic-override'}):
+                                    'DBUS_SYSTEM_BUS_ADDRESS': 'synthetic-override'}), patch(
+                'netbox_ops.migration_environment.trusted_discovery_executable',
+                return_value='/usr/bin/systemctl'):
             manager = SystemdServices(config, runner=runner, isolated=True)
             self.assertTrue(manager.start(['netbox'])[0].healthy)
             self.assertEqual(len(runner.call_args_list), 2)
             for call in runner.call_args_list:
+                self.assertEqual(call.args[0][0], '/usr/bin/systemctl')
                 self.assertEqual(set(call.kwargs['env']), {'PATH', 'HOME', 'LANG'})
                 self.assertNotIn('synthetic-canary', repr(call))
             self.assertEqual(os.environ['NETBOX_DB_PASSWORD'], 'synthetic-canary')

@@ -465,8 +465,9 @@ def run_plugin_stage(
         # construct a fresh mapping only for the application command.
         return env if migration is None else migration.application_environment()
 
+    options = {'isolated': True} if migration is not None else {}
     require_quiesced_writers(systemd)
-    live = inspector(root)
+    live = inspector(root, **options)
     if live != installation or inventory_reader(live) != plan.source.inventory:
         raise UpgradeExecutionError('NetBox installation or plugins changed before installation')
     revalidate()
@@ -486,7 +487,7 @@ def run_plugin_stage(
     require_quiesced_writers(systemd)
     revalidate()
     _command([*pip, 'check'], root, env, 'dependency check', runner)
-    final = inspector(root)
+    final = inspector(root, **options)
     if (final.root, final.commit, final.version, final.python, final.python_version) != (
             root, installation.commit, installation.version, installation.python, installation.python_version):
         raise UpgradeExecutionError('NetBox runtime changed during plugin installation')

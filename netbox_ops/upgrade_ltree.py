@@ -70,7 +70,8 @@ def _migration_runtime(live: GitNetBoxInstallation) -> tuple[Path, tuple[str, ..
 
 def build_ltree_review(cfg: Configuration, *, root: Path = Path('/opt/netbox')) -> LtreeInstallReview:
     """Read-only review, never infer an administrative target."""
-    live = inspect_git_installation(root)
+    options = {'isolated': True} if cfg.migration_environment is not None else {}
+    live = inspect_git_installation(root, **options)
     if cfg.migration_environment is None or not _MIGRATION_LTREE_ADMIN_ENABLED:
         return _review_ltree(cfg, live, root, probe_ltree(cfg, live))
     try:
@@ -177,7 +178,7 @@ def apply_ltree_review(cfg: Configuration, review: LtreeInstallReview, fingerpri
             if migration is None:
                 observed_review = build_ltree_review(cfg, root=live.root)
             else:
-                if inspect_git_installation(live.root) != live:
+                if inspect_git_installation(live.root, isolated=True) != live:
                     raise UpgradeExecutionError('PostgreSQL ltree target changed after backup')
                 observed_review = _review_ltree(
                     cfg, live, live.root, migration.ltree_evidence(administrative=True), binding)

@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Sequence
 
 from .config import Configuration, SERVICE_NAMES
-from .migration_environment import clean_tool_environment
+from .migration_environment import run_isolated_discovery
 from .netbox_version import read_netbox_version
 from .platform import pg_binary, PlatformError
 
@@ -64,11 +64,14 @@ class SystemdServices:
     def _run(self, args: list[str], timeout: int = 20) -> subprocess.CompletedProcess[str]:
         # Only the opted-in caller chooses the isolated client. This does not
         # modify the environment configured for the units managed by systemd.
-        environment = {'env': clean_tool_environment()} if self._isolated else {}
         try:
-            return self.runner(args, capture_output=True, text=True, check=False, timeout=timeout,
-                               **environment)
+            if self._isolated:
+                return run_isolated_discovery(args, runner=self.runner, capture_output=True,
+                                              text=True, check=False, timeout=timeout)
+            return self.runner(args, capture_output=True, text=True, check=False, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
+            if self._isolated:
+                raise ServiceError('Isolated systemd client unavailable or timed out') from None
             raise ServiceError(f'{args[0]}: {exc}') from exc
 
     def status(self, names: list[str] | tuple[str, ...] = SERVICE_NAMES) -> list[ServiceState]:
@@ -80,6 +83,8 @@ class SystemdServices:
             result = self._run(['systemctl', 'show', '--no-pager',
                                 '--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,CPUUsageNSec,MemoryCurrent,ControlGroup,ActiveEnterTimestampMonotonic', unit])
             if result.returncode:
+                if self._isolated:
+                    raise ServiceError(f'{unit}: isolated systemd command failed')
                 raise ServiceError(f'{unit}: {result.stderr.strip() or result.stdout.strip()}')
             values = {}
             for line in result.stdout.splitlines():
@@ -132,6 +137,8 @@ class SystemdServices:
                             '--output=short-iso', '--unit', self.config.units[name],
                             '--lines', str(lines)], timeout=30)
         if result.returncode:
+            if self._isolated:
+                raise ServiceError('Isolated journal client failed')
             raise ServiceError(f'{self.config.units[name]} journal: '
                                f'{result.stderr.strip() or result.stdout.strip()}')
         return [''.join(char if char.isprintable() else ' ' for char in record)
@@ -150,6 +157,8 @@ class SystemdServices:
             unit = self.config.units[name]
             result = self._run(['systemctl', action, unit], timeout=120)
             if result.returncode:
+                if self._isolated:
+                    raise ServiceError(f'{unit}: isolated systemd command failed')
                 raise ServiceError(f'{unit}: {result.stderr.strip() or result.stdout.strip()}')
             state = self.status([name])[0]
             states.append(state)

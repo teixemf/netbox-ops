@@ -224,7 +224,9 @@ class RuntimeTests(unittest.TestCase):
             return self.runtime
 
         with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'caller-canary',
-                                    'DBUS_SYSTEM_BUS_ADDRESS': 'caller-override'}):
+                                    'DBUS_SYSTEM_BUS_ADDRESS': 'caller-override'}), patch(
+                'netbox_ops.migration_environment.trusted_discovery_executable',
+                return_value='/usr/bin/systemctl'):
             validate_upgrade_runtime(self.cfg, self.installation, Path('/usr/bin/python3.12'),
                                      ('example_plugin',), runner=self.runner, discover=discover,
                                      sql=self.sql, snapshot=snapshot)
@@ -232,7 +234,7 @@ class RuntimeTests(unittest.TestCase):
             calls = self.runner.call_args_list
             self.assertEqual(len(calls), 6)
             for offset in (0, 3):
-                self.assertEqual(calls[offset].args[0][0], 'systemctl')
+                self.assertEqual(calls[offset].args[0][0], '/usr/bin/systemctl')
                 self.assertEqual(set(calls[offset].kwargs['env']), {'PATH', 'HOME', 'LANG'})
                 self.assertEqual(calls[offset + 1].kwargs['env']['SECRET'], 'never log this')
                 self.assertEqual(calls[offset + 2].kwargs['env']['NETBOX_DB_PASSWORD'], 'approved-canary')

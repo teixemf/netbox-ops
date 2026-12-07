@@ -201,7 +201,8 @@ def discover_target_context(cfg: Configuration, *, progress=None,
     check_cancelled()
     notify('releases', 'running')
     try:
-        tags = official_tags()
+        options = {'isolated': True} if cfg.migration_environment is not None else {}
+        tags = official_tags(**options)
     except ReleaseCatalogueError as exc:
         context = replace(context, tags=(), release_failure=exc.reason)
     else:

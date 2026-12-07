@@ -12,11 +12,12 @@ import subprocess
 import tempfile
 import zipfile
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Callable
 
 from .config import Configuration
-from .migration_environment import clean_tool_environment
+from .migration_environment import clean_tool_environment, run_isolated_discovery
 from .plugin_compatibility import (
     DependencyPreflight, PYPI_INDEX, isolated_dependency_preflight, review_plugin_upgrade,
 )
@@ -70,7 +71,9 @@ def probe_server_versions(
 ) -> tuple[str, str]:
     """Read real database and both Redis server versions as the NetBox user."""
     try:
-        runtime = discover(cfg, runner=runner)
+        client = (partial(run_isolated_discovery, runner=runner)
+                  if isinstance(cfg, Configuration) and cfg.migration_environment is not None else runner)
+        runtime = discover(cfg, runner=client)
         if runtime.python != live.python or runtime.working_directory != live.root / 'netbox':
             raise ValueError
         account = (pwd.getpwuid(int(runtime.username)) if runtime.username.isdigit()

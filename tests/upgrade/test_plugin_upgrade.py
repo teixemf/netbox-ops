@@ -328,6 +328,8 @@ class PluginStageTests(_PluginFixture):
             self.assertNotIn('NETBOX_DB_PASSWORD', call.kwargs['env'])
         for call in calls[2:]:
             self.assertEqual(call.kwargs['env']['NETBOX_DB_PASSWORD'], 'synthetic-canary')
+        self.assertEqual([item.kwargs for item in self.inspector.call_args_list],
+                         [{'isolated': True}] * 2)
         self.assertEqual(migration.revalidate.call_count, 3)
         self.assertEqual(migration.application_environment.call_count, 5)
 

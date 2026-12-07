@@ -5,10 +5,11 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Callable
 
 from .config import Configuration
-from .migration_environment import CREDENTIAL_NAMES
+from .migration_environment import CREDENTIAL_NAMES, run_isolated_discovery
 from .i18n import Translator
 from .plugin_inventory import (
     PluginInventory, PluginInventoryError, inventory_plugins, normalize_name, resolve_plugin_package,
@@ -39,12 +40,14 @@ _TAG_REF = re.compile(r'[0-9a-f]{40}\trefs/tags/(\S+)')
 _STABLE_TAG = re.compile(r'v([0-9]+)\.([0-9]+)\.([0-9]+)')
 
 
-def official_tags(*, runner: Callable = subprocess.run) -> tuple[str, ...]:
+def official_tags(*, runner: Callable = subprocess.run, isolated: bool = False) -> tuple[str, ...]:
     """Discover stable releases without fetching or modifying the checkout."""
     env = {k: v for k, v in os.environ.items()
            if not k.startswith('GIT_') and k not in CREDENTIAL_NAMES}
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                GIT_TERMINAL_PROMPT='0')
+    if isolated:
+        runner = partial(run_isolated_discovery, runner=runner)
     try:
         response = run_checked(
             'git.release_lookup',
@@ -129,11 +132,12 @@ class UpgradeContext:
 
 
 def discover_context(cfg: Configuration, *, releases: bool = True, read_only: bool = False) -> UpgradeContext:
+    options = {'isolated': True} if cfg.migration_environment is not None else {}
     if read_only:
-        observed = inspect_git_inventory()
+        observed = inspect_git_inventory(**options)
         installation, blockers = observed.installation, observed.blockers
     else:
-        installation, blockers = inspect_git_installation(), ()
+        installation, blockers = inspect_git_installation(**options), ()
     reasons = []
     try:
         inventory = inventory_plugins(installation)
@@ -158,7 +162,7 @@ def discover_context(cfg: Configuration, *, releases: bool = True, read_only: bo
     release_failure = None
     if releases:
         try:
-            tags = official_tags()
+            tags = official_tags(**options)
         except ReleaseCatalogueError as exc:
             if not read_only:
                 raise

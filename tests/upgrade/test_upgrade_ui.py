@@ -87,6 +87,21 @@ class SharedInterfaceTests(InterfaceFixture):
         self.assertEqual(official_tags(runner=runner), ('v4.4.10', 'v4.4.2'))
         self.assertIn('ls-remote', runner.call_args.args[0])
 
+    def test_opt_in_discovery_routes_inspection_and_release_lookup_to_isolation(self):
+        cfg = replace(self.cfg, migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        with patch('netbox_ops.upgrade_ui.inspect_git_inventory',
+                   return_value=GitInstallationInventory(self.installation, ())) as observed, patch(
+                'netbox_ops.upgrade_ui.inspect_git_installation', return_value=self.installation) as strict, patch(
+                'netbox_ops.upgrade_ui.inventory_plugins', return_value=self.inventory), patch(
+                'netbox_ops.upgrade_ui.probe_server_versions', return_value=('15.2', '7.2')), patch(
+                'netbox_ops.upgrade_ui.official_tags', return_value=('v4.4.2',)) as tags:
+            discover_context(cfg, read_only=True)
+            discover_context(cfg)
+        observed.assert_called_once_with(isolated=True)
+        strict.assert_called_once_with(isolated=True)
+        self.assertEqual([item.kwargs for item in tags.call_args_list], [{'isolated': True}] * 2)
+
     def test_release_lookup_failure_categories_and_safe_command(self):
         private = 'token=https://user:secret@example.invalid/\x1b[2J'
         tag = f'{"a" * 40}\trefs/tags/v4.4.2\n'

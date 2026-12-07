@@ -16,6 +16,7 @@ from netbox_ops.upgrade_combined import (
     probe_server_versions,
 )
 from netbox_ops.config import Configuration, DEFAULT_UNITS
+from netbox_ops.migration_environment import MigrationEnvironmentPolicy
 from netbox_ops.upgrade_discovery import GitNetBoxInstallation
 from netbox_ops.upgrade_execution import (
     ExecutionApproval, UpgradeExecutionError, validate_execution_approval,
@@ -345,6 +346,30 @@ class CombinedStageTests(unittest.TestCase):
             run_combined_stage(self.install, self.plan, prepared, Path('/usr/bin/python3.12'),
                                systemd=systemd, stage_runner=stage_runner, inventory_reader=reader)
         stage_runner.assert_not_called()
+
+    def test_opt_in_server_probe_isolates_only_systemd_discovery(self):
+        cfg = replace(Configuration(DEFAULT_UNITS), migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        runtime = SimpleNamespace(python=self.install.python, working_directory=self.root / 'netbox',
+                                  username='netbox', environment={'NETBOX_DB_PASSWORD': 'service-canary'})
+        runner = Mock(return_value=SimpleNamespace(returncode=0, stdout='["15.2", "7.2.1", "6.2.5"]'))
+
+        def discover(config, runner):
+            runner(['systemctl', 'show', config.units['netbox']])
+            return runtime
+
+        with patch('netbox_ops.upgrade_combined.pwd.getpwnam',
+                   return_value=SimpleNamespace(pw_uid=1001, pw_gid=1001, pw_name='netbox')), patch(
+                'netbox_ops.upgrade_combined.os.getgrouplist', return_value=[1001]), patch(
+                'netbox_ops.migration_environment.trusted_discovery_executable',
+                return_value='/usr/bin/systemctl'):
+            self.assertEqual(probe_server_versions(cfg, self.install, runner=runner, discover=discover),
+                             ('15.2', '6.2.5'))
+        systemd, app = runner.call_args_list
+        self.assertEqual(systemd.args[0][0], '/usr/bin/systemctl')
+        self.assertEqual(set(systemd.kwargs['env']), {'PATH', 'HOME', 'LANG'})
+        self.assertEqual(app.kwargs['env'], runtime.environment)
+        self.assertEqual(app.kwargs['user'], 1001)
 
     def test_probe_uses_lowest_redis_version_and_nonroot_user(self):
         runtime = SimpleNamespace(python=self.install.python,

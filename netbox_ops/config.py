@@ -12,7 +12,10 @@ from pathlib import Path
 from .migration_environment import (
     MigrationEnvironmentError, MigrationEnvironmentPolicy, MigrationEnvironmentReason, parse_policy,
 )
-from .platform import default_units, discover_service_units, PlatformError, postgres_cluster_port, has_postgres_clusters, detect_platform
+from .platform import (
+    default_units, discover_service_units, PlatformError, postgres_cluster_port,
+    has_postgres_clusters, detect_platform, isolated_platform_runner,
+)
 
 CONFIG_PATH = Path('/etc/netbox-ops/config.json')
 SERVICE_NAMES = ('netbox', 'netbox-rq', 'nginx', 'postgresql', 'redis')
@@ -139,27 +142,10 @@ def _has_duplicate_keys(value) -> bool:
     return False
 
 
-def load_config(path: Path = CONFIG_PATH) -> Configuration:
+def load_config(path: Path = CONFIG_PATH, *, require_migration: bool = False) -> Configuration:
     raw_config = _secure_config_text(path)
-    # Explicit unit overrides always win. Discovery is cached per process to
-    # avoid a systemctl probe on every menu refresh.
     try:
-        units = default_units().copy()
-    except PlatformError as exc:
-        # With an explicit configuration, defer discovery until we know which
-        # units are actually omitted; fully pinned configurations remain usable.
-        if raw_config is None:
-            raise ConfigError(str(exc)) from exc
-        units = discover_service_units(detect_platform().family, skip_postgres=True)
-        discovery_error = exc
-    else:
-        discovery_error = None
-    if raw_config is None:
-        port = (postgres_cluster_port(units['postgresql'])
-                if detect_platform().family == 'debian' else None)
-        return Configuration(units, postgres_port=port)
-    try:
-        data = json.loads(raw_config, object_pairs_hook=_ConfigObject)
+        data = {} if raw_config is None else json.loads(raw_config, object_pairs_hook=_ConfigObject)
         if not isinstance(data, dict) or set(data) - {'services', 'backup', 'upgrade'}:
             raise ValueError('top-level keys: only services, backup and upgrade are supported')
         policy = None
@@ -169,6 +155,23 @@ def load_config(path: Path = CONFIG_PATH) -> Configuration:
                     or set(upgrade) != {'migration_environment'}):
                 raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_POLICY)
             policy = parse_policy(upgrade['migration_environment'], Path(path).absolute())
+        if require_migration and policy is None:
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED)
+        # Decide isolation from the securely read policy before any subprocess.
+        discovery = {'runner': isolated_platform_runner} if policy is not None else {}
+        try:
+            units = (default_units(isolated=True) if policy is not None else default_units()).copy()
+        except PlatformError as exc:
+            if raw_config is None:
+                raise ConfigError(str(exc)) from exc
+            units = discover_service_units(detect_platform().family, skip_postgres=True, **discovery)
+            discovery_error = exc
+        else:
+            discovery_error = None
+        if raw_config is None:
+            port = (postgres_cluster_port(units['postgresql'])
+                    if detect_platform().family == 'debian' else None)
+            return Configuration(units, postgres_port=port)
         overrides = data.get('services', {})
         if not isinstance(overrides, dict):
             raise ValueError('services must be an object')
@@ -215,10 +218,10 @@ def load_config(path: Path = CONFIG_PATH) -> Configuration:
         postgres_port = backup.get('postgres_port')
         if postgres_port is not None and (type(postgres_port) is not int or not 1 <= postgres_port <= 65535):
             raise ValueError('backup.postgres_port must be a TCP port (1–65535)')
-        if detect_platform().family == 'debian' and units['postgresql'] == 'postgresql.service' and has_postgres_clusters():
+        if detect_platform().family == 'debian' and units['postgresql'] == 'postgresql.service' and has_postgres_clusters(**discovery):
             raise ValueError('Debian postgresql.service is not a cluster unit; configure services.postgresql (e.g. postgresql@16-main.service)')
         if postgres_port is None and detect_platform().family == 'debian':
-            postgres_port = postgres_cluster_port(units['postgresql'])
+            postgres_port = postgres_cluster_port(units['postgresql'], **discovery)
             if units['postgresql'].startswith('postgresql@') and postgres_port is None:
                 raise ValueError('Cannot resolve Debian PostgreSQL cluster port; set backup.postgres_port')
         if media == directory or directory in media.parents or media in directory.parents:
@@ -236,7 +239,7 @@ def reload_migration_configuration(cfg: Configuration) -> Configuration:
     if policy is None:
         return cfg
     try:
-        fresh = load_config(policy.config_origin)
+        fresh = load_config(policy.config_origin, require_migration=True)
     except (ConfigError, OSError, ValueError):
         raise MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED) from None
     if fresh != cfg:

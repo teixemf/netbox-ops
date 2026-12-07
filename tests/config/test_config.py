@@ -45,7 +45,7 @@ class MigrationConfigurationTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(dir='/root')
         self.addCleanup(temporary.cleanup)
         self.path = Path(temporary.name) / 'alternate.json'
-        self.enterContext(patch('netbox_ops.config.default_units', return_value=DEFAULT_UNITS.copy()))
+        self.defaults = self.enterContext(patch('netbox_ops.config.default_units', return_value=DEFAULT_UNITS.copy()))
         self.enterContext(patch('netbox_ops.config.detect_platform'))
         self.policy = {'file': '/etc/netbox/credentials.env', 'allow': ['NETBOX_DB_PASSWORD']}
 
@@ -62,6 +62,18 @@ class MigrationConfigurationTests(unittest.TestCase):
         self.assertEqual(reload_migration_configuration(cfg), cfg)
         self.write({})
         self.assertIsNone(load_config(self.path).migration_environment)
+
+    def test_opt_in_selects_isolated_discovery_before_any_client(self):
+        self.write({'upgrade': {'migration_environment': self.policy}})
+        cfg = load_config(self.path)
+        self.defaults.assert_called_once_with(isolated=True)
+        self.defaults.reset_mock()
+        self.write({})
+        with self.assertRaises(MigrationEnvironmentError):
+            reload_migration_configuration(cfg)
+        self.defaults.assert_not_called()
+        load_config(self.path)
+        self.defaults.assert_called_once_with()
 
     def test_invalid_or_duplicate_policy_never_echoes_value(self):
         valid = json.dumps(self.policy)

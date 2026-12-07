@@ -263,6 +263,41 @@ def clean_tool_environment() -> dict[str, str]:
     }
 
 
+def trusted_discovery_executable(command: str) -> str:
+    """Use only the system tool or a root-controlled absolute interpreter."""
+    fixed = {
+        'git': '/usr/bin/git', 'systemctl': '/usr/bin/systemctl',
+        'journalctl': '/usr/bin/journalctl', 'pg_lsclusters': '/usr/bin/pg_lsclusters',
+    }
+    try:
+        path = Path(fixed.get(command, command))
+        if not path.is_absolute() or '..' in path.parts:
+            raise ValueError
+        resolved = path.resolve(strict=True)
+        for candidate in (path, *path.parents, resolved, *resolved.parents):
+            info = candidate.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError
+        if not stat.S_ISREG(resolved.stat().st_mode) or not os.access(resolved, os.X_OK):
+            raise ValueError
+        return str(path)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        raise OSError('Cannot verify isolated discovery executable') from None
+
+
+def run_isolated_discovery(command, *, runner, **kwargs):
+    """Fixed environment for a discovery/service client, never application probes."""
+    executable = trusted_discovery_executable(command[0])
+    environment = clean_tool_environment()
+    environment['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
+    if command[0] == 'git':
+        environment.update(GIT_OPTIONAL_LOCKS='0', GIT_CONFIG_NOSYSTEM='1',
+                           GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0',
+                           GIT_NO_REPLACE_OBJECTS='1', GIT_ALLOW_PROTOCOL='https')
+    kwargs.pop('env', None)
+    return runner([executable, *command[1:]], env=environment, **kwargs)
+
+
 def clean_upgrade_environment(base_python: Path) -> dict[str, str]:
     """Fixed tool environment; never inherit caller or service variables."""
     return {
