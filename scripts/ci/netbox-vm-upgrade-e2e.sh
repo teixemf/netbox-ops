@@ -278,16 +278,29 @@ from netbox_ops.plugin_compatibility import fetch_pypi_json, fetch_release_decla
 metadata = fetch_pypi_json(plugin, '1.1.4')
 source_requests = []
 source_opener = build_opener(_NoReleaseRedirect()).open
+
+def rate_limit_headers(headers):
+    # Log only bounded numeric rate-limit metadata, never arbitrary headers,
+    # response bodies, credentials, or request identifiers.
+    observed = {}
+    if headers is not None:
+        for name in ('X-RateLimit-Limit', 'X-RateLimit-Remaining',
+                     'X-RateLimit-Reset', 'Retry-After'):
+            value = headers.get(name, '')
+            if len(value) <= 16 and value.isascii() and value.isdecimal():
+                observed[name] = int(value)
+    return observed
+
 def observe_source(request, timeout):
     try:
         response = source_opener(request, timeout=timeout)
     except HTTPError as exc:
-        source_requests.append((request.full_url, exc.code))
+        source_requests.append((request.full_url, exc.code, rate_limit_headers(exc.headers)))
         raise
     except OSError:
         source_requests.append((request.full_url, 'unavailable'))
         raise
-    source_requests.append((request.full_url, response.status))
+    source_requests.append((request.full_url, response.status, rate_limit_headers(response.headers)))
     return response
 older = fetch_release_declaration(metadata, '1.1.4', preliminary=True, opener=observe_source)
 assert older is not None and older.source.endswith('/HEAD/COMPATIBILITY.md'), (older, source_requests)
@@ -544,7 +557,9 @@ else
   # Cross-minor exercises the real combined CLI execution path. The three other
   # success scenarios executed the exact reviewed plan through the TUI.
   if [[ "$scenario" == cross-minor ]]; then
-    "${cli[@]}" "${args[@]}" --execute --approve-plan "$fingerprint" \
+    # Match the preview's detail level so a rejected approval exposes the
+    # fresh visible evidence, without changing the fingerprint or its check.
+    "${cli[@]}" "${args[@]}" --details --execute --approve-plan "$fingerprint" \
       --accept-unknowns --health-url "$status_url"
   fi
   [[ ! -e "$marker" ]]
