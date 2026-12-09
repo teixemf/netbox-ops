@@ -343,6 +343,34 @@ class CompatibilityTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, 'Cannot verify system metadata trust bundle'):
                 _metadata_tls_context()
 
+    @unittest.skipUnless(os.geteuid() == 0, 'disposable root fixture required')
+    def test_opt_in_tls_refuses_untrusted_and_invalid_system_bundle(self):
+        with tempfile.TemporaryDirectory(dir='/root', prefix='nbo-ca-') as temp:
+            directory = Path(temp) / 'certs'
+            directory.mkdir(mode=0o700)
+            bundle = directory / 'ca.pem'
+            bundle.write_text('synthetic-private-invalid-certificate')
+            bundle.chmod(0o600)
+            with patch('netbox_ops.plugin_compatibility._SYSTEM_CA_BUNDLES', (bundle,)):
+                with self.assertRaises(OSError) as error:
+                    _metadata_tls_context()
+                self.assertEqual(str(error.exception), 'Cannot verify system metadata trust bundle')
+                # A bundle under a writable ancestor cannot be trusted even
+                # if its contents could otherwise be loaded.
+                directory.chmod(0o770)
+                with patch('netbox_ops.plugin_compatibility.ssl.SSLContext') as create:
+                    with self.assertRaises(OSError) as error:
+                        _metadata_tls_context()
+                    self.assertEqual(str(error.exception), 'Cannot verify system metadata trust bundle')
+                    create.assert_not_called()
+                directory.chmod(0o700)
+                bundle.unlink()
+                bundle.mkdir(mode=0o700)
+                with patch('netbox_ops.plugin_compatibility.ssl.SSLContext') as create:
+                    with self.assertRaises(OSError):
+                        _metadata_tls_context()
+                    create.assert_not_called()
+
     def test_opt_in_resolver_uses_verified_interpreter_and_minimal_environment(self):
         interpreter = Path('/opt/netbox/venv/bin/python')
         calls = []

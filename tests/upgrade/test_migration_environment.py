@@ -13,9 +13,9 @@ from unittest.mock import patch
 
 from netbox_ops.migration_environment import (
     CREDENTIAL_NAMES, MAX_DECLARATIONS, MAX_SOURCE_BYTES, MAX_VALUE_BYTES,
-    MigrationEnvironmentError, MigrationEnvironmentPolicy, MigrationEnvironmentReason,
-    MigrationEnvironmentSnapshot, clean_upgrade_environment, initialize_binding_key,
-    parse_policy, resolve_migration_environment,
+    MigrationEnvironmentBinding, MigrationEnvironmentError, MigrationEnvironmentPolicy,
+    MigrationEnvironmentReason, MigrationEnvironmentSnapshot, clean_upgrade_environment,
+    initialize_binding_key, parse_policy, resolve_migration_environment, trusted_discovery_executable,
 )
 
 
@@ -121,6 +121,54 @@ class MigrationEnvironmentTests(unittest.TestCase):
             snapshot._revision = b'changed'
         with self.assertRaises(AttributeError):
             del snapshot._values
+
+    def test_binding_rejects_invalid_digest_identity_and_mutation(self):
+        snapshot = self.resolve()
+        python = Path(sys.executable)
+        identity = 'a' * 64
+        binding = snapshot.approval_binding(('fixture',), identity, python)
+        self.assertEqual(binding, snapshot.approval_binding(('fixture',), identity, python))
+        self.assertNotEqual(binding, snapshot.approval_binding(('fixture',), 'b' * 64, python))
+        self.assertNotEqual(binding, snapshot.approval_binding(('other',), identity, python))
+        self.assertNotEqual(binding, snapshot.approval_binding(('fixture',), identity, python.with_name(python.name + '-other')))
+        self.assertEqual(repr(binding), '<MigrationEnvironmentBinding redacted>')
+        self.assertNotIn(binding.fingerprint_input(), repr(binding))
+        with self.assertRaises(TypeError):
+            pickle.dumps(binding)
+        with self.assertRaises(AttributeError):
+            binding._digest = bytes(32)
+        with self.assertRaises(AttributeError):
+            del binding._digest
+        for invalid in (b'short', bytearray(32), 'a' * 64):
+            self.assert_reason(MigrationEnvironmentReason.INVALID_SNAPSHOT,
+                               lambda: MigrationEnvironmentBinding(invalid))
+        for database_identity, interpreter in (('synthetic-private-identity', python),
+                                              (None, python), (identity, Path('relative'))):
+            self.assert_reason(MigrationEnvironmentReason.INVALID_SNAPSHOT,
+                               lambda: snapshot.approval_binding(('fixture',), database_identity, interpreter))
+
+    def test_trusted_discovery_requires_regular_executable_and_safe_ancestors(self):
+        directory = self.directory / 'bin'
+        directory.mkdir(mode=0o700)
+        binary = directory / 'python'
+        binary.write_text('fixture only; never executed')
+        binary.chmod(0o700)
+        alias = self.directory / 'python'
+        alias.symlink_to(binary)
+        self.assertEqual(trusted_discovery_executable(str(alias)), str(alias))
+        for path, mode in ((binary, 0o600), (binary, 0o722), (directory, 0o770)):
+            original = path.stat().st_mode & 0o777
+            try:
+                path.chmod(mode)
+                with self.assertRaises(OSError) as error:
+                    trusted_discovery_executable(str(alias))
+                self.assertEqual(str(error.exception), 'Cannot verify isolated discovery executable')
+            finally:
+                path.chmod(original)
+        for path in (directory, 'synthetic-private-relative'):
+            with self.assertRaises(OSError) as error:
+                trusted_discovery_executable(str(path))
+            self.assertEqual(str(error.exception), 'Cannot verify isolated discovery executable')
 
     def test_revision_stable_and_selected_value_rotation(self):
         before = self.resolve()
