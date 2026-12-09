@@ -1298,15 +1298,26 @@ class UpgradeTuiTests(InterfaceFixture):
                     return result
 
                 self.assertEqual(dashboard._picker(component, Mock(submit=submit)), version)
-                self.assertEqual([r.action for r in requests], ['listing', 'catalogue', 'catalogue'])
-                self.assertEqual((requests[-1].focus, requests[-1].limit), (version, 1))
-                self.assertEqual(fetch.call_count, 2)
-                self.assertEqual(docs.call_count, 1)
-                self.assertTrue(any(menu.t('ut_picker_pending') in text for _, _, text, _ in menu.stdscr.writes))
+                if component is None:
+                    # Core candidates require intrinsic evidence only; no
+                    # dependent metadata lookup or continuation is needed.
+                    self.assertEqual([r.action for r in requests], ['listing', 'catalogue'])
+                    fetch.assert_not_called()
+                    docs.assert_not_called()
+                else:
+                    self.assertEqual([r.action for r in requests], ['listing', 'catalogue', 'catalogue'])
+                    self.assertEqual((requests[-1].focus, requests[-1].limit), (version, 1))
+                    self.assertEqual(fetch.call_count, 2)
+                    self.assertEqual(docs.call_count, 1)
+                    self.assertTrue(any(menu.t('ut_picker_pending') in text for _, _, text, _ in menu.stdscr.writes))
                 menu.stdscr.keys = iter([-1, curses.KEY_END, 10])
                 self.assertEqual(dashboard._picker(component, Mock(submit=submit)), version)
-                self.assertEqual(fetch.call_count, 2)
-                self.assertEqual(docs.call_count, 1)
+                if component is None:
+                    fetch.assert_not_called()
+                    docs.assert_not_called()
+                else:
+                    self.assertEqual(fetch.call_count, 2)
+                    self.assertEqual(docs.call_count, 1)
 
     def test_picker_stops_no_progress_and_f5_resumes_same_focus(self):
         from concurrent.futures import Future
