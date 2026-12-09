@@ -116,6 +116,7 @@ class TargetAssessment:
     python_requirements: PythonRequirements | None = None
     python_stages: tuple[StagePythonAssessment, ...] = ()
     path_finding: NetBoxPathFinding | None = None
+    deferred: bool = False
 
 
 @dataclass(frozen=True)
@@ -162,6 +163,12 @@ class TargetSnapshot:
     retrieval_diagnostics: tuple[str, ...] = ()
     releases: tuple[ReleaseAvailability, ...] = ()
     unmapped_releases: bool = False
+    plan_assessment: TargetAssessment | None = None
+
+    @property
+    def overall(self) -> TargetAssessment:
+        """Aggregate preliminary findings; never execution authorization."""
+        return self.plan_assessment if self.plan_assessment is not None else self.rows[0].assessment
 
 
 @dataclass(frozen=True)
@@ -232,6 +239,14 @@ def _unchecked(detail=UpgradeMessage('Metadata lookup budget reached; continue o
     return TargetAssessment('unchecked', 'unknown', (_evidence(UpgradeMessage('Discovery', 'discovery_source'), detail, 'unknown'),), True)
 
 
+def core_ready(assessment: TargetAssessment) -> bool:
+    return assessment.status == 'supported' and not assessment.pending
+
+
+def deferred_plugin(current: str, target: str) -> TargetAssessment:
+    return TargetAssessment('unchecked', 'installed' if current == target else 'unknown', deferred=True)
+
+
 class TargetModel:
     """Worker-backed read-only session with immutable requests/results.
 
@@ -285,6 +300,7 @@ class TargetModel:
         self._session = object()
         self._revision = 0
         self._active: TargetRequest | None = None
+        self._accepted_core: TargetRow | None = None
         self._projects = OrderedDict()
         self._releases = OrderedDict()
         self._documents = OrderedDict()
@@ -306,7 +322,14 @@ class TargetModel:
         self._revision += 1
         self._active = None
 
+    @property
+    def accepted_core(self) -> TargetRow | None:
+        row = self._accepted_core
+        return row if row is not None and row.target == self.selection.netbox else None
+
     def reset(self) -> None:
+        if self.selection.netbox != self.installed.netbox:
+            self._accepted_core = None
         self.selection = self.installed
         self._invalidate()
 
@@ -314,6 +337,8 @@ class TargetModel:
         if component is None:
             if version not in (*self.netbox_versions, self.installed.netbox):
                 raise UpgradePlanError(UpgradeMessage('Select an installed or discovered stable NetBox version', 'target_select_netbox'))
+            if version != self.selection.netbox:
+                self._accepted_core = None
             self.selection = replace(self.selection, netbox=version)
         else:
             current = dict(self.installed.plugins)
@@ -345,6 +370,8 @@ class TargetModel:
             raise UpgradePlanError(UpgradeMessage('Select an eligible configured plugin', 'target_select_plugin'))
         if not 0 <= offset or not 1 <= limit <= MAX_PICKER_ROWS:
             raise ValueError('Invalid catalogue window')
+        if action == 'relist':
+            self._accepted_core = None
         self._revision += 1
         request = TargetRequest(self._session, self._revision, self.selection, action,
                                 component, offset, limit, focus, skip)
@@ -356,6 +383,7 @@ class TargetModel:
             return False
         if isinstance(result, TargetSnapshot):
             self.selection = result.selection
+            self._accepted_core = result.rows[0]
         self._active = None
         return True
 
@@ -544,8 +572,8 @@ class TargetModel:
             requirements.append(None)
         return StagePythonAssessment(stage, installed, assess_python_feasibility(stage, installed, requirements))
 
-    def _netbox(self, selection, plugin_rows, budget) -> TargetAssessment:
-        target = selection.netbox
+    def _core(self, target, budget) -> TargetAssessment:
+        """Assess intrinsic NetBox evidence before looking at any plugin."""
         availability = ('installed' if target == self.installed.netbox else
                         'verified' if target in self.netbox_versions else
                         'unavailable' if self.context.tags else 'unknown')
@@ -553,7 +581,6 @@ class TargetModel:
         statuses = []
         prerequisites = []
         python_stages = []
-        pending = False
         ltree = None
         path_finding = None
         if availability not in ('installed', 'verified'):
@@ -594,63 +621,84 @@ class TargetModel:
                 evidence.append(_evidence('PostgreSQL ltree', detail,
                                           'supports' if ltree.status == 'installed' else 'unknown',
                                           kind='ltree_observation' if isinstance(detail, LtreeObservation) else 'ltree_diagnostic'))
+        if target != self.installed.netbox or self.runtime_changed:
+            python_stages = [self._stage_python(stage, (), incomplete_inventory=False) for stage in path]
+            statuses.extend(item.status for item in python_stages)
+        for finding in self.context.installation.warnings:
+            statuses.append('warning')
+            evidence.append(_evidence(UpgradeMessage('Local inventory', 'local_inventory_source'), finding, 'warns'))
+        return TargetAssessment(_status(statuses), availability, tuple(evidence),
+                                prerequisites=tuple(prerequisites), ltree=ltree,
+                                python_stages=tuple(python_stages), path_finding=path_finding)
+
+    def _plan_assessment(self, selection, core, plugin_rows, budget) -> TargetAssessment:
+        """Keep staged and shared findings independent of component status."""
+        target = selection.netbox
+        evidence = list(core.evidence)
+        statuses = [core.status, 'unchecked'] if core.pending else [core.status]
+        python_stages = []
+        pending = core.pending
+        path = tuple(dict.fromkeys(stage for stage, _ in core.prerequisites)) or (target,)
         assess_python = selection != self.installed or self.runtime_changed
         incomplete_inventory = self.context.plugin_selection_incomplete
-        unchanged_runtime = target == self.installed.netbox and not self.runtime_changed
-        baseline = tuple(row for row in plugin_rows if unchanged_runtime and row.current == row.target)
-        for stage in path:
-            final = stage == path[-1]
-            # Installed pins stay active until the final stage.
-            rows = plugin_rows if final else tuple(
-                TargetRow(name, version, version, self._plugin(name, version, stage, budget))
-                for name, version in self.installed.plugins)
-            if final and baseline:
-                affected = tuple(row for row in rows if row.current != row.target)
-            else:
-                affected = rows
-            if assess_python:
-                python = self._stage_python(stage, affected, incomplete_inventory=incomplete_inventory)
-                if final and baseline and python.feasibility.status == 'alternative':
-                    # An alternative interpreter would also affect unchanged plugins.
-                    affected += tuple(replace(row, assessment=self._plugin(
-                        row.component, row.target, stage, budget, assess_baseline=True))
-                        for row in baseline)
+        if core_ready(core):
+            unchanged_runtime = target == self.installed.netbox and not self.runtime_changed
+            baseline = tuple(row for row in plugin_rows if unchanged_runtime and row.current == row.target)
+            for stage in path:
+                final = stage == path[-1]
+                # Installed pins stay active until the final stage.
+                rows = plugin_rows if final else tuple(
+                    TargetRow(name, version, version, self._plugin(name, version, stage, budget))
+                    for name, version in self.installed.plugins)
+                if final and baseline:
+                    affected = tuple(row for row in rows if row.current != row.target)
+                else:
+                    affected = rows
+                if assess_python:
                     python = self._stage_python(stage, affected, incomplete_inventory=incomplete_inventory)
-                python_stages.append(python)
-                statuses.append(python.status)
-            for row in affected:
-                pending |= row.assessment.pending
-                statuses.append(row.assessment.status)
-                if row.assessment.status == 'supported':
-                    continue
-                source = row.component if final else f'{stage}: {row.component}'
-                reasons = [item for item in row.assessment.evidence
-                           if item.status in ('blocks', 'warns', 'unknown')]
-                for item in reasons:
-                    detail = diagnostic_prefix(row.target, diagnostic_prefix(item.source, item.detail))
-                    evidence.append(_evidence(source, detail, item.status))
-                if not reasons:
-                    evidence.append(_evidence(source, diagnostic_prefix(row.target, UpgradeMessage(
-                        row.assessment.status, 'target_state_' + row.assessment.status)),
-                                              'blocks' if row.assessment.status == 'conflict' else 'warns'))
+                    if final and baseline and python.feasibility.status == 'alternative':
+                        # An alternative interpreter would also affect unchanged plugins.
+                        affected += tuple(replace(row, assessment=self._plugin(
+                            row.component, row.target, stage, budget, assess_baseline=True))
+                            for row in baseline)
+                        python = self._stage_python(stage, affected, incomplete_inventory=incomplete_inventory)
+                    python_stages.append(python)
+                    statuses.append(python.status)
+                for row in affected:
+                    pending |= row.assessment.pending
+                    statuses.append(row.assessment.status)
+                    if row.assessment.status == 'supported':
+                        continue
+                    source = row.component if final else f'{stage}: {row.component}'
+                    reasons = [item for item in row.assessment.evidence
+                               if item.status in ('blocks', 'warns', 'unknown')]
+                    for item in reasons:
+                        detail = diagnostic_prefix(row.target, diagnostic_prefix(item.source, item.detail))
+                        evidence.append(_evidence(source, detail, item.status))
+                    if not reasons:
+                        evidence.append(_evidence(source, diagnostic_prefix(row.target, UpgradeMessage(
+                            row.assessment.status, 'target_state_' + row.assessment.status)),
+                                                  'blocks' if row.assessment.status == 'conflict' else 'warns'))
+        else:
+            python_stages.extend(core.python_stages)
         inventory_warnings = self.context.inventory.warnings if self.context.inventory else ()
-        for finding in (*self.context.installation.warnings, *inventory_warnings):
+        for finding in inventory_warnings:
             statuses.append('warning')
             evidence.append(_evidence(UpgradeMessage('Local inventory', 'local_inventory_source'), finding, 'warns'))
         if incomplete_inventory:
             statuses.append('warning')
             evidence.append(_evidence(UpgradeMessage('Inventory', 'inventory_source'), UpgradeMessage('Some configured plugins could not be reliably mapped', 'inventory_unmapped'), 'unknown'))
-        return TargetAssessment(_status(statuses), availability, tuple(evidence), pending,
-                                tuple(prerequisites), ltree, python_stages=tuple(python_stages),
-                                path_finding=path_finding)
+        return replace(core, status=_status(statuses), evidence=tuple(evidence), pending=pending,
+                       python_stages=tuple(python_stages))
 
-    def _rows(self, selection, budget):
+    def _rows(self, selection, budget, core):
         current = dict(self.installed.plugins)
-        plugins = tuple(TargetRow(name, current[name], target, self._plugin(name, target, selection.netbox, budget))
+        plugins = tuple(TargetRow(name, current[name], target,
+                                  self._plugin(name, target, selection.netbox, budget)
+                                  if core_ready(core) else deferred_plugin(current[name], target))
                         for name, target in selection.plugins)
-        netbox = TargetRow(None, self.installed.netbox, selection.netbox,
-                           self._netbox(selection, plugins, budget))
-        return (netbox, *plugins)
+        netbox = TargetRow(None, self.installed.netbox, selection.netbox, core)
+        return (netbox, *plugins), self._plan_assessment(selection, core, plugins, budget)
 
     def review_paths(self, selection, *, cancelled=None):
         return self._path_review.assess(
@@ -658,7 +706,7 @@ class TargetModel:
             dict(self.installed.plugins), selection.plugins, cancelled=cancelled, metadata=self._releases,
         )
 
-    def _suggest(self, selection, budget):
+    def _suggest(self, selection, budget, *, assess_plugins=True):
         proposed = dict(selection.plugins)
         notes = []
         partial = False
@@ -677,6 +725,8 @@ class TargetModel:
                     'listing_unavailable_plugin', name=name))
                 continue
             notes.extend(diagnostic_prefix(name, note) for note in listing.warnings)
+            if not assess_plugins:
+                continue  # Publication facts are independent of compatibility.
             versions = self._plugin_versions(name, listing)
             key = (name, selection.netbox)
             progress = self._suggestions.get(key, _SuggestionProgress(unresolved_newer=bool(listing.warnings)))
@@ -779,32 +829,34 @@ class TargetModel:
             self._picker_assessments.clear()
         if request.action in ('listing', 'relist', 'catalogue'):
             return self._picker(request, budget, notes)
-        partial = False
+        core = self._core(selection.netbox, budget)
+        partial = core.pending
         if request.action == 'suggest':
             if progress is not None:
                 progress('suggestions', 'running', None)
-            selection, warnings, partial = self._suggest(selection, budget)
+            selection, warnings, partial = self._suggest(selection, budget, assess_plugins=core_ready(core))
             notes.extend(warnings)
             if progress is not None:
                 progress('suggestions', 'partial' if partial or budget.failed_attempts else
-                         'review' if warnings or budget.diagnostics else 'done', None)
+                         'review' if warnings or budget.diagnostics or not core_ready(core) else 'done', None)
         budget.take(0)
         if progress is not None:
             progress('assessment', 'running', None)
         failures_before = budget.failed_attempts
         diagnostics_before = len(budget.diagnostics)
-        rows = self._rows(selection, budget)
-        paths = {item.transition.package: item for item in self.review_paths(selection, cancelled=cancelled)}
+        rows, overall = self._rows(selection, budget, core)
+        paths = ({item.transition.package: item for item in self.review_paths(selection, cancelled=cancelled)}
+                 if core_ready(core) else {})
         if paths:
             rows = tuple(replace(row, plugin_path=paths[row.component]) if row.component in paths else row
                          for row in rows)
-        pending = any(row.assessment.pending for row in rows)
+        pending = overall.pending or any(row.assessment.pending for row in rows)
         partial = partial or pending
         if progress is not None:
             # Missing compatibility declarations are findings, not unfinished work.
             # Keep actual failed retrievals and exhausted lookup budgets distinct.
             incomplete = pending or budget.failed_attempts > failures_before
-            findings = (any(row.assessment.status != 'supported' for row in rows)
+            findings = (overall.status != 'supported' or any(row.assessment.status != 'supported' for row in rows)
                         or len(budget.diagnostics) > diagnostics_before)
             progress('assessment', 'partial' if incomplete else 'review' if findings else 'done', None)
         if request.action == 'suggest' and not partial:
@@ -814,9 +866,9 @@ class TargetModel:
                 self._suggestions.pop((name, selection.netbox), None)
         notes.extend(budget.diagnostics)
         return TargetSnapshot(request, selection, rows,
-                              _status(row.assessment.status for row in rows),
+                              overall.status,
                               tuple(dict.fromkeys(notes)), partial, tuple(dict.fromkeys(budget.diagnostics)),
-                              self._release_availability(notes), self.context.plugin_selection_incomplete)
+                              self._release_availability(notes), self.context.plugin_selection_incomplete, overall)
 
     def _picker(self, request, budget, notes):
         name = request.component
@@ -859,15 +911,17 @@ class TargetModel:
 
     def _picker_row(self, name, current, version, selection, budget):
         candidate = replace(selection, netbox=version) if name is None else selection
-        context = candidate.plugins if name is None else selection.netbox
+        context = None if name is None else selection.netbox
         key = (name, version, context)
         budget.take(0)
+        if name is not None and not core_ready(self._core(selection.netbox, budget)):
+            return TargetRow(name, current, version, deferred_plugin(current, version))
         if key in self._picker_assessments:
             self._picker_assessments.move_to_end(key)
             return self._picker_assessments[key]
         failures = budget.failed_attempts
         completed = budget.completed_lookups
-        assessment = (self._rows(candidate, budget)[0].assessment if name is None else
+        assessment = (self._core(candidate.netbox, budget) if name is None else
                       self._plugin(name, version, selection.netbox, budget))
         retryable = budget.failed_attempts > failures and assessment.availability != 'unavailable'
         progressed = assessment.pending and budget.completed_lookups > completed

@@ -106,6 +106,8 @@ untruncated reasons; the full execution review and approval are unchanged.
 The version picker opens with Keep installed version first, followed by all
 eligible discovered releases in descending order. It uses the available screen
 height and continuous navigation; Page Up/Down moves by the visible viewport.
+The NetBox row reports intrinsic release, path and runtime evidence only. Dependent plugin rows are deferred with a muted `-` until that core assessment is OK; details explain the deferral. Shared Python constraints, intermediate-stage plugin requirements and inventory findings belong to overall preliminary plan feasibility, not the core row. Changing the core or refreshing inventory invalidates dependent findings; plugin-only edits preserve the accepted core while reassessing affected targets. The exact plan review remains authoritative, and preliminary status does not authorize or prevent execution independently of that review.
+
 Listing and preliminary compatibility assessment run separately in one
 read-only worker. The focused version gets priority within its batch. A pending
 focused row gets its own bounded continuation requests while lookups make
