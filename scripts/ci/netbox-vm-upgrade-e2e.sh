@@ -6,6 +6,12 @@ trap 'echo "FAIL: upgrade E2E fixture line $LINENO" >&2' ERR
 scenario=${1:?Missing scenario}
 source_version=${2:-4.4.10}
 fixture=${3:-fresh}
+metadata_digest=${4:-}
+if [[ "$scenario" == cross-minor ]]; then
+  [[ "$metadata_digest" =~ ^[0-9a-f]{64}$ ]]
+else
+  [[ -z "$metadata_digest" ]]
+fi
 case "$source_version:$fixture" in
   4.4.10:fresh|4.4.9:fresh) ;;
   4.4.9:pre-migrated) [[ "$scenario" == cross-minor ]] ;;
@@ -250,63 +256,41 @@ if [[ "$scenario" == cross-minor ]]; then
   for unit in netbox netbox-rq; do
     systemctl show -p ActiveEnterTimestampMonotonic --value "$unit" > "$scratch/$unit"
   done
-  python3 - "$target" "$plugin" "$new_plugin" <<'PY'
+  cli=(/opt/netbox-ops/venv/bin/python -I -B /opt/netbox-ops/scripts/ci/cross_minor_metadata.py cli "$metadata_digest" --lang en)
+  /opt/netbox-ops/venv/bin/python -I -B - "$target" "$plugin" "$new_plugin" "$metadata_digest" <<'PY'
 import sys
 from pathlib import Path
-sys.path.insert(0, '/opt/netbox-ops')
+sys.path.insert(0, '/opt/netbox-ops/scripts/ci')
+from cross_minor_metadata import changed_matrix_opener, guest_replay, plan_inputs, target_model, verify_provenance
+
+target, plugin, version, digest = sys.argv[1:]
+replay = guest_replay(digest)
+verify_provenance(replay)
 from netbox_ops.config import load_config
 from netbox_ops.plugin_inventory import inventory_plugins
-from netbox_ops.upgrade_ui import discover_context, make_plan
-from netbox_ops.upgrade_targets import TargetModel
+from netbox_ops.upgrade_execution import UpgradeExecutionError
+from netbox_ops.upgrade_ui import discover_context, execute_plan, make_plan
+from netbox_ops.plugin_compatibility import fetch_pypi_json, fetch_release_declaration
 
-target, plugin, version = sys.argv[1:]
 cfg = load_config()
+assert cfg.migration_environment is None
 context = discover_context(cfg)
 requirements = context.installation.root / 'local_requirements.txt'
 original = requirements.read_bytes()
-model = TargetModel(context)
+model = target_model(context, replay)
 model.select(None, target)
 preliminary = model.evaluate(model.request('assess'))
 assert preliminary.rows[0].assessment.ltree.status == 'available', preliminary.rows[0].assessment.evidence
 print('PASS: discovery observes native ltree creation requirement before migration')
-# The published legacy homepage must lead to the transferred repository's
-# exact-version matrix, not merely a synthetic fixture or artifact fallback.
-from urllib.error import HTTPError
-from urllib.request import build_opener
-from netbox_ops.plugin_compatibility import fetch_pypi_json, fetch_release_declaration, _NoReleaseRedirect
-
-metadata = fetch_pypi_json(plugin, '1.1.4')
-source_requests = []
-source_opener = build_opener(_NoReleaseRedirect()).open
-
-def rate_limit_headers(headers):
-    # Log only bounded numeric rate-limit metadata, never arbitrary headers,
-    # response bodies, credentials, or request identifiers.
-    observed = {}
-    if headers is not None:
-        for name in ('X-RateLimit-Limit', 'X-RateLimit-Remaining',
-                     'X-RateLimit-Reset', 'Retry-After'):
-            value = headers.get(name, '')
-            if len(value) <= 16 and value.isascii() and value.isdecimal():
-                observed[name] = int(value)
-    return observed
-
-def observe_source(request, timeout):
-    try:
-        response = source_opener(request, timeout=timeout)
-    except HTTPError as exc:
-        source_requests.append((request.full_url, exc.code, rate_limit_headers(exc.headers)))
-        raise
-    except OSError:
-        source_requests.append((request.full_url, 'unavailable'))
-        raise
-    source_requests.append((request.full_url, response.status, rate_limit_headers(response.headers)))
-    return response
-older = fetch_release_declaration(metadata, '1.1.4', preliminary=True, opener=observe_source)
-assert older is not None and older.source.endswith('/HEAD/COMPATIBILITY.md'), (older, source_requests)
+# Mandatory live acquisition was verified on the host and again above.
+# Exercise the same parser and exact legacy assertion through controlled replay.
+metadata = fetch_pypi_json(plugin, '1.1.4', opener=replay.open)
+older = fetch_release_declaration(metadata, '1.1.4', preliminary=True, opener=replay.open)
+assert older is not None and older.source.endswith('/HEAD/COMPATIBILITY.md'), older
 assert older.min_netbox == '4.3.0' and older.max_netbox == '4.5.x', older
-print('PASS: real published legacy homepage resolves exact default-branch compatibility row')
-bad = make_plan(context, 'plugins', None, {plugin: version})
+print('PASS: real published legacy homepage resolves exact default-branch compatibility row (live-acquired replay)')
+with plan_inputs(replay):
+    bad = make_plan(context, 'plugins', None, {plugin: version})
 assert not bad.can_execute
 check = next(c for stage in bad.stages for c in stage.plugin_checks if c.package == plugin)
 assert check.status == 'blocked', check
@@ -318,7 +302,8 @@ print('PASS: real reorder-rack release rejected on NetBox 4.4.x')
 
 inventory = inventory_plugins(context.installation, local_pin_names=('tomli-w', 'django-auth-ldap', 'python-ldap'))
 assert not any(p.package in ('tomli-w', 'django-auth-ldap', 'python-ldap') for p in inventory.proposals)
-plan = make_plan(context, 'stack', target, {plugin: version})
+with plan_inputs(replay):
+    plan = make_plan(context, 'stack', target, {plugin: version})
 assert plan.can_execute, plan.blockers
 assert all(r.resolution.status == 'passed' and r.resolution.checked_core for r in plan.dependency_reviews)
 assert all(dict(r.resolution.packages).get('tomli-w') == '1.2.0' for r in plan.dependency_reviews)
@@ -329,6 +314,22 @@ assert any(r.ltree in ('installed', 'available') for r in plan.dependency_review
 assert requirements.read_bytes() == original
 assert not list(Path('/var/lib/netbox-ops/pin-recovery').glob('pins-*/local_requirements.txt'))
 print('PASS: bare non-plugin requirement resolved at installed version without permanent pin')
+
+# Negative-only replay of lost documentary evidence: the real planner must
+# produce a different fingerprint and refuse the original approval. Never
+# execute or approve the changed plan, and do not modify the live snapshot.
+with plan_inputs(replay, opener=changed_matrix_opener(replay)):
+    changed = make_plan(context, 'stack', target, {plugin: version})
+    assert changed.fingerprint != plan.fingerprint
+    try:
+        execute_plan(cfg, 'stack', changed, fingerprint=plan.fingerprint,
+                     acknowledge_unknowns=True, health_url='http://127.0.0.1/api/status/')
+    except UpgradeExecutionError as exc:
+        assert 'Approved fingerprint does not match an executable plan' in str(exc)
+    else:
+        raise AssertionError('Changed metadata accepted old approval')
+replay.checked_bytes()
+print('PASS: changed metadata rejected original approval before downtime')
 
 PY
   [[ $(git -C "$root" rev-parse HEAD) == "$commit" && ! -e "$marker" ]]

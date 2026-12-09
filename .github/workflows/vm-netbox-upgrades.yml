@@ -83,6 +83,14 @@ jobs:
           echo "Baseline download + verification: $((SECONDS-start)) s"
           echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$BASELINE_TAG" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Acquire mandatory live cross-minor metadata on the host
+        if: matrix.scenario == 'cross-minor' || matrix.scenario == 'cross-minor-fresh'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/ci/cross_minor_metadata.py acquire "$RUNNER_TEMP/netbox-ci/cross-minor-metadata.json"
+
       - name: Execute upgrade in a disposable overlay
         env:
           NETBOX_VM_UPGRADE_SCENARIO: ${{ matrix.scenario == 'cross-minor-fresh' && 'cross-minor' || matrix.scenario }}

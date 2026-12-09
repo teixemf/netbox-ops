@@ -169,6 +169,16 @@ elif [[ "$mode" == verify ]]; then
       *) echo 'Invalid upgrade test scenario' >&2; exit 2 ;;
     esac
   fi
+  if [[ "$scenario" == cross-minor ]]; then
+    # The acquisition step has ended. Never forward its token to the VM.
+    [[ -z "${GH_TOKEN:-}" && -z "${GITHUB_TOKEN:-}" ]]
+    metadata_snapshot="$workdir/cross-minor-metadata.json"
+    [[ -f "$metadata_snapshot" && ! -L "$metadata_snapshot" ]]
+    metadata_digest=$(sha256sum "$metadata_snapshot" | cut -d' ' -f1)
+    [[ "$metadata_digest" =~ ^[0-9a-f]{64}$ ]]
+    python3 -I -B "$GITHUB_WORKSPACE/scripts/ci/cross_minor_metadata.py" verify "$metadata_snapshot" "$metadata_digest"
+    echo "Live metadata snapshot SHA256: $metadata_digest" >> "$GITHUB_STEP_SUMMARY"
+  fi
   for attempt in "${attempts[@]}"; do
     started=$SECONDS
     qemu-img create -f qcow2 -F qcow2 -b "$PWD/netbox-ubuntu24.qcow2" "overlay-$attempt.qcow2"
@@ -182,7 +192,15 @@ elif [[ "$mode" == verify ]]; then
       ssh_guest 'printf "%s\\n" netbox-ci-e2e | sudo tee /run/netbox-ops-ci-e2e >/dev/null'
       fixture=fresh
       if [[ "$baseline_version" == 4.4.9 ]]; then fixture=pre-migrated; fi
-      ssh_guest "sudo bash /opt/netbox-ops/scripts/ci/netbox-vm-upgrade-e2e.sh $scenario $source_version $fixture"
+      if [[ "$scenario" == cross-minor ]]; then
+        scp -i "./key-$attempt" -P 2222 -o BatchMode=yes \
+          -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=./known-$attempt" \
+          "$metadata_snapshot" ubuntu@127.0.0.1:/home/ubuntu/cross-minor-metadata.json
+        ssh_guest 'sudo install -o root -g root -m 0600 /home/ubuntu/cross-minor-metadata.json /run/netbox-ops-cross-minor-metadata.json && rm -f /home/ubuntu/cross-minor-metadata.json'
+        ssh_guest "sudo bash /opt/netbox-ops/scripts/ci/netbox-vm-upgrade-e2e.sh $scenario $source_version $fixture $metadata_digest"
+      else
+        ssh_guest "sudo bash /opt/netbox-ops/scripts/ci/netbox-vm-upgrade-e2e.sh $scenario $source_version $fixture"
+      fi
     elif (( attempt == 1 )); then
       if [[ "${NETBOX_VM_E2E:-0}" == 1 ]]; then
         ssh_guest 'printf "%s\\n" netbox-ci-e2e | sudo tee /run/netbox-ops-ci-e2e >/dev/null'
