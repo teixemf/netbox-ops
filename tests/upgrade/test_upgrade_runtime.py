@@ -1,6 +1,8 @@
 """Read-only runtime preflight tests with all external processes mocked."""
 import json
 import os
+import pickle
+
 import subprocess
 import sys
 import tempfile
@@ -120,6 +122,35 @@ class RuntimeTests(unittest.TestCase):
         reload.side_effect = MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED)
         with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
             context.revalidate()
+
+    def test_execution_context_rejects_removed_snapshot_and_serialization(self):
+        context, _, _, resolve, runtime, _ = self.migration_context_fixture()
+        with self.assertRaisesRegex(TypeError, 'cannot be serialized'):
+            pickle.dumps(context)
+        runtime.reset_mock()
+        resolve.return_value = None
+        with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
+            context.application_environment()
+        runtime.assert_not_called()
+
+    def test_opt_in_runtime_refuses_missing_snapshot_before_probes(self):
+        cfg = replace(self.cfg, migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        with self.assertRaisesRegex(UpgradeExecutionError, 'must be explicitly resolved'):
+            validate_upgrade_runtime(cfg, self.installation, Path('/usr/bin/python3.12'),
+                                     ('example_plugin',), runner=self.runner, discover=self.discover,
+                                     sql=self.sql)
+        self.sql.assert_not_called()
+        self.discover.assert_not_called()
+        self.runner.assert_not_called()
+
+    def test_runtime_unclassified_failure_redacts_child_output(self):
+        self.runner.return_value = SimpleNamespace(
+            returncode=1, stdout='synthetic-secret', stderr='synthetic-secret')
+        with self.assertRaisesRegex(UpgradeExecutionError, 'could not be matched') as caught:
+            self.verify()
+        self.assertNotIn('synthetic-secret', str(caught.exception))
+        self.assertEqual(self.runner.call_count, 1)
 
     def test_checks_both_writers_and_exact_upgrade_environment(self):
         self.verify()
@@ -327,6 +358,47 @@ class RuntimeTests(unittest.TestCase):
         self.runner.side_effect = [SimpleNamespace(returncode=0, stdout='netbox|5432|1234.5'), failure]
         with self.assertRaisesRegex(UpgradeExecutionError, 'NETBOX_DB_PASSWORD'):
             self.verify()
+
+    def test_ltree_unresolved_opt_in_and_invalid_probe_responses_fail_closed(self):
+        cfg = replace(self.cfg, migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        admin = Mock()
+        with patch('netbox_ops.upgrade_runtime.reload_migration_configuration', return_value=cfg), patch(
+                'netbox_ops.upgrade_runtime.resolve_migration_environment', return_value=None):
+            result = probe_ltree(cfg, self.installation, runner=self.runner,
+                                 discover=self.discover, sql=self.sql, admin_probe=admin)
+        self.assertEqual(result.status, 'unknown')
+        self.assertTrue(result.migration_configuration_failed)
+        self.assertIsNone(result.admin_port)
+        self.sql.assert_not_called()
+        self.runner.assert_not_called()
+        for raw in (None, 'synthetic-secret' * 2048):
+            with self.subTest(kind=type(raw).__name__):
+                self.runner.reset_mock()
+                self.runner.return_value = SimpleNamespace(returncode=0, stdout=raw)
+                result = probe_ltree(self.cfg, self.installation, runner=self.runner,
+                                     discover=self.discover, sql=self.sql, admin_probe=admin)
+                self.assertEqual(result.status, 'unknown')
+                self.assertIsNone(result.admin_port)
+                self.assertIn('invalid database probe response', str(result.details))
+                self.assertNotIn('synthetic-secret', str(result.details))
+                self.runner.assert_called_once()
+        admin.assert_not_called()
+
+    def test_ltree_admin_availability_uses_isolated_guard_and_refuses_errors(self):
+        from netbox_ops.upgrade_runtime import _ltree_admin_available
+
+        identity = 'netbox|5432|1234.5'
+        with patch('netbox_ops.upgrade_runtime._ltree_admin_sql') as guard:
+            guard.return_value = 't'
+            self.assertTrue(_ltree_admin_available(self.cfg, identity, 5432, isolated=True))
+            guard.assert_called_once_with(self.cfg, identity, 5432, isolated=True)
+            guard.reset_mock()
+            guard.return_value = 'f'
+            self.assertFalse(_ltree_admin_available(self.cfg, identity, 5432))
+            guard.assert_called_once_with(self.cfg, identity, 5432)
+            guard.side_effect = UpgradeExecutionError('synthetic-secret')
+            self.assertFalse(_ltree_admin_available(self.cfg, identity, 5432, isolated=True))
 
     def test_probe_failure_does_not_disclose_environment(self):
         self.runner.side_effect = OSError('never log this')

@@ -136,6 +136,41 @@ class LtreeInstallTests(unittest.TestCase):
         self.assertIsNone(review.migration_environment_binding)
         self.assertTrue(review.evidence.migration_configuration_failed)
 
+    def test_gated_admin_unresolved_snapshot_inventory_and_identity_never_authorize(self):
+        cfg, _, _ = self.prepare_gated_admin()
+        cases = (
+            (self.calls.resolve_migration_environment, None, self.snapshot),
+            (self.calls.inventory_plugins, SimpleNamespace(enabled=None),
+             SimpleNamespace(enabled=('example_plugin',))),
+            (self.calls.probe_ltree, replace(self.evidence, identity='b' * 64), self.evidence),
+        )
+        for index, (mock, rejected, original) in enumerate(cases):
+            with self.subTest(case=index):
+                mock.return_value = rejected
+                review = ltree.build_ltree_review(cfg)
+                self.assertIsNone(review.fingerprint)
+                self.assertIsNone(review.migration_environment_binding)
+                self.assertTrue(review.evidence.migration_configuration_failed)
+                mock.return_value = original
+        self.manager._backup.assert_not_called()
+        self.calls._ltree_admin_sql.assert_not_called()
+
+    def test_gated_admin_worktree_changes_after_verified_backup_refuse_ddl(self):
+        cfg, review, context = self.prepare_gated_admin()
+        verified = self.manager.verify.return_value
+
+        def verify_then_change(*args, **kwargs):
+            self.calls.inspect_git_installation.return_value = SimpleNamespace(
+                **{**vars(self.live), 'commit': 'b' * 40})
+            return verified
+
+        self.manager.verify.side_effect = verify_then_change
+        with self.assertRaisesRegex(UpgradeExecutionError, 'backup:.*no automatic rollback'):
+            ltree.apply_ltree_review(cfg, review, review.fingerprint)
+        self.manager.verify.assert_called_once_with('db', self.backup, isolated=True)
+        context.ltree_evidence.assert_not_called()
+        self.calls._ltree_admin_sql.assert_not_called()
+
     def test_gated_admin_success_uses_isolated_clients_and_context(self):
         cfg, review, context = self.prepare_gated_admin()
         self.assertEqual(ltree.apply_ltree_review(cfg, review, review.fingerprint), self.backup)

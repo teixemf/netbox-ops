@@ -21,6 +21,7 @@ from netbox_ops.plugin_upgrade import bind_reviewed_dependencies, prepare_plugin
 from netbox_ops.upgrade_discovery import GitNetBoxInstallation
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_git import PinnedStage
+from netbox_ops.upgrade_messages import UpgradeMessage
 from netbox_ops.upgrade_plan import UpgradePlanError, build_upgrade_plan
 from netbox_ops.upgrade_preflight import review_plan_dependencies, target_requirements
 from netbox_ops.upgrade_runtime import LtreeEvidence, probe_ltree
@@ -424,6 +425,49 @@ class DependencyReviewTests(unittest.TestCase):
         self.assertIn('migration environment binding key missing', result.blockers)
         runtime.assert_not_called()
         self.resolver.assert_not_called()
+
+    def test_opt_in_unresolved_snapshot_and_resolver_failures_block_without_disclosure(self):
+        plan = self.plugin_only()
+        typed = UpgradeMessage('Migration environment must be explicitly resolved', 'migration_unresolved')
+        for error, expected in (
+                (None, 'Migration environment must be explicitly resolved'),
+                (UpgradeExecutionError(typed), str(typed)),
+                (UpgradeExecutionError('synthetic-secret'), 'Cannot verify migration environment'),
+                (OSError('synthetic-secret'), 'Cannot verify migration environment'),
+                (ValueError('synthetic-secret'), 'Cannot verify migration environment'),
+                (TypeError('synthetic-secret'), 'Cannot verify migration environment')):
+            with self.subTest(error=type(error).__name__):
+                result, resolve, runtime = self.opt_in_review(plan, None, error=error)
+                self.assertFalse(result.can_execute)
+                self.assertIsNone(result.migration_environment_binding)
+                self.assertIn(expected, result.blockers)
+                self.assertNotIn('synthetic-secret', repr(result))
+                resolve.assert_called_once()
+                runtime.assert_not_called()
+        self.resolver.assert_not_called()
+        self.download.assert_not_called()
+
+    def test_opt_in_missing_variable_reports_only_approved_name(self):
+        result, _, runtime = self.opt_in_review(
+            self.plugin_only(), None,
+            error=MigrationEnvironmentError(MigrationEnvironmentReason.REQUIRED_VARIABLE,
+                                            'NETBOX_DB_PASSWORD'))
+        self.assertFalse(result.can_execute)
+        self.assertIsNone(result.migration_environment_binding)
+        self.assertIn('required environment variable missing: NETBOX_DB_PASSWORD', result.blockers)
+        runtime.assert_not_called()
+        self.resolver.assert_not_called()
+
+    def test_ltree_migration_configuration_failure_is_specific_blocker(self):
+        diagnostic = UpgradeMessage('required environment variable missing: {variable}',
+                                    'probe_missing_variable', variable='NETBOX_DB_PASSWORD')
+        self.ltree.return_value = LtreeEvidence(
+            'unknown', (diagnostic,), migration_configuration_failed=True)
+        result = self.review(self.build())
+        self.assertFalse(result.can_execute)
+        self.assertEqual(result.dependency_reviews[0].ltree, 'unknown')
+        self.assertIn('required environment variable missing: NETBOX_DB_PASSWORD', ' '.join(result.blockers))
+        self.assertNotIn('extension prerequisites unverified', ' '.join(result.blockers))
 
     def test_target_requirements_use_private_git_scratch(self):
         git = Mock(side_effect=['', '', 'b' * 40, 'Django==6.1.0'])
