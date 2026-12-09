@@ -91,6 +91,25 @@ class MigrationConfigurationTests(unittest.TestCase):
                 load_config(self.path)
             self.assertNotIn('synthetic-secret', str(error.exception))
 
+    def test_unrecognized_top_level_configuration_refused_before_discovery(self):
+        for data in ([], {'unrecognized': 'synthetic-secret'}):
+            with self.subTest(kind=type(data).__name__):
+                self.defaults.reset_mock()
+                self.write(data)
+                with self.assertRaisesRegex(ConfigError, 'top-level keys') as error:
+                    load_config(self.path)
+                self.assertNotIn('synthetic-secret', str(error.exception))
+                self.defaults.assert_not_called()
+
+    def test_legacy_reload_does_not_read_configuration_or_discover_services(self):
+        self.write({})
+        cfg = load_config(self.path)
+        self.path.unlink()
+        self.defaults.reset_mock()
+        with patch('netbox_ops.config.load_config', side_effect=AssertionError):
+            self.assertIs(reload_migration_configuration(cfg), cfg)
+        self.defaults.assert_not_called()
+
     def test_reload_refuses_removal_change_or_unsafe_origin(self):
         self.write({'upgrade': {'migration_environment': self.policy}})
         cfg = load_config(self.path)

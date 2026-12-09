@@ -243,6 +243,23 @@ class CombinedStageTests(unittest.TestCase):
         self.assertEqual(cleanup.call_args.args[0], ['/usr/bin/systemctl', 'stop', unit])
         self.assertEqual(cleanup.call_args.kwargs['env']['PATH'], '/usr/sbin:/usr/bin:/sbin:/bin')
 
+    def test_opt_in_ldap_refuses_untrusted_interpreter_or_launcher(self):
+        runner = Mock()
+        directory = self.root / 'rejected-ldap-build'
+        for responses in ([OSError('synthetic-secret')],
+                          [str(self.install.python), OSError('synthetic-secret')]):
+            with self.subTest(checks=len(responses)), patch(
+                    'netbox_ops.upgrade_combined.trusted_discovery_executable',
+                    side_effect=responses), patch('netbox_ops.upgrade_combined._stop_ldap_builder') as stop:
+                with self.assertRaisesRegex(UpgradeExecutionError,
+                                            'Cannot verify isolated LDAP wheel executables') as error:
+                    _build_ldap_wheel('python-ldap==3.4.8', self.install, directory,
+                                      runner=runner, isolated=True)
+                self.assertNotIn('synthetic-secret', str(error.exception))
+                stop.assert_not_called()
+                runner.assert_not_called()
+                self.assertFalse(directory.exists())
+
     def test_opt_in_wheel_build_refuses_untrusted_interpreter_before_writes(self):
         pins = self.prepare()[1].pins
         directory = self.root / 'rejected-wheel-download'

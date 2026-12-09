@@ -89,6 +89,22 @@ class SharedInterfaceTests(InterfaceFixture):
         self.assertEqual(official_tags(runner=runner), ('v4.4.10', 'v4.4.2'))
         self.assertIn('ls-remote', runner.call_args.args[0])
 
+    def test_isolated_release_lookup_uses_trusted_git_without_caller_credentials(self):
+        tag = f'{"a" * 40}\trefs/tags/v4.4.2\n'
+        runner = Mock(return_value=SimpleNamespace(returncode=0, stdout=tag))
+        with patch('netbox_ops.migration_environment.trusted_discovery_executable',
+                   return_value='/usr/bin/git') as trusted, patch.dict(os.environ, {
+                       'NETBOX_DB_PASSWORD': 'synthetic-secret', 'GIT_CONFIG_COUNT': '1',
+                       'HTTPS_PROXY': 'https://example.invalid', 'PATH': '/untrusted',
+                   }):
+            self.assertEqual(official_tags(runner=runner, isolated=True), ('v4.4.2',))
+            trusted.assert_called_once_with('git')
+            self.assertEqual(runner.call_args.args[0][0], '/usr/bin/git')
+            env = runner.call_args.kwargs['env']
+            self.assertEqual(env['PATH'], '/usr/sbin:/usr/bin:/sbin:/bin')
+            self.assertEqual(env['GIT_ALLOW_PROTOCOL'], 'https')
+            self.assertFalse({'NETBOX_DB_PASSWORD', 'GIT_CONFIG_COUNT', 'HTTPS_PROXY'} & env.keys())
+
     def test_opt_in_discovery_routes_inspection_and_release_lookup_to_isolation(self):
         cfg = replace(self.cfg, migration_environment=MigrationEnvironmentPolicy(
             Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
@@ -1024,6 +1040,28 @@ class UpgradeTuiTests(InterfaceFixture):
                     self.assertIn('F5', footer())
                     dashboard._draw_picker(*arguments, leaving=True)
                     self.assertEqual(' '.join(footer()), t('ut_picker_returning'))
+
+    def test_ltree_credential_diagnostics_retain_specific_safe_context_in_both_languages(self):
+        from netbox_ops.upgrade_messages import UpgradeMessage, diagnostic_prefix, render_upgrade_message
+        from netbox_ops.upgrade_targets import TargetEvidence
+
+        context = UpgradeMessage('{name} / {context}', 'probe_context', name='netbox',
+                                 context=UpgradeMessage('migration', 'probe_migration'))
+        for language in LANGUAGES:
+            dashboard, menu = self._dashboard(language=language)
+            for message in (
+                    UpgradeMessage('required environment variable missing: {variable}',
+                                   'probe_missing_variable', variable='NETBOX_DB_PASSWORD'),
+                    UpgradeMessage('database authentication failed', 'probe_authentication')):
+                detail = diagnostic_prefix(context, message)
+                item = TargetEvidence('PostgreSQL ltree', detail, 'blocks', 'ltree_diagnostic', '4.7.3')
+                for include_source in (True, False):
+                    with self.subTest(language=language, key=message.key, source=include_source):
+                        lines = dashboard._finding_lines(SimpleNamespace(target='4.7.3'), item,
+                                                         include_source=include_source)
+                        self.assertEqual(lines, [(render_upgrade_message(detail, menu.t), 'failure')])
+                        if message.key == 'probe_missing_variable':
+                            self.assertIn('NETBOX_DB_PASSWORD', lines[0][0])
 
     def test_missing_ltree_summary_uses_one_failure_and_keeps_context(self):
         from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
@@ -2582,6 +2620,29 @@ if __name__ == '__main__':
 
 
 class MigrationEnvironmentCLITests(unittest.TestCase):
+    def test_binding_key_failure_reports_safe_diagnostic_and_does_not_claim_success(self):
+        from netbox_ops.migration_environment import MigrationEnvironmentError, MigrationEnvironmentReason
+        from netbox_ops.upgrade_messages import render_upgrade_message
+        from netbox_ops.upgrade_runtime import migration_environment_message
+
+        args = build_parser().parse_args(['upgrade', 'environment', 'init'])
+        cfg = replace(Configuration(DEFAULT_UNITS), migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        failure = MigrationEnvironmentError(MigrationEnvironmentReason.KEY_UNSAFE)
+        for language in LANGUAGES:
+            t = Translator(language)
+            with self.subTest(language=language), patch('netbox_ops.cli.load_config', return_value=cfg), patch(
+                    'netbox_ops.migration_environment.initialize_binding_key', side_effect=failure) as init, patch(
+                    'netbox_ops.services.ExclusiveLock'), patch(
+                    'netbox_ops.config.reload_migration_configuration', return_value=cfg), patch(
+                    'netbox_ops.upgrade_ui.os.geteuid', return_value=0), redirect_stdout(io.StringIO()) as out, \
+                    redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(dispatch(args, t), 1)
+                init.assert_called_once_with()
+                self.assertEqual(out.getvalue(), '')
+                self.assertEqual(error.getvalue().strip(),
+                                 render_upgrade_message(migration_environment_message(failure), t))
+
     def test_explicit_key_setup_requires_policy_and_root(self):
         args = build_parser().parse_args(['upgrade', 'environment', 'init'])
         cfg = Configuration(DEFAULT_UNITS)

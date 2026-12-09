@@ -111,6 +111,67 @@ class MigrationEnvironmentTests(unittest.TestCase):
             self.assertEqual(child.returncode, 0)
             self.assertEqual(child.stdout + child.stderr, b'')
 
+    def test_real_native_descendants_inherit_only_intended_environment(self):
+        from netbox_ops.migration_environment import clean_tool_environment, isolated_dependency_environment
+        from netbox_ops.upgrade_process import run_managed
+
+        # No credential value in argv, and no environment dump in output.
+        # The Python leader launches a real native shell descendant which
+        # checks inherited names and the literal synthetic value's prefix.
+        native = (
+            'test "${NETBOX_SECRET_KEY+x}${NETBOX_REDIS_PASSWORD+x}${BASH_ENV+x}'
+            '${PYTHONPATH+x}${PGHOST+x}${GIT_CONFIG_COUNT+x}${PIP_INDEX_URL+x}" = "" || exit 1; '
+            'if test "$1" = application; then '
+            r'case "${NETBOX_DB_PASSWORD-}" in synthetic-\$LITERAL!-[0-9a-f]*) exit 0;; *) exit 2;; esac; '
+            'else test "${NETBOX_DB_PASSWORD+x}" = ""; fi'
+        )
+        leader = (
+            'import subprocess,sys; '
+            'raise SystemExit(subprocess.run(["/bin/sh","-c",sys.argv[1],"fixture",sys.argv[2]],'
+            'check=False,timeout=5).returncode)'
+        )
+        hostile = dict.fromkeys(('NETBOX_DB_PASSWORD', 'NETBOX_SECRET_KEY', 'NETBOX_REDIS_PASSWORD',
+                                'BASH_ENV', 'PYTHONPATH', 'PGHOST', 'GIT_CONFIG_COUNT', 'PIP_INDEX_URL'),
+                               'synthetic-caller')
+        with patch.dict(os.environ, hostile):
+            original = dict(os.environ)
+            python = Path(sys.executable)
+            for mode, environment in (
+                    ('administrative', clean_tool_environment()),
+                    ('dependency', isolated_dependency_environment()),
+                    ('internal', clean_upgrade_environment(python)),
+                    ('application', self.resolve().application_environment(python))):
+                with self.subTest(mode=mode):
+                    command = [sys.executable, '-I', '-c', leader, native, mode]
+                    result = run_managed(command, env=environment, timeout=10,
+                                         capture_output=True, check=False)
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout + result.stderr, b'')
+                    self.assertNotIn(self.canary, repr(command))
+                    self.assertEqual(dict(os.environ), original)
+
+    def test_isolated_platform_runner_and_postgres_search_path(self):
+        from netbox_ops.platform import isolated_platform_runner, pg_binary
+
+        result = subprocess.CompletedProcess([], 0, 'loaded', '')
+        with patch('netbox_ops.migration_environment.trusted_discovery_executable',
+                   return_value='/usr/bin/systemctl'), patch(
+                'netbox_ops.platform.subprocess.run', return_value=result) as runner, patch.dict(
+                os.environ, {'NETBOX_DB_PASSWORD': 'synthetic-secret', 'DBUS_SYSTEM_BUS_ADDRESS': 'hostile'}):
+            self.assertIs(isolated_platform_runner(['systemctl', 'show'], timeout=2), result)
+            self.assertEqual(runner.call_args.args[0], ['/usr/bin/systemctl', 'show'])
+            self.assertEqual(set(runner.call_args.kwargs['env']), {'PATH', 'HOME', 'LANG'})
+            self.assertEqual(runner.call_args.kwargs['timeout'], 2)
+            for failure in (OSError('synthetic-secret'), subprocess.TimeoutExpired('fixture', 2)):
+                runner.side_effect = failure
+                self.assertIsNone(isolated_platform_runner(['systemctl', 'show'], timeout=2))
+        with patch('netbox_ops.platform.shutil.which', return_value='/usr/bin/psql') as which:
+            self.assertEqual(pg_binary('psql'), '/usr/bin/psql')
+            which.assert_called_once_with('psql')
+            which.reset_mock()
+            self.assertEqual(pg_binary('psql', search_path='/usr/bin:/bin'), '/usr/bin/psql')
+            which.assert_called_once_with('psql', path='/usr/bin:/bin')
+
     def test_snapshot_redacted_and_not_serializable(self):
         snapshot = self.resolve()
         self.assertNotIn(self.canary, repr(snapshot))
