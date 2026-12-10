@@ -22,7 +22,7 @@ from .upgrade_messages import UpgradeMessage, diagnostic_error_message, render_u
 from .upgrade_plan import NetBoxPathError, NetBoxPathReason, UpgradePlanError
 from .upgrade_targets import (
     MAX_PICKER_ASSESSMENTS, MAX_PICKER_ROWS, TargetAssessment, TargetCatalogue, TargetEvidence, TargetModel,
-    TargetRow, TargetSelection, TargetSnapshot, discover_target_context,
+    TargetRow, TargetSelection, TargetSnapshot, core_ready, deferred_plugin, discover_target_context,
 )
 from .plugin_upgrade_paths import path_heading, path_importance, path_lines
 from .upgrade_ui import make_plan, summary_lines
@@ -53,7 +53,8 @@ def _validate_with_paths(model, snapshot, selection, operation, target, pins, ca
     plan = _calculate_validation(model.context, operation, target, pins)
     if plan is None or isinstance(plan, Exception):
         return plan
-    if snapshot is not None and snapshot.selection == selection:
+    if (snapshot is not None and snapshot.selection == selection
+            and core_ready(snapshot.rows[0].assessment)):
         paths = tuple(row.plugin_path for row in snapshot.rows if row.plugin_path is not None)
     else:
         paths = model.review_paths(selection, cancelled=cancelled)
@@ -223,7 +224,7 @@ class UpgradeDashboard:
             if context is None:
                 return (TargetRow(None, '?', '?', assessment),)
             return (TargetRow(None, context.installation.version, '?', assessment),
-                    *(TargetRow(name, version, '?', assessment)
+                    *(TargetRow(name, version, '?', deferred_plugin(version, '?'))
                       for name, version in sorted(context.plugins) if isinstance(version, str)))
         selection = self.model.selection
         if self.snapshot is not None and self.snapshot.selection == selection:
@@ -231,8 +232,9 @@ class UpgradeDashboard:
         else:
             current = dict(self.model.installed.plugins)
             unchecked = TargetAssessment('unchecked', 'unknown', pending=self.future is not None)
-            rows = (TargetRow(None, self.model.installed.netbox, selection.netbox, unchecked),
-                    *(TargetRow(name, current[name], version, unchecked) for name, version in selection.plugins))
+            core = self.model.accepted_core or TargetRow(None, self.model.installed.netbox, selection.netbox, unchecked)
+            rows = (core, *(TargetRow(name, current[name], version, unchecked if core_ready(core.assessment)
+                                      else deferred_plugin(current[name], version)) for name, version in selection.plugins))
         core = rows[0]
         failure = self._validation_failure
         if failure and failure.target_availability and core.target != core.current:
@@ -247,8 +249,12 @@ class UpgradeDashboard:
         elif core.assessment.path_finding and self._plan_matches():
             assessment = TargetAssessment('unchecked', 'verified')
         else:
-            return rows
-        return (replace(core, assessment=assessment), *rows[1:])
+            assessment = core.assessment
+        core = replace(core, assessment=assessment)
+        if not core_ready(assessment):
+            return (core, *(replace(row, assessment=deferred_plugin(row.current, row.target),
+                                    plugin_path=None, retryable=False, progressed=False) for row in rows[1:]))
+        return (core, *rows[1:])
 
     def _plan_matches(self):
         if (not self._inventory_valid or self.model is None or self.plan is None
@@ -451,6 +457,10 @@ class UpgradeDashboard:
                         self._discovery_states[task] = 'not_run'
 
     def _status(self, assessment):
+        if assessment.deferred:
+            return '-'
+        if assessment.pending and assessment.status == 'supported':
+            return self.t('ut_checking' if self.future is not None else 'ut_unchecked')
         if assessment.status == 'unchecked' and self.future is not None:
             return self.t('ut_checking')
         return self.t('ut_' + assessment.status)
@@ -462,6 +472,8 @@ class UpgradeDashboard:
     def _row_status(self, row):
         """Use neutral Unchanged only for a current, supported baseline."""
         assessment = row.assessment
+        if assessment.pending and assessment.status == 'supported':
+            return self._status(assessment), 'muted'
         neutral = (self._inventory_valid and self.model is not None and self.future is None
                    and self.snapshot is not None and self.snapshot.selection == self.model.selection
                    and self.model.selection.netbox == self.model.installed.netbox
@@ -617,13 +629,15 @@ class UpgradeDashboard:
             status = self.snapshot.status
             preliminary = (t('ut_preliminary_status', status=t('ut_' + status)), _STYLES[status])
             no_changes = self._no_changes()
-            stages = self.snapshot.rows[0].assessment.python_stages
+            stages = self.snapshot.overall.python_stages
             stage_finding = self._python_stage_finding(stages)
-            for row in self.snapshot.rows:
+            aggregate = replace(self.snapshot.rows[0], assessment=self.snapshot.overall)
+            for row in (*self.snapshot.rows, aggregate):
                 reasons = [e for e in row.assessment.evidence if e.status == 'blocks']
                 if reasons:
-                    lines.extend(self._finding_lines(row, reasons[0], include_source=False,
-                                                     prefix=f'{self._name(row.component)}: '))
+                    name = t('ut_plan') if row is aggregate else self._name(row.component)
+                    lines.extend(self._finding_lines(row, reasons[0], include_source=row is aggregate,
+                                                     prefix=f'{name}: '))
                     break
             else:
                 material = next((row for row in self.snapshot.rows
@@ -633,6 +647,9 @@ class UpgradeDashboard:
                                   self._row_status(material)[1]))
                 elif self.snapshot.warnings and not no_changes:
                     lines.append((self._message(self.snapshot.warnings[0]), 'warning'))
+                elif self.snapshot.overall.status == 'warning':
+                    if reason := self._primary_reason(aggregate):
+                        lines.append(reason)
             lines.extend(self._python_stage_line(stage) for stage in stages)
             if stage_finding:
                 lines.append(self._python_next(stage_finding))
@@ -706,6 +723,11 @@ class UpgradeDashboard:
         return reason, action
 
     def _component_lines(self, row, *, discovery=False, picker=False):
+        if row.assessment.deferred:
+            return [(self._name(row.component), ''),
+                    (f'{self.t("ut_col_current")}: {row.current}', 'muted'),
+                    (f'{self.t("ut_col_target")}: {row.target}', 'muted'),
+                    ('-', 'muted'), (self.t('ut_plugin_deferred'), 'muted')]
         stages = row.assessment.python_stages
         finding = self._python_stage_finding(stages)
         actions = [self._python_next(finding)] if finding else []
@@ -750,6 +772,8 @@ class UpgradeDashboard:
         version = row.current if row.current == row.target else f'{row.current} → {row.target}'
         state, style = self._row_status(row)
         result = [(f'{name}  {version}', ''), (state, style)]
+        if row.assessment.deferred:
+            result.append((t('ut_plugin_deferred'), 'muted'))
         if row.plugin_path is not None:
             result.append((path_heading(row.plugin_path, t), 'warning'))
         stage_finding = self._python_stage_finding(row.assessment.python_stages)
@@ -865,7 +889,12 @@ class UpgradeDashboard:
                     if detail[0] in (t('ut_ltree_migration_probe_short'), t('ut_ltree_probe_failed_short')):
                         next_step = (t('ut_ltree_review_dba'), 'muted')
                     break
-            stages = rows[0].assessment.python_stages
+            aggregate = replace(rows[0], assessment=self.snapshot.overall)
+            aggregate_reason = self._primary_reason(aggregate, include_source=True)
+            if aggregate_reason and (reason is None or
+                                     aggregate_reason[1] == 'failure' and reason[1] != 'failure'):
+                reason = (f'{t("ut_plan")}: {aggregate_reason[0]}', aggregate_reason[1])
+            stages = self.snapshot.overall.python_stages
             stage_finding = self._python_stage_finding(stages)
             if stage_finding and (stage_finding.status == 'conflict' or not reason or reason[1] != 'failure'):
                 reason = self._python_stage_line(stage_finding, compact=compact)
@@ -963,8 +992,14 @@ class UpgradeDashboard:
         diagnostic = self._plan_diagnostic(self._rows()) or self._catalogue_lines()
         lines = [*diagnostic, (self.t('ut_preliminary'), 'section'),
                  *self._component_lines(row), *self._path_lines((row,)), *self._inventory_lines()]
-        if row.component is not None and not self._plan_matches():
-            stages = self._rows()[0].assessment.python_stages
+        if (not self._plan_matches() and self.snapshot is not None and self.model is not None
+                and self.snapshot.selection == self.model.selection):
+            aggregate = replace(self._rows()[0], assessment=self.snapshot.overall)
+            lines.extend([(self.t('ut_plan'), 'section'),
+                          *(line for item in aggregate.assessment.evidence
+                            if item not in self._rows()[0].assessment.evidence
+                            for line in self._finding_lines(aggregate, item))])
+            stages = self.snapshot.overall.python_stages
             lines.extend(self._python_stage_line(stage) for stage in stages)
             finding = self._python_stage_finding(stages)
             if finding:
@@ -1316,7 +1351,7 @@ class UpgradeDashboard:
         elif not newer:
             lines.append((t('ut_release_up_to_date'), 'muted'))
         if snapshot.rows:
-            lines.extend((self._evidence_text(item), 'warning') for item in snapshot.rows[0].assessment.evidence
+            lines.extend((self._evidence_text(item), 'warning') for item in snapshot.overall.evidence
                          if getattr(item.source, 'key', None) == 'local_inventory_source')
         if full:
             lines.append((t('ut_release_sources'), 'muted'))
@@ -1522,6 +1557,8 @@ class UpgradeDashboard:
         """Show localized reason categories and markers; D retains their evidence."""
         t = self.t
         notes = [self._picker_reason(row, item) for item in self._picker_findings(row)]
+        if row.assessment.deferred:
+            notes.append(t('ut_plugin_deferred'))
         if stage := self._python_stage_finding(row.assessment.python_stages):
             notes.append(t('ut_note_runtime_' + ('blocks' if stage.status == 'conflict' else 'unknown'),
                            name='Python'))
@@ -1561,6 +1598,8 @@ class UpgradeDashboard:
         return self._finding_lines(row, item, picker=True, include_source=False)
 
     def _picker_detail_lines(self, row, *, full=False):
+        if row.assessment.deferred:
+            return [(self.t('ut_plugin_deferred'), 'muted')]
         findings = self._picker_findings(row)
         lines = []
         if path := row.assessment.path_finding:
@@ -1641,7 +1680,7 @@ class UpgradeDashboard:
             # semantic foreground and neutral notes remain on the panel.
             menu._put(y, 3, label.ljust(version_width) if index == cursor else label,
                       'selected' if index == cursor else '')
-            status = t('ut_' + row.assessment.status)
+            status = '-' if row.assessment.deferred else t('ut_' + row.assessment.status)
             menu._put(y, 4 + version_width, _clip(status, status_width), _STYLES[row.assessment.status])
             notes = self._picker_notes(row, latest, suggested, selected)
             menu._put(y, 5 + version_width + status_width, _clip(notes, notes_width))
@@ -1672,7 +1711,10 @@ class UpgradeDashboard:
         selected = self.model.selection.netbox if component is None else dict(self.model.selection.plugins)[component]
         suggested = (self.suggested.netbox if component is None else dict(self.suggested.plugins).get(component)
                      ) if self.suggested else None
-        rows = [TargetRow(component, current, current, TargetAssessment('unchecked', 'installed'))]
+        core = self.model.accepted_core
+        wait_for_core = component is not None and (core is None or not core_ready(core.assessment))
+        initial = deferred_plugin(current, current) if wait_for_core else TargetAssessment('unchecked', 'installed')
+        rows = [TargetRow(component, current, current, initial)]
         unassessed = tuple(rows)
         positions = {current: 0}
         retained = OrderedDict()
@@ -1726,6 +1768,9 @@ class UpgradeDashboard:
                         warnings = tuple(dict.fromkeys((*warnings, *result.warnings)))
                         if request.action in ('listing', 'relist'):
                             rows = list(result.rows) or rows
+                            core = self.model.accepted_core
+                            if component is not None and (core is None or not core_ready(core.assessment)):
+                                rows = [replace(row, assessment=replace(row.assessment, deferred=True)) for row in rows]
                             unassessed = tuple(rows)
                             positions = {row.target: i for i, row in enumerate(rows)}
                             retained.clear()

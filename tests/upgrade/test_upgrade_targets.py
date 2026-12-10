@@ -13,7 +13,8 @@ from netbox_ops.upgrade_discovery import GitNetBoxInstallation
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_plan import NetBoxPathReason, UpgradePlanError
 from netbox_ops.upgrade_targets import (
-    MAX_PICKER_ASSESSMENTS, MAX_PICKER_ROWS, ReleaseAvailability, TargetModel, TargetSelection, discover_target_context,
+    MAX_PICKER_ASSESSMENTS, MAX_PICKER_ROWS, ReleaseAvailability, TargetAssessment, TargetModel, TargetSelection,
+    discover_target_context,
 )
 from netbox_ops.upgrade_ui import UpgradeContext
 
@@ -74,6 +75,92 @@ class TargetModelTests(unittest.TestCase):
         result = model.evaluate(model.request(action, component, **kwargs))
         self.assertTrue(model.accept(result))
         return result
+
+    def issue_282_fixture(self):
+        from netbox_ops.upgrade_discovery import Prerequisite
+
+        name = 'netbox-reorder-rack'
+        self.context = replace(
+            self.context, installation=replace(self.context.installation, version='4.4.9'),
+            tags=('v4.7.7', 'v4.4.10', 'v4.4.9'),
+            inventory=replace(self.context.inventory, enabled=('netbox_reorder_rack',), packages=(
+                InstalledPackage(name, '1.1.4', ('netbox_reorder_rack',)),)))
+        self.versions = {name: {
+            '1.1.4': ('netbox>=4.4,<4.5', published()),
+            '1.1.5': ('netbox>=4.7,<4.8', published()),
+        }}
+        model = self.model()
+
+        def prerequisites(stage, *_args, **_kwargs):
+            blocked = stage == '4.7.7'
+            return (Prerequisite('PostgreSQL', '>=16' if blocked else '>=15', '15.2',
+                                 'blocked' if blocked else 'ok', 'controlled runtime finding'),)
+
+        return model, name, prerequisites
+
+    def test_issue_282_core_first_three_transitions(self):
+        model, name, prerequisites = self.issue_282_fixture()
+        with patch('netbox_ops.upgrade_targets.check_prerequisites', side_effect=prerequisites):
+            self.run_request(model, 'listing', name)
+            model.select(name, '1.1.5')
+            self.fetcher.reset_mock()
+            with patch.object(model, 'review_paths', return_value=()) as paths:
+                blocked = self.run_request(model)
+                self.assertEqual([row.assessment.status for row in blocked.rows], ['conflict', 'unchecked'])
+                self.assertTrue(blocked.rows[1].assessment.deferred)
+                self.assertEqual(blocked.status, 'conflict')
+                self.fetcher.assert_not_called()
+                paths.assert_not_called()
+                model.select(None, '4.4.10')
+                self.assertIsNone(model.accepted_core)
+                incompatible = self.run_request(model)
+                self.assertEqual([row.assessment.status for row in incompatible.rows], ['supported', 'conflict'])
+                self.assertEqual(incompatible.status, 'conflict')
+                core = model.accepted_core
+                model.select(name, '1.1.4')
+                self.assertIs(model.accepted_core, core)
+                compatible = self.run_request(model)
+                self.assertEqual([row.assessment.status for row in compatible.rows], ['supported', 'supported'])
+                self.assertEqual(compatible.status, 'supported')
+                self.assertEqual(compatible.rows[0], incompatible.rows[0])
+                self.assertFalse(compatible.rows[1].assessment.deferred)
+
+    def test_unready_core_defers_all_plugins_in_assessment_suggestion_and_picker(self):
+        for status, pending in (('warning', False), ('conflict', False), ('unchecked', True), ('supported', True)):
+            with self.subTest(status=status, pending=pending):
+                model = self.model()
+                core = TargetAssessment(status, 'verified', pending=pending)
+                self.fetcher.reset_mock()
+                with patch.object(model, '_core', return_value=core), patch.object(
+                        model, '_plugin', side_effect=AssertionError('dependent compatibility before core OK')), patch.object(
+                        model, 'review_paths', side_effect=AssertionError('dependent paths before core OK')):
+                    assessed = self.run_request(model)
+                    self.assertTrue(all(row.assessment.deferred for row in assessed.rows[1:]))
+                    self.assertEqual(assessed.partial, pending)
+                    self.assertNotEqual(assessed.status, 'supported')
+                    suggested = self.run_request(model, 'suggest')
+                    self.assertEqual(suggested.selection, assessed.selection)
+                    self.assertEqual(suggested.releases[1].coverage, 'checked')
+                    picker = self.run_request(model, 'catalogue', 'demo-plugin')
+                    self.assertTrue(all(row.assessment.deferred for row in picker.rows))
+                    self.fetcher.assert_called_once_with('demo-plugin')
+                    self.docs.assert_not_called()
+
+    def test_accepted_core_survives_plugin_edit_but_not_core_edit_or_refresh(self):
+        model = self.model()
+        accepted = self.run_request(model, 'suggest')
+        core = model.accepted_core
+        self.assertIs(core, accepted.rows[0])
+        stale = model.evaluate(model.request())
+        model.select('demo-plugin', '1.0.0')
+        self.assertIs(model.accepted_core, core)
+        self.assertFalse(model.accept(stale))
+        model.select(None, '4.5.0')
+        self.assertIsNone(model.accepted_core)
+        self.run_request(model)
+        self.assertIsNone(model.refreshed(self.context).accepted_core)
+        self.run_request(model, 'relist', 'demo-plugin')
+        self.assertIsNone(model.accepted_core)
 
     def test_cancelled_evaluation_does_not_fetch_remote_metadata(self):
         from concurrent.futures import CancelledError
@@ -255,7 +342,8 @@ class TargetModelTests(unittest.TestCase):
         disjoint = self.run_request(model, 'suggest')
         core, *plugins = disjoint.rows
         self.assertEqual(disjoint.status, 'conflict')
-        self.assertEqual(core.assessment.python_stages[0].feasibility.status, 'disjoint')
+        self.assertEqual(core.assessment.status, 'supported')
+        self.assertEqual(disjoint.overall.python_stages[0].feasibility.status, 'disjoint')
         self.assertTrue(all(row.assessment.status == 'supported' for row in plugins))
         calls = self.fetcher.call_args_list[:]
         self.assertEqual(self.run_request(model).rows, disjoint.rows)
@@ -268,7 +356,7 @@ class TargetModelTests(unittest.TestCase):
         installed = self.run_request(refreshed)
         self.assertEqual(installed.selection, disjoint.selection)
         self.assertEqual(installed.status, 'supported')
-        self.assertEqual(installed.rows[0].assessment.python_stages[0].feasibility.status, 'installed')
+        self.assertEqual(installed.overall.python_stages[0].feasibility.status, 'installed')
 
     def test_plugin_only_alternative_checks_other_configured_plugins_without_recertifying_baseline(self):
         self.configure_python_pair('>=3.12.4', '<3.12.4')
@@ -278,14 +366,14 @@ class TargetModelTests(unittest.TestCase):
         model.select('demo-plugin', '2.0.0')
         result = self.run_request(model)
         self.assertEqual(result.status, 'conflict')
-        self.assertEqual(result.rows[0].assessment.python_stages[0].feasibility.status, 'disjoint')
+        self.assertEqual(result.overall.python_stages[0].feasibility.status, 'disjoint')
         self.assertIn(('other-plugin', '1.0.0'), [call.args for call in self.fetcher.call_args_list])
         self.assertEqual(result.rows[2].assessment.status, 'supported')
         model.reset()
         self.fetcher.reset_mock()
         baseline = self.run_request(model)
         self.assertEqual(baseline.status, 'supported')
-        self.assertEqual(baseline.rows[0].assessment.python_stages, ())
+        self.assertEqual(baseline.overall.python_stages, ())
         self.fetcher.assert_not_called()
 
     def test_intermediate_stage_uses_installed_pins_for_joint_python(self):
@@ -297,7 +385,7 @@ class TargetModelTests(unittest.TestCase):
             model.select(package, '2.0.0')
         with patch('netbox_ops.upgrade_targets.required_netbox_path', return_value=('4.5.0', '4.6.2')):
             result = self.run_request(model)
-        stages = result.rows[0].assessment.python_stages
+        stages = result.overall.python_stages
         self.assertEqual([(item.netbox, item.feasibility.status) for item in stages],
                          [('4.5.0', 'disjoint'), ('4.6.2', 'alternative')])
         self.assertEqual(stages[1].feasibility.witness, '3.13.0')
@@ -315,7 +403,7 @@ class TargetModelTests(unittest.TestCase):
         model.select('other-plugin', '2.0.0')
         result = self.run_request(model)
         self.assertEqual(result.status, 'warning')
-        self.assertEqual(result.rows[0].assessment.python_stages[0].feasibility.status, 'unknown')
+        self.assertEqual(result.overall.python_stages[0].feasibility.status, 'unknown')
 
     def test_unchanged_baseline_requires_no_remote_compatibility_lookup(self):
         model = self.model()
@@ -393,10 +481,11 @@ class TargetModelTests(unittest.TestCase):
             self.versions['demo-plugin']['1.0.0'] = ('netbox<4.5', published())
             result = self.run_request(model)
         self.assertEqual(result.rows[1].assessment.status, 'supported')
-        self.assertEqual(result.rows[0].assessment.status, 'conflict')
+        self.assertEqual(result.rows[0].assessment.status, 'supported')
+        self.assertEqual(result.status, 'conflict')
         self.assertIn(('demo-plugin', '1.0.0'), [call.args for call in self.fetcher.call_args_list])
         self.assertTrue(any(e.status == 'blocks' and '1.0.0' in e.detail
-                            for e in result.rows[0].assessment.evidence))
+                            for e in result.overall.evidence))
 
     def test_baseline_keeps_local_inventory_and_runtime_findings(self):
         context = replace(self.context, tags=('v4.4.0',), postgres='12.0',
@@ -404,8 +493,9 @@ class TargetModelTests(unittest.TestCase):
         model = TargetModel(context, fetcher=self.fetcher, docs_fetcher=self.docs)
         result = self.run_request(model)
         self.assertEqual(result.rows[0].assessment.status, 'conflict')
-        self.assertTrue(any('Installed pin differs' in e.detail for e in result.rows[0].assessment.evidence))
-        self.assertEqual(result.rows[1].assessment.status, 'supported')
+        self.assertTrue(any('Installed pin differs' in e.detail for e in result.overall.evidence))
+        self.assertEqual(result.rows[1].assessment.status, 'unchecked')
+        self.assertTrue(result.rows[1].assessment.deferred)
         self.fetcher.assert_not_called()
 
     def test_exact_release_yanked_not_suggested_and_not_mislabeled_conflict(self):
@@ -438,7 +528,8 @@ class TargetModelTests(unittest.TestCase):
         result = self.run_request(model)
         self.assertEqual(dict(model.selection.plugins),
                          {'demo-plugin': '2.0.0', 'other-plugin': '1.0.0'})
-        self.assertEqual([row.assessment.status for row in result.rows], ['conflict'] * 3)
+        self.assertEqual([row.assessment.status for row in result.rows], ['supported', 'conflict', 'conflict'])
+        self.assertEqual(result.status, 'conflict')
         self.assertEqual(model.selection.plan_arguments(model.installed),
                          ('stack', '4.5.0', {'demo-plugin': '2.0.0'}))
         model.select(None, model.installed.netbox)
@@ -484,10 +575,14 @@ class TargetModelTests(unittest.TestCase):
         self.assertEqual(picker.total, 3)
         self.assertEqual([r.target for r in picker.rows], ['4.4.0', '4.6.2'])
         self.assertEqual(picker.rows[1].assessment.status, 'supported')
-        self.assertEqual(picker.rows[0].assessment.status, 'conflict')
+        self.assertEqual(picker.rows[0].assessment.status, 'supported')
         page = self.run_request(model, 'catalogue', None, offset=2)
         self.assertEqual([r.target for r in page.rows], ['4.5.0'])
-        self.assertEqual(page.rows[0].assessment.status, 'conflict')
+        self.assertEqual(page.rows[0].assessment.status, 'supported')
+        model.select(None, '4.5.0')
+        assessed = self.run_request(model)
+        self.assertEqual(assessed.status, 'conflict')
+        self.assertEqual(assessed.rows[0].assessment.status, 'supported')
         with self.assertRaises(ValueError):
             model.request('catalogue', limit=MAX_PICKER_ROWS + 1)
         model = TargetModel(replace(self.context, postgres='12.0'),
@@ -495,20 +590,20 @@ class TargetModelTests(unittest.TestCase):
         result = self.run_request(model, 'suggest')
         self.assertEqual(result.rows[0].assessment.status, 'conflict')
 
-    def test_core_picker_resumes_focused_row_with_shared_stage_evidence(self):
+    def test_core_picker_has_intrinsic_evidence_without_plugin_lookups(self):
         model = self.model(max_remote_lookups=2)
         first = self.run_request(model, 'catalogue', focus='4.4.0')
-        self.assertEqual([row.assessment.pending for row in first.rows], [False, True, True])
-        self.assertEqual(self.fetcher.call_count, 2)
+        self.assertEqual([row.assessment.pending for row in first.rows], [False, False, False])
+        self.assertTrue(all(row.assessment.status == 'supported' for row in first.rows))
+        self.fetcher.assert_not_called()
         self.docs.assert_not_called()
         resumed = self.run_request(model, 'catalogue', offset=2, limit=1, focus='4.5.0')
         row, = resumed.rows
         self.assertEqual(row.target, '4.5.0')
-        self.assertFalse(row.assessment.pending)
         self.assertEqual(row.assessment.python_stages[0].netbox, row.target)
         self.assertTrue(row.assessment.prerequisites)
-        self.assertEqual(self.fetcher.call_count, 2)
-        self.assertEqual(self.docs.call_count, 1)
+        self.fetcher.assert_not_called()
+        self.docs.assert_not_called()
 
     def test_plugin_picker_does_not_replay_completed_rows_after_metadata_eviction(self):
         model = self.model(max_remote_lookups=2)

@@ -252,6 +252,8 @@ tag data. Installed versions can still be shown when inventory is trustworthy.
 Check Git access when the lookup fails, and press F5 to request a fresh
 catalogue. A failed lookup leaves release availability unknown.
 
+The dashboard first assesses the selected NetBox release and its intrinsic prerequisites. Plugins remain not assessed (muted `-`) while the core assessment is pending, uncertain or conflicting; their selected targets are retained. Individual plugin conflicts and staged/shared dependency findings contribute to preliminary overall plan feasibility, not to intrinsic core status. A core OK is not a statement that the plan is executable. Exact validation, approval, revalidation, backup and recovery checks are unchanged.
+
 The preliminary dashboard checks for a common Python version for the selected
 NetBox and plugin releases at each applicable stage. Intermediate stages use
 the installed plugin versions until the final pin change. The dashboard

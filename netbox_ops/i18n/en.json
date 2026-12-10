@@ -715,6 +715,7 @@
   "ut_supported": "OK",
   "ut_warning": "Warning",
   "ut_conflict": "Conflict",
+  "ut_plugin_deferred": "Plugin assessment deferred until NetBox is OK.",
   "ut_unchecked": "Not checked",
   "ut_checking": "Checking",
   "ut_partial": "Partial · suggest/retry",
