@@ -609,12 +609,14 @@ class UpgradeTuiTests(InterfaceFixture):
                     self.assertTrue(model.accept(result))
                     core, plugin = result.rows
                     stage = StagePythonAssessment(core.target, '3.12.3', PythonFeasibility(finding, witness))
-                    core = replace(core, assessment=replace(core.assessment, status=status, python_stages=(stage,)))
-                    dashboard.snapshot = replace(result, rows=(core, plugin), status=status)
+                    overall = replace(result.overall, status=status, python_stages=(stage,))
+                    dashboard.snapshot = replace(result, plan_assessment=overall, status=status)
                     message = menu.t('ut_python_stage_' + finding, stage=core.target, installed='3.12.3',
                                      witness=witness)
                     self.assertIn((message, style), dashboard._summary_lines(dashboard._rows()))
-                    self.assertIn((message, style), dashboard._component_lines(core))
+                    if finding != 'installed':
+                        self.assertNotIn((message, style), dashboard._component_lines(core))
+                    self.assertEqual(core.assessment.status, 'supported')
                     self.assertIn((message, style), dashboard._overview_lines())
                     if finding != 'installed':
                         next_action = menu.t('ut_python_next_' + finding)
@@ -1384,15 +1386,26 @@ class UpgradeTuiTests(InterfaceFixture):
                     return result
 
                 self.assertEqual(dashboard._picker(component, Mock(submit=submit)), version)
-                self.assertEqual([r.action for r in requests], ['listing', 'catalogue', 'catalogue'])
-                self.assertEqual((requests[-1].focus, requests[-1].limit), (version, 1))
-                self.assertEqual(fetch.call_count, 2)
-                self.assertEqual(docs.call_count, 1)
-                self.assertTrue(any(menu.t('ut_picker_pending') in text for _, _, text, _ in menu.stdscr.writes))
+                if component is None:
+                    # Core candidates require intrinsic evidence only; no
+                    # dependent metadata lookup or continuation is needed.
+                    self.assertEqual([r.action for r in requests], ['listing', 'catalogue'])
+                    fetch.assert_not_called()
+                    docs.assert_not_called()
+                else:
+                    self.assertEqual([r.action for r in requests], ['listing', 'catalogue', 'catalogue'])
+                    self.assertEqual((requests[-1].focus, requests[-1].limit), (version, 1))
+                    self.assertEqual(fetch.call_count, 2)
+                    self.assertEqual(docs.call_count, 1)
+                    self.assertTrue(any(menu.t('ut_picker_pending') in text for _, _, text, _ in menu.stdscr.writes))
                 menu.stdscr.keys = iter([-1, curses.KEY_END, 10])
                 self.assertEqual(dashboard._picker(component, Mock(submit=submit)), version)
-                self.assertEqual(fetch.call_count, 2)
-                self.assertEqual(docs.call_count, 1)
+                if component is None:
+                    fetch.assert_not_called()
+                    docs.assert_not_called()
+                else:
+                    self.assertEqual(fetch.call_count, 2)
+                    self.assertEqual(docs.call_count, 1)
 
     def test_picker_stops_no_progress_and_f5_resumes_same_focus(self):
         from concurrent.futures import Future
@@ -1593,7 +1606,7 @@ class UpgradeTuiTests(InterfaceFixture):
             conflict = replace(warning, status='conflict', evidence=(
                 CompatibilityEvidence('PluginConfig', 'Known incompatibility', 'blocks'),))
             blocked = replace(rows[1], assessment=conflict)
-            dashboard.snapshot = replace(dashboard.snapshot, rows=(replace(rows[0], assessment=conflict), blocked),
+            dashboard.snapshot = replace(dashboard.snapshot, rows=(rows[0], blocked),
                                          status='conflict')
             self.assertEqual(dashboard._row_status(blocked)[1], 'failure')
             self.assertTrue(any(style == 'failure' and 'Known incompatibility' in line
@@ -1606,7 +1619,7 @@ class UpgradeTuiTests(InterfaceFixture):
                 CompatibilityEvidence('publisher', 'Outside declared range', 'warns'),)))
             core_warning = replace(rows[0], assessment=warning)
             dashboard.snapshot = replace(dashboard.snapshot, rows=(core_warning, advisory))
-            self.assertEqual(dashboard._row_status(advisory)[1], 'warning')
+            self.assertEqual(dashboard._row_status(dashboard._rows()[1]), ('-', 'muted'))
             self.assertEqual(dashboard._row_status(core_warning)[1], 'warning')
             rows = tuple(replace(row, assessment=warning) for row in rows)
             dashboard.snapshot = replace(dashboard.snapshot, rows=rows, status='warning')
@@ -2107,19 +2120,20 @@ class UpgradeTuiTests(InterfaceFixture):
             core = replace(core, assessment=TargetAssessment('warning', 'verified', (
                 CompatibilityEvidence('PostgreSQL', 'Cannot determine version', 'unknown'),),
                 prerequisites=prereqs))
-            plugin = replace(plugin, assessment=TargetAssessment('conflict', 'verified', (
-                CompatibilityEvidence('PluginConfig', 'Requires a different NetBox version', 'blocks'),)))
+            from netbox_ops.upgrade_targets import deferred_plugin
+
+            plugin = replace(plugin, assessment=deferred_plugin(plugin.current, plugin.target))
             rows = (core, plugin)
-            dashboard.snapshot = TargetSnapshot(request, request.selection, rows, 'conflict', (), False)
-            menu.colors.update(success=10, failure=20, warning=30, text=40)
+            dashboard.snapshot = TargetSnapshot(request, request.selection, rows, 'warning', (), False)
+            menu.colors.update(success=10, failure=20, warning=30, text=40, muted=50)
             self.assertTrue(dashboard._draw())
             frame = menu.stdscr.frames[-1]
             panel_y = next(y for y, _, text, _ in frame if text == menu.t('ut_plan'))
             plan_x = next(x for _, x, text, _ in frame if text == menu.t('ut_plan'))
             summary = [(y, x, text, attr) for y, x, text, attr in frame
                        if y > panel_y and x == plan_x]
-            self.assertTrue(any('Requires a different NetBox version' in text for _, _, text, _ in summary))
-            for row, expected in ((core, 30), (plugin, 20)):
+            self.assertTrue(any('Cannot determine version' in text for _, _, text, _ in summary))
+            for row, expected in ((core, 30), (plugin, 50)):
                 row_y = next(y for y, _, text, _ in frame
                              if text.strip() == dashboard._name(row.component))
                 target = ('*' if row.target != row.current else '') + row.target
@@ -2247,8 +2261,8 @@ class UpgradeTuiTests(InterfaceFixture):
                         if frame['scenario'] == 'prerequisites':
                             self.assertTrue(any(t('ut_prerequisites_short') in line for line in lines))
                             self.assertTrue(any('PostgreSQL' in line and '?' in line for line in lines))
-                            self.assertTrue(any('Incompatible plugin:' in line for line in lines))
-                            self.assertTrue(any(t('ut_affected_summary', count=2) in line for line in lines))
+                            self.assertFalse(any('Incompatible plugin:' in line for line in lines))
+                            self.assertTrue(any(t('ut_affected_summary', count=1) in line for line in lines))
                             print(f"Actual prerequisite capture: {language} {frame['width']}x{frame['height']}\\n"
                                   + '\\n'.join(lines))
                             continue
@@ -2302,6 +2316,54 @@ class UpgradeTuiTests(InterfaceFixture):
                         if frame['width'] in (50, 80, 120, 160, 240):
                             print(f"Actual curses capture: {language} {frame['width']}x{frame['height']}"
                                   f" color={frame['color']} scenario={frame['scenario']}\n" + '\n'.join(lines))
+
+    def test_core_first_dashboard_preserves_valid_core_during_plugin_edit(self):
+        from concurrent.futures import Future
+
+        dashboard, menu = self._dashboard()
+        model = dashboard.model
+        result = model.evaluate(model.request('suggest'))
+        self.assertTrue(model.accept(result))
+        dashboard.snapshot = result
+        core = dashboard._rows()[0]
+        self.assertEqual(core.assessment.status, 'supported')
+        model.select('example-plugin', '1.0.0')
+        dashboard.snapshot = None
+        dashboard.future = Future()
+        self.assertEqual(dashboard._rows()[0], core)
+        self.assertEqual(dashboard._rows()[1].assessment.status, 'unchecked')
+        model.select(None, model.installed.netbox)
+        self.assertEqual(dashboard._rows()[0].assessment.status, 'unchecked')
+        self.assertEqual(dashboard._row_status(dashboard._rows()[1]), ('-', 'muted'))
+        self.assertFalse(dashboard._enabled('execute'))
+        dashboard.future = None
+        self.assertIn((menu.t('ut_plugin_deferred'), 'muted'),
+                      dashboard._component_lines(dashboard._rows()[1]))
+
+    def test_real_curses_core_first_transitions(self):
+        import json
+        import tempfile
+
+        from tests.helpers.terminal_capture import run_capture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for language in LANGUAGES:
+                for monochrome in (False, True):
+                    with self.subTest(language=language, monochrome=monochrome):
+                        output = Path(tmp) / f'{language}-{monochrome}.json'
+                        run_capture('tests.upgrade.terminal_core_first_capture', output, language, monochrome)
+                        frames = json.loads(output.read_text())
+                        self.assertEqual(len(frames), 19)
+                        for frame in frames:
+                            self.assertEqual(frame['color'], not monochrome)
+                            if frame['scenario'] == 'details':
+                                self.assertIn(Translator(language)('ut_plugin_deferred'), '\\n'.join(frame['lines']))
+                            else:
+                                self.assertEqual(frame['actual_status'], frame['expected_status'])
+                                self.assertEqual(frame['actual_target'], frame['expected_target'])
+                                self.assertEqual(frame['actual_attr'], frame['expected_attr'])
+                            print(f"Actual core-first capture: {language} {frame['width']}x{frame['height']} "
+                                  f"color={frame['color']} scenario={frame['scenario']}\\n" + '\\n'.join(frame['lines']))
 
     def test_dashboard_validation_stays_on_screen_and_rejects_stale_result(self):
         from concurrent.futures import Future
@@ -2390,7 +2452,10 @@ class UpgradeTuiTests(InterfaceFixture):
                                 if details == dashboard._details:
                                     self.assertEqual(detail_lines[:4], [menu.t('ut_plan'),
                                                                         dashboard._readiness()[0], reason, action])
-                                    self.assertTrue(any('example_plugin' in line for line in detail_lines[4:]))
+                                    if availability == 'verified':
+                                        self.assertTrue(any('example_plugin' in line for line in detail_lines[4:]))
+                                    else:
+                                        self.assertEqual(dashboard._row_status(dashboard._rows()[1]), ('-', 'muted'))
 
                             dashboard._validate(pool)
                             dashboard.future.result()

@@ -19,7 +19,7 @@ from netbox_ops.plugin_compatibility import CompatibilityEvidence
 from netbox_ops.tui import CursesMenu
 from netbox_ops.upgrade_dashboard import UpgradeDashboard
 from netbox_ops.upgrade_discovery import Prerequisite
-from netbox_ops.upgrade_targets import ReleaseAvailability, TargetAssessment, TargetRow, TargetSnapshot
+from netbox_ops.upgrade_targets import ReleaseAvailability, TargetAssessment, TargetRow, TargetSnapshot, deferred_plugin
 from tests.upgrade.test_upgrade_ui import UpgradeTuiTests
 
 
@@ -57,9 +57,8 @@ def capture(screen, language):
         core = replace(core, assessment=TargetAssessment('warning', 'verified', (
             CompatibilityEvidence('PostgreSQL', 'Cannot determine version', 'unknown'),),
             prerequisites=checks))
-        plugin = replace(plugin, assessment=TargetAssessment('conflict', 'verified', (
-            CompatibilityEvidence('PluginConfig', 'Incompatible plugin: requires another NetBox release', 'blocks'),)))
-        dashboard.snapshot = TargetSnapshot(request, request.selection, (core, plugin), 'conflict', (), False)
+        plugin = replace(plugin, assessment=deferred_plugin(plugin.current, plugin.target))
+        dashboard.snapshot = TargetSnapshot(request, request.selection, (core, plugin), 'warning', (), False)
         dashboard.cursor = dashboard.scroll = 0
         for h, w in ((60, 240), (30, 120)):
             curses.resizeterm(h, w)
