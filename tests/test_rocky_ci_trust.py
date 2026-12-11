@@ -1,5 +1,6 @@
 """Offline tests for the CI-only Rocky trust acquisition contract."""
 
+import hashlib
 import io
 import json
 import re
@@ -137,6 +138,24 @@ class ParserTests(unittest.TestCase):
             with self.subTest(output=output), self.assertRaises(trust.TrustError):
                 trust.verify_status(output, trust.PRIMARY)
 
+    def test_exact_downloaded_size_and_digest(self):
+        body = b"bounded fixture image"
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "image"
+            with patch.multiple(trust, IMAGE_SIZE=len(body), IMAGE_SHA256=hashlib.sha256(body).hexdigest()):
+                path.write_bytes(body)
+                trust.verify_image(path)
+                path.write_bytes(b"x" * len(body))
+                with self.assertRaisesRegex(trust.TrustError, "SHA-256"):
+                    trust.verify_image(path)
+                path.write_bytes(body + b"x")
+                with self.assertRaisesRegex(trust.TrustError, "size"):
+                    trust.verify_image(path)
+                link = Path(temp) / "alias"
+                link.symlink_to(path)
+                with self.assertRaisesRegex(trust.TrustError, "size"):
+                    trust.verify_image(link)
+
 
 @unittest.skipUnless(Path("/usr/bin/gpg").is_file(), "OpenPGP fixture requires system GnuPG")
 class SignedFixtureTests(unittest.TestCase):
@@ -224,7 +243,7 @@ class SignedFixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(trust.TrustError, "one complete OpenPGP armor block"):
             trust.verify_signature(self.directory, self.primary)
 
-    def test_offline_end_to_end_preserves_only_verified_documents(self):
+    def test_offline_end_to_end_acquires_only_an_authenticated_exact_image(self):
         self.sign(self.subkey)
         documents = {
             "fingerprint.html": publication(self.primary),
@@ -238,41 +257,80 @@ class SignedFixtureTests(unittest.TestCase):
             (directory / name).write_bytes(data)
             return data
 
+        body = b"fixture image"
+        pins = {
+            "PRIMARY": self.primary,
+            "SIGNER": self.subkey,
+            "IMAGE_SHA256": DIGEST,
+            "IMAGE_SIZE": len(body),
+            "SIGNED_DOCUMENTS": {name: hashlib.sha256(documents[name]).hexdigest()
+                                 for name in ("image.CHECKSUM", "image.CHECKSUM.asc")},
+        }
+
+        def fake_image_fetch(url, limit, timeout, path):
+            self.assertEqual((url, limit, timeout), (trust.IMAGE_URL, len(body), trust.IMAGE_TIMEOUT))
+            self.assertEqual(path.name, trust.IMAGE + ".partial")
+            path.write_bytes(body)
+            return len(body)
+
         output = self.directory / "published"
-        with patch.object(trust, "fetch", side_effect=offline_fetch), patch.object(trust, "PRIMARY", self.primary):
+        with (patch.object(trust, "fetch", side_effect=offline_fetch), patch.multiple(trust, **pins),
+              patch.object(trust, "fetch_fixed", side_effect=fake_image_fetch) as acquire_image,
+              patch.object(trust, "verify_image") as verify_image):
             with redirect_stdout(io.StringIO()) as log:
                 self.assertEqual(trust.acquire(output), 0)
-            self.assertIn("Rocky lifecycle: NOT RUN", log.getvalue())
             self.assertIn(f"Authenticated image SHA-256: {DIGEST}", log.getvalue())
             self.assertIn(f"Verified signer fingerprint: {self.subkey}", log.getvalue())
-            self.assertIn("Trust acquisition: PASS", log.getvalue())
-            self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()}, documents)
+            self.assertIn("Image trust: PASS", log.getvalue())
+            self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()},
+                             {**documents, trust.IMAGE: body})
+            verify_image.assert_called_once_with(output / (trust.IMAGE + ".partial"))
+            verify_image.side_effect = trust.TrustError("downloaded image SHA-256 mismatch")
+            mismatch = self.directory / "mismatch"
+            with redirect_stdout(io.StringIO()) as log:
+                self.assertEqual(trust.acquire(mismatch), 1)
+            self.assertIn("Image trust: FAIL", log.getvalue())
+            self.assertFalse((mismatch / trust.IMAGE).exists())
+            self.assertFalse((mismatch / (trust.IMAGE + ".partial")).exists())
+            self.assertEqual(acquire_image.call_count, 2)
+
+            for name, value in (("SIGNER", self.primary), ("IMAGE_SHA256", "f" * 64)):
+                with patch.object(trust, name, value), redirect_stdout(io.StringIO()) as log:
+                    self.assertEqual(trust.acquire(self.directory / ("wrong-" + name)), 1)
+                self.assertIn("differs from the approved pin", log.getvalue())
             documents["image.CHECKSUM.asc"] = b"corrupted"
             refused = self.directory / "refused"
             with redirect_stdout(io.StringIO()) as log:
                 self.assertEqual(trust.acquire(refused), 1)
-            self.assertIn("Rocky lifecycle: NOT RUN", log.getvalue())
-            self.assertIn("Trust acquisition: FAIL", log.getvalue())
+            self.assertIn("signed checksum material changed", log.getvalue())
             self.assertNotIn("Authenticated image SHA-256", log.getvalue())
             self.assertFalse(refused.exists())
+            self.assertEqual(acquire_image.call_count, 2)
 
 
 class RoutingTests(unittest.TestCase):
-    def test_trust_job_uses_existing_fail_closed_routing(self):
+    def test_one_full_rocky_job_uses_existing_fail_closed_routing(self):
         workflow = (ROOT / ".github/workflows/vm-netbox-upgrades.yml").read_text()
         jobs = workflow.split("\njobs:\n", 1)[1]
-        self.assertEqual(re.findall(r"^  ([\w-]+):$", jobs, re.MULTILINE), ["scope", "verify", "rocky-trust"])
-        ubuntu, rocky = jobs.split("\n  rocky-trust:", 1)
+        self.assertEqual(re.findall(r"^  ([\w-]+):$", jobs, re.MULTILINE), ["scope", "verify", "rocky"])
+        ubuntu, rocky = jobs.split("\n  rocky:", 1)
         condition = "${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.netbox != 'false') }}"
         for job in (ubuntu, rocky):
             self.assertIn(f"needs: scope\n    if: {condition}", job)
-        self.assertIn("name: Rocky trust acquisition only / lifecycle NOT RUN", rocky)
+        self.assertIn("name: Rocky Linux 9 / migration environment and native builds", rocky)
+        self.assertIn("timeout-minutes: 90", rocky)
         self.assertIn("persist-credentials: false", rocky)
+        self.assertNotIn("upload-artifact", rocky)
+        self.assertIn("run: bash scripts/ci/rocky-vm-host.sh", rocky)
         self.assertIn("workflow_call:", workflow)
         self.assertIn("permissions:\n  contents: read", workflow)
         self.assertIn("uses: ./.github/workflows/vm-netbox-upgrades.yml",
                       (ROOT / ".github/workflows/full-regression.yml").read_text())
-        for path in ("scripts/ci/rocky_ci_trust.py", "tests/test_rocky_ci_trust.py"):
+        for path in (
+            "scripts/ci/rocky_ci_trust.py", "scripts/ci/rocky-vm-host.sh",
+            "scripts/ci/rocky-vm-guest.sh", "scripts/ci/rocky-native-boundaries.py",
+            "scripts/ci/migration-environment-e2e.py", "tests/test_rocky_ci_trust.py",
+        ):
             self.assertIn(f"      - '{path}'", workflow)
             self.assertIn("netbox", test_scope.file_scope(path))
         self.assertEqual(test_scope.file_scope("scripts/ci/unknown.py"), test_scope.ALL)

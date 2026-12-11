@@ -11,6 +11,10 @@ on:
       - '.github/workflows/ci-scope.yml'
       - 'scripts/ci/test_scope.py'
       - 'scripts/ci/rocky_ci_trust.py'
+      - 'scripts/ci/rocky-vm-host.sh'
+      - 'scripts/ci/rocky-vm-guest.sh'
+      - 'scripts/ci/rocky-native-boundaries.py'
+      - 'scripts/ci/migration-environment-e2e.py'
       - 'tests/test_rocky_ci_trust.py'
   pull_request:
     branches: [main]
@@ -98,25 +102,28 @@ jobs:
           NETBOX_VM_UPGRADE_SCENARIO: ${{ matrix.scenario == 'cross-minor-fresh' && 'cross-minor' || matrix.scenario }}
         run: bash scripts/ci/netbox-vm-host.sh verify
 
-  rocky-trust:
+  rocky:
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.netbox != 'false') }}
-    name: Rocky trust acquisition only / lifecycle NOT RUN
+    name: Rocky Linux 9 / migration environment and native builds
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
         with:
+          fetch-depth: 2
           persist-credentials: false
-      - name: Verify the official signing key and detached checksum
+      - name: Validate Rocky fixture syntax and install QEMU tools
         shell: bash
         run: |
           set -euo pipefail
-          python3 -I -B scripts/ci/rocky_ci_trust.py "$RUNNER_TEMP/rocky-trust" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Preserve the verified public documents for independent review
-        uses: actions/upload-artifact@v4
-        with:
-          name: rocky-trust-public-documents
-          path: ${{ runner.temp }}/rocky-trust/
-          if-no-files-found: error
-          retention-days: 30
+          for script in scripts/ci/rocky-vm-{host,guest}.sh; do bash -n "$script" || exit; done
+          python3 -m py_compile scripts/ci/{rocky_ci_trust,rocky-native-boundaries,migration-environment-e2e}.py
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils acl
+          test -c /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+      - name: Verify the signed image and run independent Rocky overlays
+        env:
+          ROCKY_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/ci/rocky-vm-host.sh

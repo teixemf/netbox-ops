@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
 import json
 import os
 import pwd
@@ -47,6 +48,8 @@ MILESTONES: list[str] = []
 CALLER_CANARIES: set[bytes] = set()
 COMMAND_VIOLATIONS: list[str] = []
 COMMAND_COUNTS = {'application': 0, 'auxiliary': 0}
+ROCKY_APPROVED = {}
+ROCKY_WRITES = []
 MEDIA_NAME = 'migration-ci-sentinel.txt'
 MEDIA_CONTENT = b'netbox-ops disposable migration environment sentinel\n'
 DATA_SLUG = 'migration-ci-sentinel'
@@ -69,13 +72,16 @@ def run(*args, **kwargs):
         **kwargs).stdout
 
 
-def guard(mode):
-    require(mode in MODES and os.geteuid() == 0, 'disposable root guard')
+def guard(mode, *, rocky=False):
+    require(mode in (('external', 'hybrid') if rocky else MODES)
+            and os.geteuid() == 0, 'disposable root guard')
     info = MARKER.lstat()
     require(stat.S_ISREG(info.st_mode) and info.st_uid == 0
             and not info.st_mode & 0o022 and MARKER.read_text().strip() == 'netbox-ci-e2e',
             'disposable marker')
     require(run('/usr/bin/systemd-detect-virt', '--vm').strip() in (b'qemu', b'kvm'), 'disposable VM')
+    if rocky:
+        require(run('/usr/sbin/getenforce').strip() == b'Enforcing', 'Rocky SELinux enforcing')
     require(ROOT.resolve() == ROOT and not PENDING.exists() and not CI_ROOT.exists(), 'fresh fixture')
     version, plugin, installed = (('4.4.10', 'netbox-reorder-rack', '1.1.4')
                                   if mode == 'pre47-admin' else ('4.7.2', PLUGIN, OLD))
@@ -244,6 +250,15 @@ def audit_subprocess(event, arguments):
     if not application and any(value in payload for value in EXTERNAL_CANARIES):
         COMMAND_VIOLATIONS.append('external credential reached auxiliary process')
         raise FixtureFailure('external credential reached auxiliary process')
+    if ROCKY_APPROVED and application and os.fsdecode(command[1]) == str(ROOT / 'netbox/manage.py'):
+        operation = os.fsdecode(command[2])
+        if operation in ('check', 'migrate', 'collectstatic'):
+            from netbox_ops.migration_environment import CREDENTIAL_NAMES
+
+            if {name: env[name] for name in CREDENTIAL_NAMES if name in env} != ROCKY_APPROVED:
+                COMMAND_VIOLATIONS.append('unexpected credential names or values in managed writer')
+                raise FixtureFailure('unexpected credential names or values in managed writer')
+            ROCKY_WRITES.append(operation)
 
 
 def service_runtimes(cfg, values):
@@ -386,7 +401,7 @@ def expect_rejection(cfg, plan):
     raise FixtureFailure('unexpected upgrade acceptance')
 
 
-def verify_recovery(cfg, plan, recovery, original_config):
+def verify_recovery(cfg, plan, recovery, original_config, *, rocky=False):
     from netbox_ops.backups import BackupManager
 
     directory = recovery.directory
@@ -398,7 +413,10 @@ def verify_recovery(cfg, plan, recovery, original_config):
         # Configuration may legitimately hold internal credentials; only the
         # externalized values and caller canaries are forbidden here.
         if path.suffix in ('.json', '.py', '.txt'):
-            no_leak(path.read_bytes(), external_only=path.name == 'configuration.py')
+            content = path.read_bytes()
+            no_leak(content, external_only=path.name == 'configuration.py')
+            if rocky:
+                no_leak(content, external_only=True)
         require(path.name not in (SERVICE_SOURCE.name, MIGRATION_SOURCE.name, 'migration-environment.key'),
                 'external source excluded from recovery')
     record = json.loads(recovery.manifest.read_text())
@@ -570,7 +588,7 @@ def exercise_pre47_admin():
     MILESTONES.append('real opt-in administrative backup, installation, stale approval and preservation passed')
 
 
-def exercise(mode):
+def exercise(mode, *, rocky=False):
     global PHASE
     sys.path.insert(0, '/opt/netbox-ops')
     if mode == 'pre47-admin':
@@ -581,6 +599,14 @@ def exercise(mode):
 
     PHASE = 'fixture configuration'
     cfg, values, original = configure(mode)
+    service_source = original
+    if rocky:
+        unselected = secrets.token_hex(24)
+        CANARIES.add(unselected.encode())
+        EXTERNAL_CANARIES.add(unselected.encode())
+        CALLER_CANARIES.add(unselected.encode())
+        original = source_bytes({**values, 'NETBOX_REDIS_PASSWORD': unselected})
+        private_write(MIGRATION_SOURCE, original)
     before = wait_health()
     require(OLD in dict(before.plugins).values(), 'old loaded plugin')
     sys.addaudithook(audit_subprocess)
@@ -590,6 +616,14 @@ def exercise(mode):
     media_path = create_media_sentinel(cfg, runtimes[0])
     verify_media_sentinel(media_path, runtimes[0])
     initial = timestamps()
+    if rocky:
+        from netbox_ops import upgrade_ltree
+        from netbox_ops.migration_environment import BINDING_KEY_PATH
+
+        require(not upgrade_ltree._MIGRATION_LTREE_ADMIN_ENABLED, 'administrative gate false')
+        require(all(runtime.username == 'netbox' for runtime in runtimes), 'discovered netbox service role')
+        key = BINDING_KEY_PATH.read_bytes()
+        EXTERNAL_CANARIES.update((key, key.hex().encode()))
     commit = run('/usr/bin/git', '-C', str(ROOT), 'rev-parse', 'HEAD')
     requirements = ROOT / 'local_requirements.txt'
     old_requirements = requirements.read_bytes()
@@ -622,6 +656,9 @@ def exercise(mode):
             stack.enter_context(patch.object(planner, '_MIGRATION_PLAN_EXECUTION_ENABLED', True))
         PHASE = 'real approval'
         plan = verified_review(cfg)
+        if rocky:
+            binding = plan.migration_environment_binding.fingerprint_input().encode()
+            EXTERNAL_CANARIES.add(binding)
         if mode in ('internal', 'external', 'hybrid'):
             PHASE = 'approved dashboard review'
             render_dashboard(cfg, plan, executable=True)
@@ -630,7 +667,7 @@ def exercise(mode):
             require('Migration environment execution is not yet enabled' in expect_rejection(cfg, plan),
                     'independent executor refusal')
             stack.enter_context(patch.object(executor, '_MIGRATION_EXECUTION_ENABLED', True))
-            if mode == 'external':
+            if mode == 'external' or rocky:
                 PHASE = 'bad missing and unsafe source'
                 for kind in ('wrong', 'missing-variable', 'missing-file', 'unsafe-mode'):
                     try:
@@ -669,6 +706,10 @@ def exercise(mode):
                         'stale approval before downtime')
                 require(verified_review(cfg).fingerprint == plan.fingerprint, 'restored revision stable')
                 MILESTONES.append('invalid sources and stale approval rejected before downtime')
+            if rocky:
+                require(timestamps() == initial and all(active(unit) for unit in UNITS)
+                        and not PENDING.exists() and not list(cfg.backup_directory.iterdir()),
+                        'cancelled and rejected reviews precede downtime')
         PHASE = 'real execution'
         captured = []
         if mode in ('rotate-stop', 'rotate-backup'):
@@ -707,9 +748,52 @@ def exercise(mode):
                 verify_recovery(cfg, plan, captured[0], original_config)
             MILESTONES.append('real rotation stopped execution; maintenance evidence preserved')
         else:
-            recovery = execute(cfg, plan)
+            with contextlib.ExitStack() as observations:
+                if rocky:
+                    from netbox_ops.services import ExclusiveLock, ServiceError
+
+                    capture = executor._capture_quiesced_recovery
+                    preflight = executor.preflight_plugin_upgrade
+
+                    def observe_plugin_wheel(*args, **kwargs):
+                        prepared = preflight(*args, **kwargs)
+                        wheel = prepared.wheelhouse / 'netbox_inventory-2.7.1-py3-none-any.whl'
+                        with wheel.open('rb') as stream:
+                            require(hashlib.file_digest(stream, 'sha256').hexdigest()
+                                    == '7bc88a3b84aa77557a237039c6a5e75f58edb0b854bf782d98955695e921f717',
+                                    'verified wheel used by actual plugin upgrade')
+                        return prepared
+
+                    def observe_capture(*args, **kwargs):
+                        require(not any(active(unit) for unit in UNITS), 'real writers quiesced at backup')
+                        try:
+                            with ExclusiveLock():
+                                pass
+                        except ServiceError as exc:
+                            require(str(exc) == 'Another netbox-ops operation is running',
+                                    'operation lock held at backup')
+                        else:
+                            raise FixtureFailure('operation lock absent at backup')
+                        point = capture(*args, **kwargs)
+                        captured.append(point)
+                        return point
+
+                    observations.enter_context(patch.object(executor, '_capture_quiesced_recovery',
+                                                            observe_capture))
+                    observations.enter_context(patch.object(executor, 'preflight_plugin_upgrade',
+                                                            observe_plugin_wheel))
+                    ROCKY_APPROVED.update(values)
+                try:
+                    recovery = execute(cfg, plan)
+                finally:
+                    ROCKY_APPROVED.clear()
+            if rocky:
+                require(captured == [recovery], 'observed protected backup with writers stopped')
+                require(ROCKY_WRITES == ['check', 'migrate', 'collectstatic', 'migrate'],
+                        'observed approved-only application commands')
+                MILESTONES.append('actual writers stopped under lock; approved-only application credential names')
             PHASE = 'real recovery verification'
-            verify_recovery(cfg, plan, recovery, original_config)
+            verify_recovery(cfg, plan, recovery, original_config, rocky=rocky)
             require(not PENDING.exists() and all(active(unit) for unit in UNITS), 'successful restart')
             after = wait_health()
             require(NEW in dict(after.plugins).values() and OLD not in dict(after.plugins).values(),
@@ -722,6 +806,9 @@ def exercise(mode):
     PHASE = 'invariants and credential redaction'
     require(not planner._MIGRATION_PLAN_EXECUTION_ENABLED and not executor._MIGRATION_EXECUTION_ENABLED,
             'private gates restored')
+    if rocky:
+        require(not upgrade_ltree._MIGRATION_LTREE_ADMIN_ENABLED, 'administrative gate remains false')
+        MILESTONES.append('service and migration database identity verified; all three gates remain false')
     require(run('/usr/bin/git', '-C', str(ROOT), 'rev-parse', 'HEAD') == commit
             and CONFIG.read_bytes() == original_config, 'core and configuration unchanged')
     PHASE = 'data and media preservation'
@@ -729,13 +816,18 @@ def exercise(mode):
     verify_media_sentinel(media_path, runtimes[0])
     MILESTONES.append('real database row and media sentinel preserved')
     if values:
-        require(SERVICE_SOURCE.read_bytes() == original, 'service source unchanged')
+        require(SERVICE_SOURCE.read_bytes() == service_source, 'service source unchanged')
         require(not COMMAND_VIOLATIONS and all(COMMAND_COUNTS.values()),
                 'observed application and auxiliary subprocess boundaries')
         MILESTONES.append('observed subprocess arguments and environment isolation passed')
     if LOG_PATH.exists():
         no_leak(LOG_PATH.read_bytes())
-    no_leak(run('/usr/bin/journalctl', '--no-pager', '-n', '5000', '-u', UNITS[0], '-u', UNITS[1]))
+        if rocky:
+            no_leak(LOG_PATH.read_bytes(), external_only=True)
+    journal = run('/usr/bin/journalctl', '--no-pager', '-n', '5000', '-u', UNITS[0], '-u', UNITS[1])
+    no_leak(journal)
+    if rocky:
+        no_leak(journal, external_only=True)
     for path in Path('/proc').glob('[0-9]*/cmdline'):
         try:
             no_leak(path.read_bytes())
@@ -745,9 +837,10 @@ def exercise(mode):
 
 
 def main():
-    mode = sys.argv[1] if len(sys.argv) == 2 else ''
+    rocky = len(sys.argv) == 3 and sys.argv[2] == '--rocky'
+    mode = sys.argv[1] if len(sys.argv) == 2 or rocky else ''
     try:
-        guard(mode)
+        guard(mode, rocky=rocky)
     except Exception:
         print('FAIL: migration environment disposable guard', file=sys.stderr)
         return 1
@@ -762,7 +855,7 @@ def main():
             os.dup2(captured.fileno(), 1)
             os.dup2(captured.fileno(), 2)
             try:
-                exercise(mode)
+                exercise(mode, rocky=rocky)
             except Exception:
                 failure = True
             finally:
@@ -773,6 +866,8 @@ def main():
                     output = captured.read(16 * 1024 * 1024 + 1)
                     require(len(output) <= 16 * 1024 * 1024, 'bounded fixture output')
                     no_leak(output)
+                    if rocky:
+                        no_leak(output, external_only=True)
                 except FixtureFailure:
                     failure = True
         finally:

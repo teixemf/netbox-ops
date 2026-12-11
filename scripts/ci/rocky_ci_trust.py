@@ -1,4 +1,4 @@
-"""Acquire and verify the four fixed Rocky trust documents in ordinary CI."""
+"""Authenticate the fixed Rocky image and its trust documents in ordinary CI."""
 
 import argparse
 import hashlib
@@ -11,6 +11,13 @@ from pathlib import Path
 
 IMAGE = "Rocky-9-GenericCloud-Base-9.9-20261112.0.x86_64.qcow2"
 PRIMARY = "21CB256AE16FC54C6E652949702D426D350D275D"
+SIGNER = "21CB256AE16FC54C6E652949702D426D350D275D"
+IMAGE_SIZE = 649199616
+IMAGE_SHA256 = "4f88f4209de50813d8054ab97309e7169a580206a0c4ea04f375d36c4846d50e"
+SIGNED_DOCUMENTS = {
+    "image.CHECKSUM": "a9250f0a85d136c2ae3beb11aa74dac71f443b036ddcdee61b3252a89387ff7d",
+    "image.CHECKSUM.asc": "b29414ba49312acdf5d1ee8213019247fdb4539aa608869e2e724104a086afd0",
+}
 IMAGE_URL = f"https://download.rockylinux.org/pub/rocky/9/images/x86_64/{IMAGE}"
 KEY_URL = "https://dl.rockylinux.org/pub/rocky/RPM-GPG-KEY-Rocky-9"
 SOURCES = {
@@ -20,6 +27,7 @@ SOURCES = {
     "image.CHECKSUM.asc": (f"{IMAGE_URL}.CHECKSUM.asc", 16 * 1024),
 }
 FETCH_TIMEOUT = 20
+IMAGE_TIMEOUT = 480
 TOOL_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 FINGERPRINT = re.compile(r"(?<![A-Fa-f0-9])(?:[A-Fa-f0-9]{4}\s*){9}[A-Fa-f0-9]{4}(?![A-Fa-f0-9])")
 REJECTED_SIGNATURE_STATUS = {
@@ -33,21 +41,19 @@ class TrustError(Exception):
     """A fixed diagnostic safe for the job log and summary."""
 
 
-def fetch(name: str, directory: Path) -> bytes:
-    url, limit = SOURCES[name]
-    target = directory / name
+def fetch_fixed(url: str, limit: int, timeout: int, target: Path) -> int:
     try:
         result = subprocess.run(
             [
                 "/usr/bin/curl", "--disable", "--silent", "--show-error", "--fail",
                 "--proto", "=https", "--max-redirs", "0", "--proxy", "", "--http1.1",
-                "--request", "GET", "--connect-timeout", "6", "--max-time", str(FETCH_TIMEOUT),
+                "--request", "GET", "--connect-timeout", "6", "--max-time", str(timeout),
                 "--max-filesize", str(limit), "--output", str(target),
                 "--write-out", "%{http_code}\n%{header_json}",
                 "--url", url,
             ],
             env=TOOL_ENV, stdin=subprocess.DEVNULL, capture_output=True, check=True,
-            timeout=FETCH_TIMEOUT + 2,
+            timeout=timeout + 2,
         )
         status, header_json = result.stdout.decode("utf-8").split("\n", 1)
         headers = json.loads(header_json)
@@ -60,9 +66,16 @@ def fetch(name: str, directory: Path) -> bytes:
         )
         if status != "200" or "content-range" in headers or not framed or not 0 < size <= limit:
             raise ValueError
-        return target.read_bytes()
+        return size
     except (OSError, ValueError, subprocess.SubprocessError):
-        raise TrustError(f"{name} fetch failed: expected a complete bounded HTTPS 200") from None
+        raise TrustError(f"{target.name} fetch failed: expected a complete bounded HTTPS 200") from None
+
+
+def fetch(name: str, directory: Path) -> bytes:
+    url, limit = SOURCES[name]
+    target = directory / name
+    fetch_fixed(url, limit, FETCH_TIMEOUT, target)
+    return target.read_bytes()
 
 
 class FingerprintPage(HTMLParser):
@@ -213,8 +226,15 @@ def image_digest(body: bytes) -> str:
     return (match[1] or match[2]).lower()
 
 
+def verify_image(path: Path) -> None:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != IMAGE_SIZE:
+        raise TrustError("downloaded image size differs from the authenticated pin")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != IMAGE_SHA256:
+            raise TrustError("downloaded image SHA-256 differs from the authenticated pin")
+
+
 def acquire(output: Path) -> int:
-    print("- Rocky lifecycle: NOT RUN")
     print(f"- Image filename: {IMAGE}")
     try:
         with tempfile.TemporaryDirectory(prefix="rocky-trust-") as temp:
@@ -225,24 +245,39 @@ def acquire(output: Path) -> int:
                 body = fetch(name, directory)
                 documents[name] = body
                 print(f"- {name}: {len(body)} bytes, SHA-256 {hashlib.sha256(body).hexdigest()}")
+            for name, expected in SIGNED_DOCUMENTS.items():
+                if hashlib.sha256(documents[name]).hexdigest() != expected:
+                    raise TrustError("signed checksum material changed")
             verify_publication(documents["fingerprint.html"], PRIMARY)
             signer = verify_signature(directory, PRIMARY)
             digest = image_digest(documents["image.CHECKSUM"])
+            if signer != SIGNER or digest != IMAGE_SHA256:
+                raise TrustError("authenticated signer or image digest differs from the approved pin")
             output.mkdir(mode=0o700)
             for name, body in documents.items():
                 (output / name).write_bytes(body)
+            download = output / (IMAGE + ".partial")
+            try:
+                fetch_fixed(IMAGE_URL, IMAGE_SIZE, IMAGE_TIMEOUT, download)
+                verify_image(download)
+                download.chmod(0o400)
+                download.rename(output / IMAGE)
+            finally:
+                download.unlink(missing_ok=True)
     except (TrustError, OSError) as exc:
-        failure = str(exc) if isinstance(exc, TrustError) else "could not preserve the public trust documents"
-        print(f"- Trust acquisition: FAIL ({failure})")
+        failure = str(exc) if isinstance(exc, TrustError) else "could not store verified image inputs"
+        print(f"- Image trust: FAIL ({failure})")
         return 1
     print(f"- Verified primary fingerprint: {PRIMARY}")
     print(f"- Verified signer fingerprint: {signer}")
     print(f"- Authenticated image SHA-256: {digest}")
-    print("- Trust acquisition: PASS")
+    print(f"- Verified image: {IMAGE_SIZE} bytes, SHA-256 {digest}")
+    print("- Image trust: PASS")
     return 0
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path, help="new directory for the four verified public documents")
-    raise SystemExit(acquire(parser.parse_args().output))
+    parser.add_argument("output", type=Path, help="new job-local directory for the verified image and documents")
+    args = parser.parse_args()
+    raise SystemExit(acquire(args.output))
