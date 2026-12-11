@@ -1,6 +1,149 @@
 #!/usr/bin/env bash
 # Packages and upstream source are prepared without NetBox credentials.
 # Provisioning and all product execution occur only in independent overlays.
+# Emit only fixed labels, numeric results and validated package identities.
+RPM_NEVRA='%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}'
+RPM_RECEIPT="%{NAME}|$RPM_NEVRA|%{RSAHEADER:pgpsig}\n"
+ROCKY_RPM_KEY_ID=702d426d350d275d
+RPM_NEVRA_PATTERN='^[a-zA-Z0-9_.+~^-]+-[0-9]+:[a-zA-Z0-9_.+~^-]+\.(x86_64|noarch)$'
+RPM_CACHE_LIMIT=512
+
+valid_rpm_nevra() {
+  [[ ${#1} -le 200 && "$1" =~ $RPM_NEVRA_PATTERN ]]
+}
+
+rpm_file_label() {
+  local name=${1##*/}
+  if [[ ${#name} -le 200 && "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+~^-]*\.rpm$ ]]; then
+    printf '%s' "$name"
+  else
+    printf '%s' 'unavailable'
+  fi
+}
+
+rpm_check() {
+  local label=$1 rc
+  shift
+  if "$@"; then rc=0; else rc=$?; fi
+  printf 'RPM check=%s rc=%s\n' "$label" "$rc" >&3
+  return "$rc"
+}
+
+rpm_verify_file() {
+  local file=$1 rc=0 state label
+  local accepted='RSA/[^,]+ Signature, key ID 350d275d: OK$'
+  label=$(rpm_file_label "$file")
+  stage=independent-rpm-file-verification
+  rpmkeys --dbpath "$work/rpmdb" --checksig --verbose "$file" \
+    > "$work/signature" 2> "$work/signature-error" || rc=$?
+
+  # Keep the original success predicate on rpmkeys stdout and require rc=0.
+  # The broader matches below only classify a refusal.
+  if (( rc == 0 )) && grep -Eiq "$accepted" "$work/signature"; then
+    return 0
+  fi
+  if grep -Eiq 'digest.*: (BAD|NOT OK)' "$work/signature" "$work/signature-error"; then
+    state=digest-failure
+  elif grep -Eiq 'Signature.*: (NOKEY|NOTTRUSTED)' "$work/signature" "$work/signature-error"; then
+    state=key-unavailable-or-untrusted
+  elif grep -Eiq 'Signature.*: (BAD|NOT OK)' "$work/signature" "$work/signature-error"; then
+    state=signature-failure
+  elif grep -Eiq "$accepted" "$work/signature"; then
+    state=verifier-exit-failure
+  elif grep -Eiq "$accepted" "$work/signature-error"; then
+    state=signature-on-stderr
+  elif grep -Eiq 'Signature, key ID (702d426d)?350d275d: OK$' "$work/signature" "$work/signature-error"; then
+    state=approved-key-output-format
+  elif grep -Eiq 'Signature, key ID [a-f0-9]+: OK$' "$work/signature" "$work/signature-error"; then
+    state=unapproved-key-id
+  else
+    state=signature-output-unrecognized
+  fi
+  printf 'RPM check=verify-file result=%s rc=%s file=%s\n' "$state" "$rc" "$label" >&3
+  return 1
+}
+
+rpm_cache_receipts() {
+  local file nevra rc
+  local -a rpms
+  stage=independent-rpm-cache-directory
+  if [[ ! -d "$work/cache" ]]; then
+    printf 'RPM check=cache result=missing-directory\n' >&3
+    return 1
+  fi
+  stage=independent-rpm-cache-scan
+  rpm_check cache-scan find "$work/cache" -type f -name '*.rpm' -print0 > "$work/rpm-cache-list"
+  mapfile -d '' -n "$(( RPM_CACHE_LIMIT + 1 ))" -t rpms < "$work/rpm-cache-list"
+  stage=independent-rpm-cache-count
+  if (( ${#rpms[@]} == 0 || ${#rpms[@]} > RPM_CACHE_LIMIT )); then
+    printf 'RPM check=cache result=count-out-of-range count=%s max=%s\n' "${#rpms[@]}" "$RPM_CACHE_LIMIT" >&3
+    return 1
+  fi
+  printf 'RPM check=cache result=present count=%s\n' "${#rpms[@]}" >&3
+  : > "$work/verified-rpm-nevras"
+  for file in "${rpms[@]}"; do
+    rpm_verify_file "$file"
+    stage=independent-rpm-cache-identity
+    rc=0
+    nevra=$(rpm --dbpath "$work/rpmdb" -qp --qf "$RPM_NEVRA" "$file") || rc=$?
+    if [[ "$rc" != 0 ]] || ! valid_rpm_nevra "$nevra"; then
+      printf 'RPM check=cache-identity result=unverified rc=%s file=%s\n' "$rc" "$(rpm_file_label "$file")" >&3
+      return 1
+    fi
+    printf '%s\n' "$nevra" >> "$work/verified-rpm-nevras"
+  done
+  printf 'RPM check=verify-cache result=verified count=%s\n' "${#rpms[@]}" >&3
+}
+
+rpm_receipt() {
+  local name line actual nevra signature rc origin state
+  local cached=0 from_image=0
+  for name in "${package_names[@]}"; do
+    stage=independent-rpm-installed-query
+    rc=0
+    line=$(rpm -q --qf "$RPM_RECEIPT" "$name") || rc=$?
+    if [[ "$rc" != 0 ]]; then
+      printf 'RPM check=installed-query result=failed rc=%s package=%s\n' "$rc" "$name" >&3
+      return 1
+    fi
+    stage=independent-rpm-installed-identity
+    IFS='|' read -r actual nevra signature <<< "$line"
+    if [[ "$line" == *$'\n'* || "$actual" != "$name" || "$nevra" != "$name-"*
+          || "$signature" == *'|'* ]] || ! valid_rpm_nevra "$nevra"; then
+      printf 'RPM check=installed-identity result=malformed-or-ambiguous package=%s\n' "$name" >&3
+      return 1
+    fi
+    stage=independent-rpm-installed-signature
+    if [[ "${signature,,}" != *"key id $ROCKY_RPM_KEY_ID" ]]; then
+      case "${signature,,}" in
+        ''|'(none)') state=signature-field-missing ;;
+        *'key id '*) state=unapproved-key-id ;;
+        *) state=signature-field-unrecognized ;;
+      esac
+      printf 'RPM check=installed-signature result=%s nevra=%s\n' "$state" "$nevra" >&3
+      return 1
+    fi
+    stage=independent-rpm-installed-coverage
+    if grep -Fqx -- "$nevra" "$work/verified-rpm-nevras"; then
+      origin=verified-cache
+      cached=$((cached + 1))
+    elif grep -Fqx -- "$line" "$work/image-rpm-receipts"; then
+      origin=verified-image
+      from_image=$((from_image + 1))
+    else
+      printf 'RPM check=installed-coverage result=unaccounted nevra=%s\n' "$nevra" >&3
+      return 1
+    fi
+    printf 'RPM nevra=%s key-id=%s evidence=%s\n' "$nevra" "$ROCKY_RPM_KEY_ID" "$origin" >&3
+  done
+  printf 'RPM check=installed-coverage result=verified cached=%s from-image=%s\n' "$cached" "$from_image" >&3
+}
+
+# Permit offline shell fixtures to load the checks without starting a guest.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
 set -Eeuo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8
 umask 077
@@ -32,20 +175,24 @@ package_names=(postgresql postgresql-server postgresql-contrib libpq-devel
   libxslt-devel zlib-devel redis nginx git openssl policycoreutils-python-utils)
 psql_admin=(runuser -u postgres -- /usr/bin/psql -Xw -v ON_ERROR_STOP=1 -h /var/run/postgresql)
 
-rpm_receipt() {
-  local name line version signature
-  for name in "${package_names[@]}"; do
-    line=$(rpm -q --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}|%{RSAHEADER:pgpsig}\n' "$name")
-    IFS='|' read -r version signature <<< "$line"
-    [[ "$version" =~ ^[a-zA-Z0-9_.+~^-]+-[0-9]+:[a-zA-Z0-9_.+~^-]+\.(x86_64|noarch)$ ]]
-    [[ "$line" != *$'\n'* && "${signature,,}" == *'key id 702d426d350d275d' ]]
-    printf 'RPM %s, Rocky 9 release signature key ID 702d426d350d275d\n' "$version" >&3
-  done
-}
-
 if [[ "$mode" == prepare ]]; then
   stage=repository-signature-key
   [[ ! -e "$netbox" && ! -e /etc/netbox-ops ]]
+  rpm_version=$(rpm --version 2>/dev/null || true)
+  if [[ "$rpm_version" =~ ^RPM\ version\ ([0-9]{1,3}(\.[0-9]{1,3}){1,4})$ ]]; then
+    printf 'RPM version=%s\n' "${BASH_REMATCH[1]}" >&3
+  else
+    printf 'RPM version=unavailable\n' >&3
+  fi
+  # The host authenticated the image before boot. Preserve only pre-DNF
+  # receipts so an installed package absent from the cache has a provenance check.
+  stage=independent-rpm-image-inventory
+  rpm_check image-inventory rpm -qa --qf "$RPM_RECEIPT" > "$work/image-rpm-receipts"
+  if [[ ! -s "$work/image-rpm-receipts" ]]; then
+    printf 'RPM check=image-inventory result=empty\n' >&3
+    fail
+  fi
+  stage=repository-signature-key
   printf '%s  %s\n' "$input_digest" /home/rocky/rocky-release-key.asc | sha256sum -c -
   install -m 0644 /home/rocky/rocky-release-key.asc "$work/rocky-release-key.asc"
   install -d -m 0700 "$work/repos" "$work/rpmdb"
@@ -76,15 +223,11 @@ REPO
     grep -Eq '^postgresql[[:space:]]+16[[:space:]].*\[e\]'
   stage=signed-rpm-install
   timeout --kill-after=10s 400 "${dnf_ci[@]}" install "${package_names[@]}"
-  stage=independent-rpm-signatures
-  rpm --dbpath "$work/rpmdb" --initdb
-  rpmkeys --dbpath "$work/rpmdb" --import "$work/rocky-release-key.asc"
-  mapfile -d '' -t rpms < <(find "$work/cache" -type f -name '*.rpm' -print0)
-  (( ${#rpms[@]} > 0 ))
-  for rpm_file in "${rpms[@]}"; do
-    rpmkeys --dbpath "$work/rpmdb" --checksig --verbose "$rpm_file" > "$work/signature"
-    grep -Eiq 'RSA/[^,]+ Signature, key ID 350d275d: OK$' "$work/signature"
-  done
+  stage=independent-rpm-db-init
+  rpm_check db-init rpm --dbpath "$work/rpmdb" --initdb
+  stage=independent-rpm-key-import
+  rpm_check key-import rpmkeys --dbpath "$work/rpmdb" --import "$work/rocky-release-key.asc"
+  rpm_cache_receipts
   rpm_receipt
   stage=prepared-source-and-tools
   "$python" -I -c 'import sys; assert sys.version_info[:2] == (3, 12); print(sys.version.split()[0])' >&3
