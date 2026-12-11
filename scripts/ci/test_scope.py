@@ -17,6 +17,8 @@ VM_WORKFLOWS = {
 }
 VM_FIXTURES = {
     'scripts/ci/netbox-vm-upgrade-e2e.sh': 'netbox',
+    'scripts/ci/rocky_ci_trust.py': 'netbox',
+    'tests/test_rocky_ci_trust.py': 'netbox',
     'scripts/ci/netbox-vm-self-upgrade.py': 'self_upgrade',
     'scripts/ci/netbox-vm-e2e.sh': 'baseline',
 }

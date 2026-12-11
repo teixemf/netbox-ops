@@ -10,6 +10,8 @@ on:
       - 'netbox_ops/__init__.py'
       - '.github/workflows/ci-scope.yml'
       - 'scripts/ci/test_scope.py'
+      - 'scripts/ci/rocky_ci_trust.py'
+      - 'tests/test_rocky_ci_trust.py'
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -95,3 +97,26 @@ jobs:
         env:
           NETBOX_VM_UPGRADE_SCENARIO: ${{ matrix.scenario == 'cross-minor-fresh' && 'cross-minor' || matrix.scenario }}
         run: bash scripts/ci/netbox-vm-host.sh verify
+
+  rocky-trust:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.netbox != 'false') }}
+    name: Rocky trust acquisition only / lifecycle NOT RUN
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify the official signing key and detached checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/ci/rocky_ci_trust.py "$RUNNER_TEMP/rocky-trust" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Preserve the verified public documents for independent review
+        uses: actions/upload-artifact@v4
+        with:
+          name: rocky-trust-public-documents
+          path: ${{ runner.temp }}/rocky-trust/
+          if-no-files-found: error
+          retention-days: 30
