@@ -65,8 +65,21 @@ qemu_boot_error() {
         category = "disk-lock"
       else if (line ~ /no space left on device|disk quota exceeded/)
         category = "storage-full"
-      else if (line ~ /failed to initialize kvm|could not (access|open).*kvm|kvm acceleration not available|failed to create kvm/)
-        category = "kvm-setup"
+      else if (line ~ /failed to initialize kvm|could not (access|open).*kvm|kvm acceleration not available|failed to create kvm|kvm_create_vm\)? failed|kvm version (too old|not supported)|kvm does not support/) {
+        operation = "initialize"
+        if (line ~ /could not (access|open).*kvm/) operation = "open-device"
+        else if (line ~ /failed to create kvm|kvm_create_vm\)? failed/) operation = "create-vm"
+        reason = "unrecognized"
+        if (line ~ /permission denied/) reason = "permission-denied"
+        else if (line ~ /operation not permitted/) reason = "operation-not-permitted"
+        else if (line ~ /no such file or directory|no such device/) reason = "device-missing"
+        else if (line ~ /device or resource busy|resource temporarily unavailable/) reason = "resource-busy"
+        else if (line ~ /acceleration not available|not supported|function not implemented|kvm version too old|kvm does not support/) reason = "unsupported"
+        else if (line ~ /cannot allocate memory|out of memory/) reason = "memory-allocation"
+        else if (line ~ /invalid argument/) reason = "invalid-argument"
+        else if (line ~ /input\/output error|i\/o error/) reason = "host-io"
+        category = "kvm-setup operation=" operation " reason=" reason
+      }
       else if (line ~ /could not allocate|cannot allocate memory|failed to allocate/)
         category = "memory-allocation"
       else if (line ~ /could not open.*permission denied|block node is read-only|failed to open.*permission denied/)
@@ -91,6 +104,14 @@ require_boot_process() {
     printf 'FAIL: QEMU exited during boot readiness (status=%s)\n' "$status" >&2
     cause=$(qemu_boot_error "$boot_dir/qemu.log" 2>/dev/null) || cause=unavailable
     printf 'QEMU host error category: %s\n' "$cause" >&2
+    if [[ "$cause" == kvm-setup* ]]; then
+      local device=no readable=no writable=no
+      if [[ -c /dev/kvm ]]; then device=yes; fi
+      if [[ -r /dev/kvm ]]; then readable=yes; fi
+      if [[ -w /dev/kvm ]]; then writable=yes; fi
+      printf 'KVM device access at failure: character-device=%s readable=%s writable=%s\n' \
+        "$device" "$readable" "$writable" >&2
+    fi
     fail
   fi
 }
