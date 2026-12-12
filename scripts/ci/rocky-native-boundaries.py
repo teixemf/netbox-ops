@@ -340,12 +340,36 @@ def journal_lifecycle(unit):
 
 def launcher_error_category(stderr):
     detail = stderr[:4096].lower()
-    if b'failed to start transient service unit:' in detail:
-        if any(text in detail for text in (b'access denied', b'permission denied', b'authentication required')):
+    _, manager_rejection, reply = detail.partition(b'failed to start transient service unit:')
+    if manager_rejection:
+        reply = reply.split(b'\n', 1)[0].strip()
+        if any(text in reply for text in (b'selinux policy denies access', b'failed to open the selinux avc',
+                                          b'failed to get current context')):
+            return 'manager-selinux'
+        if any(text in reply for text in (b'access denied', b'permission denied', b'authentication required',
+                                          b'operation not permitted', b'accessdenied')):
             return 'manager-access'
-        if any(text in detail for text in (b'bad unit file setting', b'unknown property',
-                                           b'invalid argument', b'invalid setting')):
+        missing = re.fullmatch(rb'unit ([a-z0-9_.@-]+) (?:not found|not loaded|does not exist)\.?', reply)
+        if missing:
+            return {
+                b'sysinit.target': 'manager-sysinit-missing',
+                b'basic.target': 'manager-basic-missing',
+                b'system.slice': 'manager-system-slice-missing',
+                b'systemd-journald.socket': 'manager-journal-socket-missing',
+            }.get(missing[1], 'manager-unit-missing')
+        if b'unit is masked' in reply or re.fullmatch(rb'unit [a-z0-9_.@-]+ is masked\.?', reply):
+            return 'manager-unit-masked'
+        if any(text in reply for text in (b'transaction contains conflicting jobs',
+                                          b'transaction order is cyclic', b'is destructive',
+                                          b'already exists', b'only be requested by dependency')):
+            return 'manager-unit-conflict'
+        if any(text in reply for text in (b'bad unit file setting', b'unknown property', b'no such property',
+                                          b'invalid argument', b'invalid setting', b'not loaded properly',
+                                          b'operation not supported', b'cannot set property')):
             return 'manager-setting'
+        if any(text in reply for text in (b'read-only file system', b'no space left on device',
+                                          b'input/output error', b'cannot allocate memory')):
+            return 'manager-resources'
         return 'manager-rejected'
     if b'failed to connect to bus' in detail:
         return 'manager-bus'
