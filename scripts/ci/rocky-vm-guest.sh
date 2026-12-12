@@ -29,6 +29,168 @@ rpm_check() {
   return "$rc"
 }
 
+rpm_selinux_type() {
+  local context=$1
+  if [[ "$context" =~ ^[[:alnum:]_]+:[[:alnum:]_]+:([a-z][a-z0-9_]{0,62}_t):[^[:space:]]+$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  elif [[ -z "$context" || "$context" == '?' ]]; then
+    printf '%s' unavailable
+  else
+    printf '%s' unrecognized
+  fi
+}
+
+rpm_init_path() {
+  local target=$1 path=$2 attributes fs context
+  attributes=$(stat -Lc '%u:%g:%a' -- "$path" 2>/dev/null) || attributes=unavailable
+  fs=$(stat -f -c '%T' -- "$path" 2>/dev/null) || fs=unavailable
+  context=$(stat -Lc '%C' -- "$path" 2>/dev/null) || context=
+  if [[ "$attributes" != unavailable && ! "$attributes" =~ ^[0-9]{1,10}:[0-9]{1,10}:[0-7]{3,4}$ ]]; then
+    attributes=unrecognized
+  fi
+  case "$fs" in
+    tmpfs|xfs|ext2/ext3|btrfs|overlayfs|unavailable) ;;
+    *) fs=unrecognized ;;
+  esac
+  printf 'RPM init-path target=%s uid-gid-mode=%s fs=%s selinux-type=%s\n' \
+    "$target" "$attributes" "$fs" "$(rpm_selinux_type "$context")" >&3
+}
+
+rpm_init_context() {
+  local backend context enforcing
+  backend=$(rpm --dbpath "$work/rpmdb" --eval '%{_db_backend}' 2>/dev/null) || backend=
+  case "$backend" in
+    sqlite|bdb|bdb_ro|ndb|lmdb) ;;
+    '') backend=unavailable ;;
+    *) backend=unrecognized ;;
+  esac
+  context=$(id -Z 2>/dev/null) || context=
+  enforcing=$(getenforce 2>/dev/null) || enforcing=unavailable
+  case "$enforcing" in Enforcing|Permissive|Disabled|unavailable) ;; *) enforcing=unrecognized ;; esac
+  printf 'RPM init-context backend=%s mode=%s caller-type=%s\n' \
+    "$backend" "$enforcing" "$(rpm_selinux_type "$context")" >&3
+  rpm_init_path run /run
+  rpm_init_path work "$work"
+  rpm_init_path isolated-db "$work/rpmdb"
+  rpm_init_path rpm-executable /usr/bin/rpm
+  rpm_init_path stock-db /var/lib/rpm
+}
+
+rpm_init_stderr() {
+  local input size category
+  if ! size=$(stat -c '%s' -- "$work/rpm-init.stderr" 2>/dev/null) || [[ ! "$size" =~ ^[0-9]{1,14}$ ]]; then
+    category=unavailable
+  elif (( size > 8192 )); then
+    category=oversize
+  elif ! input=$(head -c 8192 -- "$work/rpm-init.stderr" 2>/dev/null); then
+    category=unavailable
+  elif [[ -z "$input" ]]; then
+    category=empty
+  elif [[ "$input" == *'transaction lock'* && "$input" == *'Permission denied'* ]]; then
+    category=lock-permission-denied
+  elif [[ "$input" == *'Permission denied'* || "$input" == *'Operation not permitted'* ]]; then
+    category=permission-denied
+  elif [[ "$input" == *'Read-only file system'* ]]; then
+    category=read-only-filesystem
+  elif [[ "$input" == *'No space left on device'* || "$input" == *'database or disk is full'* ]]; then
+    category=storage-exhausted
+  elif [[ "$input" == *'Resource temporarily unavailable'* || "$input" == *'database is locked'* ]]; then
+    category=lock-unavailable
+  elif [[ "$input" == *'transaction lock'* ]]; then
+    category=transaction-lock
+  elif [[ "$input" == *'cannot open Packages database'* || "$input" == *'unable to open database file'* ]]; then
+    category=database-open
+  elif [[ "$input" == *'sqlite failure'* || "$input" == *'unsupported database backend'* ]]; then
+    category=backend-error
+  else
+    category=unrecognized
+  fi
+  printf 'RPM init-stderr category=%s\n' "$category" >&3
+}
+
+rpm_init_audit_match() {
+  local source=$1 input=$2 pid=$3 record subject object target class operation
+  while IFS= read -r record; do
+    [[ "$record" =~ avc:[[:space:]]+denied[[:space:]]+\{[[:space:]]+([a-z_]+)[[:space:]] ]] || continue
+    operation=${BASH_REMATCH[1]}
+    case "$operation" in
+      add_name|create|getattr|lock|open|read|search|setattr|write) ;;
+      *) operation=unrecognized ;;
+    esac
+    [[ "$record" =~ [[:space:]]pid=$pid([[:space:]]|$) &&
+       "$record" =~ [[:space:]]comm=\"rpm(db)?\"([[:space:]]|$) &&
+       "$record" =~ [[:space:]]permissive=0([[:space:]]|$) ]] || continue
+    case "$record" in
+      *' name=".rpm.lock"'*) target=transaction-lock ;;
+      *' name="rpmdb"'*|*" path=\"$work/rpmdb\""*) target=isolated-db ;;
+      *" name=\"${work##*/}\""*) target=work-parent ;;
+      *' name="rpmdb.sqlite"'*|*' name="rpmdb.sqlite-wal"'*|*' name="rpmdb.sqlite-shm"'*|*' name="Packages"'*)
+        target=database-file ;;
+      *) continue ;;
+    esac
+    [[ "$record" =~ [[:space:]]scontext=([^[:space:]]+) ]] || continue
+    subject=$(rpm_selinux_type "${BASH_REMATCH[1]}")
+    [[ "$record" =~ [[:space:]]tcontext=([^[:space:]]+) ]] || continue
+    object=$(rpm_selinux_type "${BASH_REMATCH[1]}")
+    [[ "$record" =~ [[:space:]]tclass=(file|dir)([[:space:]]|$) ]] || continue
+    class=${BASH_REMATCH[1]}
+    printf 'RPM init-audit status=enforcing-denial source=%s target=%s class=%s first-op=%s subject-type=%s object-type=%s\n' \
+      "$source" "$target" "$class" "$operation" "$subject" "$object" >&3
+    return 0
+  done <<< "$input"
+  return 1
+}
+
+rpm_init_audit() {
+  local LC_ALL=C pid input rc status=unavailable
+  if ! read -r pid < "$work/rpm-init.pid" || [[ ! "$pid" =~ ^[1-9][0-9]{0,9}$ ]]; then
+    printf 'RPM init-audit status=unavailable source=pid\n' >&3
+    return
+  fi
+  # Read only existing records, filter by the init process, and cap input.
+  if command -v ausearch >/dev/null; then
+    rc=0
+    input=$(timeout 4s ausearch --input-logs -m AVC,USER_AVC -p "$pid" -ts recent --raw 2>/dev/null | head -c 8193) || rc=$?
+    if (( ${#input} == 8193 )); then
+      printf 'RPM init-audit status=oversize source=audit\n' >&3
+      return
+    fi
+    if rpm_init_audit_match audit "$input" "$pid"; then return; fi
+    if (( rc == 0 )); then status=no-matching-record; fi
+  fi
+  if command -v journalctl >/dev/null; then
+    rc=0
+    input=$(timeout 4s journalctl -k -b --no-pager -q -n 16 -o cat \
+      --grep "avc:.*denied.*pid=$pid([[:space:]]|$)" 2>/dev/null | head -c 8193) || rc=$?
+    if (( ${#input} == 8193 )); then
+      printf 'RPM init-audit status=oversize source=kernel-journal\n' >&3
+      return
+    fi
+    if rpm_init_audit_match kernel-journal "$input" "$pid"; then return; fi
+    if (( rc == 0 )); then status=no-matching-record; fi
+  fi
+  printf 'RPM init-audit status=%s\n' "$status" >&3
+}
+
+rpm_init_command() (
+  printf '%s\n' "$BASHPID" > "$work/rpm-init.pid" || true
+  if exec 2> "$work/rpm-init.stderr"; then :; fi
+  exec rpm --dbpath "$work/rpmdb" --initdb
+)
+
+rpm_init_database() {
+  local rc
+  rpm_init_context
+  if rpm_check db-init rpm_init_command; then
+    return 0
+  else
+    rc=$?
+  fi
+  rpm_init_stderr
+  rpm_init_audit
+  return "$rc"
+}
+
 rpm_verify_file() {
   local file=$1 rc=0 state label
   local accepted='RSA/[^,]+ Signature, key ID 350d275d: OK$'
@@ -224,7 +386,7 @@ REPO
   stage=signed-rpm-install
   timeout --kill-after=10s 400 "${dnf_ci[@]}" install "${package_names[@]}"
   stage=independent-rpm-db-init
-  rpm_check db-init rpm --dbpath "$work/rpmdb" --initdb
+  rpm_init_database
   stage=independent-rpm-key-import
   rpm_check key-import rpmkeys --dbpath "$work/rpmdb" --import "$work/rocky-release-key.asc"
   rpm_cache_receipts

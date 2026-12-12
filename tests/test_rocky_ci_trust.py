@@ -455,6 +455,138 @@ rpm_receipt
                 self.assert_refused(scenario, diagnostic, stage)
 
 
+@unittest.skipUnless(shutil.which("bash"), "Rocky RPM initialization diagnostics use Bash")
+class RpmInitializationTests(unittest.TestCase):
+    FIXTURE = r"""
+set -Eeuo pipefail
+source "$1"
+work=$NBO_RPM_FIXTURE
+mkdir -m 0700 "$work/rpmdb"
+if [[ "$NBO_RPM_SCENARIO" == stderr-unavailable ]]; then mkdir "$work/rpm-init.stderr"; fi
+exec 3>&1
+exec >"$work/detail" 2>&1
+stage=independent-rpm-db-init
+trap 'rc=$?; printf "FAIL stage=%s rc=%s\n" "$stage" "$rc" >&3; exit "$rc"' ERR
+stat() {
+  case "$1:$2" in
+    '-Lc:%u:%g:%a') echo '0:0:700' ;;
+    '-Lc:%C')
+      if [[ "$NBO_RPM_SCENARIO" == invalid-context ]]; then echo "raw-context-$work"; return; fi
+      echo 'system_u:object_r:var_run_t:s0'
+      ;;
+    '-f:-c') echo tmpfs ;;
+    *) command stat "$@" ;;
+  esac
+}
+id() { echo 'system_u:system_r:unconfined_service_t:s0'; }
+getenforce() { echo Enforcing; }
+rpm_init_database
+printf 'continued-to-key-import\n' >&3
+"""
+
+    COMMAND = r"""#!/usr/bin/env bash
+set -eu
+case "${0##*/}" in
+  rpm)
+    [[ "$1" == --dbpath && "$2" == "$NBO_RPM_FIXTURE/rpmdb" ]]
+    if [[ "$3" == --eval && "$4" == '%{_db_backend}' ]]; then
+      case "$NBO_RPM_SCENARIO" in
+        unavailable) exit 2 ;;
+        invalid-context) echo "raw-backend-$NBO_RPM_FIXTURE" ;;
+        *) echo sqlite ;;
+      esac
+      exit
+    fi
+    [[ "$#" == 3 && "$3" == --initdb ]]
+    echo called >> "$NBO_RPM_FIXTURE/init-calls"
+    case "$NBO_RPM_SCENARIO" in
+      success|unavailable|invalid-context) exit 0 ;;
+      empty) exit 255 ;;
+      oversize) printf '%8193s\n' extra >&2 ;;
+      unknown) echo "raw-message-$NBO_RPM_FIXTURE" >&2 ;;
+      database-open) echo "error: unable to open database file $NBO_RPM_FIXTURE/rpmdb" >&2 ;;
+      *) echo "error: can't create transaction lock on $NBO_RPM_FIXTURE/rpmdb/.rpm.lock (Permission denied)" >&2 ;;
+    esac
+    exit 255
+    ;;
+  ausearch|journalctl)
+    read -r pid < "$NBO_RPM_FIXTURE/rpm-init.pid"
+    if [[ "${0##*/}" == ausearch ]]; then
+      [[ "$1" == --input-logs && "$4" == -p && "$5" == "$pid" ]]
+    else
+      [[ "$*" == *"pid=$pid"* ]]
+    fi
+    case "$NBO_RPM_SCENARIO" in
+      denial) [[ "${0##*/}" == ausearch ]] || exit 1 ;;
+      journal-denial) [[ "${0##*/}" == journalctl ]] || exit 1 ;;
+      unrelated) pid=$((pid + 1)) ;;
+      permissive) permissive=1 ;;
+      audit-oversize) printf '%9000s' extra; exit ;;
+      no-match) exit 0 ;;
+      *) exit 2 ;;
+    esac
+    printf 'type=AVC msg=audit(1:2): avc: denied { create } for pid=%s comm="rpm" name=".rpm.lock" path="%s/rpmdb/.rpm.lock" scontext=system_u:system_r:rpm_t:s0 tcontext=system_u:object_r:var_run_t:s0 tclass=file permissive=%s\n' \
+      "$pid" "$NBO_RPM_FIXTURE" "${permissive:-0}"
+    ;;
+esac
+"""
+
+    def run_init(self, scenario):
+        guest = ROOT / "scripts/ci/rocky-vm-guest.sh"
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)
+            for name in ("rpm", "ausearch", "journalctl"):
+                executable = path / name
+                executable.write_text(self.COMMAND)
+                executable.chmod(0o700)
+            result = subprocess.run(
+                ["bash", "-c", self.FIXTURE, "rpm-init-test", str(guest)],
+                capture_output=True, text=True, timeout=10,
+                env={"PATH": f"{work}:/usr/bin:/bin", "LC_ALL": "C",
+                     "NBO_RPM_FIXTURE": work, "NBO_RPM_SCENARIO": scenario},
+            )
+            self.assertEqual((path / "init-calls").read_text(), "called\n")
+        self.assertEqual(result.stderr, "")
+        self.assertNotIn(work, result.stdout)
+        self.assertNotIn("raw-", result.stdout)
+        self.assertNotIn("type=AVC", result.stdout)
+        return result
+
+    def test_success_and_unavailable_observations_preserve_continuation(self):
+        for scenario, backend in (("success", "sqlite"), ("unavailable", "unavailable"),
+                                  ("invalid-context", "unrecognized")):
+            with self.subTest(scenario=scenario):
+                result = self.run_init(scenario)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn(f"RPM init-context backend={backend} mode=Enforcing", result.stdout)
+                label = "unrecognized" if scenario == "invalid-context" else "var_run_t"
+                self.assertIn(f"target=isolated-db uid-gid-mode=0:0:700 fs=tmpfs selinux-type={label}", result.stdout)
+                self.assertIn("continued-to-key-import", result.stdout)
+                self.assertNotIn("RPM init-audit", result.stdout)
+
+    def test_failure_retains_exact_exit_and_reports_only_classified_evidence(self):
+        for scenario, category, audit in (
+            ("denial", "lock-permission-denied", "enforcing-denial source=audit target=transaction-lock"),
+            ("journal-denial", "lock-permission-denied", "enforcing-denial source=kernel-journal"),
+            ("unrelated", "lock-permission-denied", "no-matching-record"),
+            ("permissive", "lock-permission-denied", "no-matching-record"),
+            ("audit-oversize", "lock-permission-denied", "oversize source=audit"),
+            ("no-match", "lock-permission-denied", "no-matching-record"),
+            ("empty", "empty", "unavailable"),
+            ("unknown", "unrecognized", "unavailable"),
+            ("database-open", "database-open", "unavailable"),
+            ("oversize", "oversize", "unavailable"),
+            ("stderr-unavailable", "unavailable", "unavailable"),
+        ):
+            with self.subTest(scenario=scenario):
+                result = self.run_init(scenario)
+                self.assertEqual(result.returncode, 255)
+                self.assertIn("RPM check=db-init rc=255", result.stdout)
+                self.assertIn(f"RPM init-stderr category={category}", result.stdout)
+                self.assertIn(f"RPM init-audit status={audit}", result.stdout)
+                self.assertNotIn("continued-to-key-import", result.stdout)
+
+
 class RoutingTests(unittest.TestCase):
     def test_one_full_rocky_job_uses_existing_fail_closed_routing(self):
         workflow = (ROOT / ".github/workflows/vm-netbox-upgrades.yml").read_text()
