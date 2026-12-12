@@ -206,9 +206,10 @@ def _build_ldap_wheel(pin: str, live: GitNetBoxInstallation, directory: Path, *,
         # Also restrict helper lookup inside that boundary to system tools.
         command[command.index('PATH=/usr/local/bin:/usr/bin:/bin')] = 'PATH=/usr/bin:/bin'
     try:
+        # systemd-run --pipe forwards these descriptors to the service.
         result = run_checked('wheel.ldap', command, runner=runner, timeout=330,
                              env=env,
-                             stdin=subprocess.DEVNULL, capture_output=True)
+                             stdin=subprocess.DEVNULL, capture_output=True, capture_pipes=True)
     except BaseException:
         _stop_ldap_builder(unit, **({'isolated': True} if isolated else {}))
         raise

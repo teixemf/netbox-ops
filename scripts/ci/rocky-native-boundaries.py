@@ -412,7 +412,7 @@ def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
         try:
             result = run_managed([*command, str(live.python), '-I', '-c', TRANSIENT_PROBE, str(source)],
                                  env=isolated(), timeout=165, check=True,
-                                 stdin=subprocess.DEVNULL, capture_output=True)
+                                 stdin=subprocess.DEVNULL, capture_output=True, capture_pipes=True)
             no_canaries(result.stdout + result.stderr)
             assert result.stdout == b'controlled transient native descendant passed\n'
             collected(probe)

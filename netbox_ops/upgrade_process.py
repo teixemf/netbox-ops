@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import locale
 import os
+import selectors
 import signal
 import subprocess
 import tempfile
@@ -134,14 +135,34 @@ def _cleanup(pgid: int) -> None:
         _signal_group(pgid, signal.SIGKILL)
 
 
-def run_managed(command, *, timeout, check=False, capture_output=False,
+def _read_capture_pipes(selector, timeout):
+    progressed = False
+    for key, _ in selector.select(timeout):
+        buffer = key.data
+        try:
+            data = os.read(key.fd, min(65536, _MAX_CAPTURE_BYTES + 1 - len(buffer)))
+        except BlockingIOError:
+            continue
+        progressed = True
+        if not data:
+            selector.unregister(key.fileobj)
+            continue
+        buffer.extend(data)
+        if len(buffer) > _MAX_CAPTURE_BYTES:
+            raise ManagedOutputError('Upgrade command output exceeds safety limit')
+    return progressed
+
+
+def run_managed(command, *, timeout, check=False, capture_output=False, capture_pipes=False,
                 text=False, encoding=None, errors=None, **kwargs):
     """Run a foreground command in a new session; never orphan managed writers.
 
-    Capture output in private temporary files rather than pipes, so a child
-    holding a pipe open cannot prevent interruption or the leader exit check.
+    Capture in private files by default. Launchers that pass their output
+    descriptors to another service can require bounded, nonblocking pipes.
     Only the caller's requested output is returned, never logged here.
     """
+    if capture_pipes and not capture_output:
+        raise ValueError('capture_pipes requires capture_output')
     if capture_output:
         if 'stdout' in kwargs or 'stderr' in kwargs:
             raise ValueError('capture_output conflicts with stdout/stderr')
@@ -149,13 +170,25 @@ def run_managed(command, *, timeout, check=False, capture_output=False,
     with upgrade_signals(), ExitStack() as stack:
         check_cancelled()
         captures = {}
-        for name in ('stdout', 'stderr'):
-            if kwargs.get(name) == subprocess.PIPE:
-                captures[name] = stack.enter_context(tempfile.TemporaryFile())
-                kwargs[name] = captures[name]
+        selector = None
+        if capture_pipes:
+            selector = stack.enter_context(selectors.DefaultSelector())
+        else:
+            for name in ('stdout', 'stderr'):
+                if kwargs.get(name) == subprocess.PIPE:
+                    captures[name] = stack.enter_context(tempfile.TemporaryFile())
+                    kwargs[name] = captures[name]
         process = subprocess.Popen(command, start_new_session=True, **kwargs)
         try:
             deadline = time.monotonic() + timeout
+            pipe_output = {}
+            if selector is not None:
+                streams = {'stdout': stack.enter_context(process.stdout),
+                           'stderr': stack.enter_context(process.stderr)}
+                for name, stream in streams.items():
+                    os.set_blocking(stream.fileno(), False)
+                    pipe_output[name] = bytearray()
+                    selector.register(stream, selectors.EVENT_READ, pipe_output[name])
             while True:
                 check_cancelled()
                 if any(os.fstat(stream.fileno()).st_size > _MAX_CAPTURE_BYTES for stream in captures.values()):
@@ -163,9 +196,13 @@ def run_managed(command, *, timeout, check=False, capture_output=False,
                 # WNOWAIT reserves the leader PID/PGID until cleanup finishes.
                 if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
                     break
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise subprocess.TimeoutExpired(command, timeout)
-                time.sleep(_POLL)
+                if selector is None:
+                    time.sleep(_POLL)
+                else:
+                    _read_capture_pipes(selector, min(_POLL, remaining))
             if any(os.fstat(stream.fileno()).st_size > _MAX_CAPTURE_BYTES for stream in captures.values()):
                 raise ManagedOutputError('Upgrade command output exceeds safety limit')
             if _group_active(process.pid):
@@ -175,6 +212,11 @@ def run_managed(command, *, timeout, check=False, capture_output=False,
             if not _wait_group(process.pid, _KILL_GRACE):
                 raise ManagedProcessError('Upgrade command left active descendants')
             check_cancelled()
+            if selector is not None:
+                # The leader has finished. Read queued bytes without waiting
+                # for EOF from descriptors a process outside the group holds.
+                while _read_capture_pipes(selector, 0):
+                    check_cancelled()
         except BaseException:
             _cleanup(process.pid)
             raise
@@ -182,16 +224,17 @@ def run_managed(command, *, timeout, check=False, capture_output=False,
             # Never reap the leader before group cleanup: its PID could be
             # reused by an unrelated group while we are still sending signals.
             process.wait()
-        output = {}
+        output = {name: bytes(buffer) for name, buffer in pipe_output.items()}
         for name, stream in captures.items():
             stream.seek(0)
             value = stream.read(_MAX_CAPTURE_BYTES + 1)
             if len(value) > _MAX_CAPTURE_BYTES:
                 raise ManagedOutputError('Upgrade command output exceeds safety limit')
-            if text or encoding or errors:
-                value = value.decode(encoding or locale.getpreferredencoding(False), errors or 'strict')
-                value = value.replace('\r\n', '\n').replace('\r', '\n')
             output[name] = value
+        if text or encoding or errors:
+            for name, value in output.items():
+                value = value.decode(encoding or locale.getpreferredencoding(False), errors or 'strict')
+                output[name] = value.replace('\r\n', '\n').replace('\r', '\n')
         result = subprocess.CompletedProcess(command, process.returncode, **output)
         if check:
             result.check_returncode()

@@ -1,6 +1,7 @@
 """Combined upgrade tests with no network, migrations or service mutations."""
 import hashlib
 import io
+import subprocess
 import tempfile
 import zipfile
 import unittest
@@ -19,12 +20,14 @@ from netbox_ops.upgrade_combined import (
 from netbox_ops.config import Configuration, DEFAULT_UNITS
 from netbox_ops.migration_environment import MigrationEnvironmentPolicy
 from netbox_ops.upgrade_discovery import GitNetBoxInstallation
+from netbox_ops.upgrade_diagnostics import CommandFailure
 from netbox_ops.upgrade_execution import (
     ExecutionApproval, UpgradeExecutionError, validate_execution_approval,
 )
 from netbox_ops.upgrade_git import PinnedStage
 from netbox_ops.upgrade_plan import build_upgrade_plan
 from netbox_ops.upgrade_preflight import review_plan_dependencies
+from netbox_ops.upgrade_process import ManagedOutputError, ManagedProcessError, UpgradeInterrupted
 from netbox_ops.upgrade_runtime import LtreeEvidence
 
 LOCAL = b'# preserve\nexample-plugin==1.0.0\nother-plugin==2.0.0\n'
@@ -176,8 +179,10 @@ class CombinedStageTests(unittest.TestCase):
                 self.assertIn('--property=PrivateTmp=yes', command)
                 self.assertIn('--property=NoNewPrivileges=yes', command)
                 self.assertIn('python-ldap==3.4.8', command)
+                self.assertTrue(kwargs['capture_pipes'])
                 return SimpleNamespace(returncode=0, stdout=filename.encode() + b'\n' + raw.getvalue())
             self.assertIn('--find-links', command)
+            self.assertNotIn('capture_pipes', kwargs)
             self.assertIn('python-ldap==3.4.8', command)
             self.assertNotIn('--no-binary=python-ldap', command)
             self.assertIn('--only-binary=:all:', command)
@@ -198,12 +203,21 @@ class CombinedStageTests(unittest.TestCase):
         self.assertFalse(list(self.root.glob('*.whl')))
 
     def test_ldap_wheel_failure_stops_transient_unit(self):
-        runner = Mock(return_value=SimpleNamespace(returncode=1))
-        with patch('netbox_ops.upgrade_combined._stop_ldap_builder') as stop:
-            with self.assertRaisesRegex(UpgradeExecutionError, 'Isolated python-ldap wheel build'):
-                _build_ldap_wheel('python-ldap==3.4.8', self.install, self.root, runner=runner)
-        unit = next(arg.split('=', 1)[1] for arg in runner.call_args.args[0] if arg.startswith('--unit='))
-        stop.assert_called_once_with(unit)
+        for reason, error in (
+            ('exit', None),
+            ('output', ManagedOutputError('synthetic-secret')),
+            ('descendants', ManagedProcessError('synthetic-secret')),
+            ('interrupted', UpgradeInterrupted('synthetic-secret')),
+            ('timeout', subprocess.TimeoutExpired('synthetic-secret', 330)),
+        ):
+            runner = Mock(return_value=SimpleNamespace(returncode=1), side_effect=error)
+            with self.subTest(reason=reason), patch('netbox_ops.upgrade_combined._stop_ldap_builder') as stop:
+                with self.assertRaisesRegex(CommandFailure, 'Isolated python-ldap wheel build') as raised:
+                    _build_ldap_wheel('python-ldap==3.4.8', self.install, self.root, runner=runner)
+                self.assertEqual(raised.exception.reason, reason)
+                self.assertNotIn('synthetic-secret', str(raised.exception))
+                unit = next(arg.split('=', 1)[1] for arg in runner.call_args.args[0] if arg.startswith('--unit='))
+                stop.assert_called_once_with(unit)
 
     def test_opt_in_wheel_build_checks_executable_and_uses_minimal_environment(self):
         pins = self.prepare()[1].pins
@@ -234,6 +248,7 @@ class CombinedStageTests(unittest.TestCase):
         self.assertEqual(command[0], '/usr/bin/systemd-run')
         self.assertIn('PATH=/usr/bin:/bin', command)
         self.assertIn(str(self.install.python), command)
+        self.assertTrue(runner.call_args.kwargs['capture_pipes'])
         unit = next(arg.split('=', 1)[1] for arg in command if arg.startswith('--unit='))
         stop.assert_called_once_with(unit, isolated=True)
         cleanup = Mock(return_value=SimpleNamespace(returncode=0))
