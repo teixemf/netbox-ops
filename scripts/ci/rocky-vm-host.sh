@@ -51,6 +51,34 @@ assert not data.get("corrupt") and info["virtual-size"] <= 12 * 1024**3
 '
 image_hash=$(sha256sum "$image" | cut -d' ' -f1)
 
+require_boot_process() {
+  local status=0
+  if ! kill -0 "$vm_pid" 2>/dev/null; then
+    wait "$vm_pid" || status=$?
+    vm_pid=
+    printf 'FAIL: QEMU exited during boot readiness (status=%s)\n' "$status" >&2
+    fail
+  fi
+}
+
+wait_for_boot() {
+  local attempt
+  for ((attempt=0; attempt<60; attempt++)); do
+    require_boot_process
+    if timeout 8 "${ssh_command[@]}" true 2>/dev/null; then
+      if guest 'sudo cloud-init status --wait' >/dev/null 2>&1; then
+        require_boot_process
+        return
+      fi
+      require_boot_process
+      fail
+    fi
+    sleep 3
+  done
+  require_boot_process
+  fail
+}
+
 boot() {
   local disk=$1 name=$2 port=$3 host_type host_key
   boot_dir="$tmp/boot-$name"
@@ -73,7 +101,7 @@ boot() {
   local -a drive_options=(-drive "file=$disk,format=qcow2,if=virtio,discard=unmap"
                           -drive "file=$boot_dir/seed.img,format=raw,if=virtio,readonly=on")
   env -i PATH=/usr/bin:/bin LC_ALL=C qemu-system-x86_64 \
-    -machine q35,accel=kvm -cpu host -smp 2 -m 4096 -no-reboot \
+    -machine q35,accel=kvm -cpu host -smp 2 -m 4096 \
     "${drive_options[@]}" \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22" \
     -device virtio-net-pci,netdev=net0 \
@@ -85,16 +113,7 @@ boot() {
     -o ClearAllForwardings=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=yes
     -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$boot_dir/known-hosts"
     -o LogLevel=ERROR rocky@127.0.0.1)
-  local attempt
-  for ((attempt=0; attempt<60; attempt++)); do
-    kill -0 "$vm_pid"
-    if timeout 8 "${ssh_command[@]}" true 2>/dev/null; then
-      guest 'sudo cloud-init status --wait' >/dev/null 2>&1
-      return
-    fi
-    sleep 3
-  done
-  fail
+  wait_for_boot
 }
 
 guest() {

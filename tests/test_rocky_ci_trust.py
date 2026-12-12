@@ -309,6 +309,60 @@ class SignedFixtureTests(unittest.TestCase):
 
 
 class RoutingTests(unittest.TestCase):
+    def test_rocky_boot_fails_on_any_qemu_exit_and_keeps_bounded_readiness(self):
+        host = (ROOT / "scripts/ci/rocky-vm-host.sh").read_text()
+        self.assertNotIn("-no-reboot", host)
+        self.assertIn("StrictHostKeyChecking=yes", host)
+        readiness = host[host.index("require_boot_process()"):host.index("\nboot()")]
+        fixture = r"""
+set -Eeuo pipefail
+vm_pid=42
+ssh_command=(ssh)
+checks=0
+kill() {
+  checks=$((checks + 1))
+  [[ "$1:$2" == '-0:42' ]]
+  case "$scenario" in
+    exit-zero|exit-nonzero) return 1 ;;
+    exit-after-ssh) [[ "$checks" == 1 ]]; return ;;
+  esac
+}
+wait() {
+  [[ "$1" == 42 ]] || return 99
+  echo reaped
+  if [[ "$scenario" == exit-nonzero ]]; then return 7; fi
+}
+timeout() {
+  [[ "$*" == "8 ssh true" ]] || return 99
+  echo probe
+  [[ "$scenario" != timeout ]]
+}
+guest() { [[ "$1" == "sudo cloud-init status --wait" && "$scenario" != cloud-init-failure ]]; }
+sleep() { [[ "$1" == 3 ]]; }
+fail() { exit 1; }
+scenario=$1
+"""
+        for scenario, probes, exit_status in (
+            ("ready", 1, None),
+            ("timeout", 60, None),
+            ("cloud-init-failure", 1, None),
+            ("exit-zero", 0, 0),
+            ("exit-nonzero", 0, 7),
+            ("exit-after-ssh", 1, 0),
+        ):
+            with self.subTest(scenario=scenario):
+                result = subprocess.run(
+                    ["bash", "-c", fixture + readiness + "\nwait_for_boot", "rocky-boot", scenario],
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode == 0, scenario == "ready", result.stderr)
+                self.assertEqual(result.stdout.splitlines().count("probe"), probes)
+                if exit_status is None:
+                    self.assertNotIn("reaped", result.stdout)
+                else:
+                    self.assertEqual(result.stdout.splitlines().count("reaped"), 1)
+                    self.assertIn(f"FAIL: QEMU exited during boot readiness (status={exit_status})", result.stderr)
+
     def test_prepared_image_requires_sanitation_shutdown_request_and_clean_exit(self):
         host = (ROOT / "scripts/ci/rocky-vm-host.sh").read_text()
         wait = host[host.index("wait_vm_exit()"):host.index("stop_vm()")]
