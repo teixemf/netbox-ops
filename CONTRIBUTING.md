@@ -2,6 +2,10 @@
 
 netbox-ops is a small, early-stage project. Keep contributions simple, focused, and safe.
 
+## Engineering principles
+
+Apply KISS, YAGNI, DRY and convention over configuration as defined in [AGENTS.md](AGENTS.md). Prefer native, supported mechanisms and representative tests. Justify added complexity by a concrete requirement or demonstrated risk; reconsider the approach before repeating unproductive diagnostics. Preserve existing approval boundaries and all mandatory security, functional, regression and release requirements. Material contract changes require explicit maintainer approval.
+
 ## Branches
 
 - `main`: the single integration branch for validated changes; it may contain unreleased work. Published stable releases are identified by their version tags and official GitHub Release assets.
