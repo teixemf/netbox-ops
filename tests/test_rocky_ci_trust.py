@@ -310,6 +310,56 @@ class SignedFixtureTests(unittest.TestCase):
 
 
 class RoutingTests(unittest.TestCase):
+    def test_native_lifecycle_requires_live_properties_and_exact_collection(self):
+        native = runpy.run_path(str(ROOT / "scripts/ci/rocky-native-boundaries.py"))
+        unit = "netbox-ops-ldap-0011223344556677.service"
+        observation = native["LauncherObservation"](dict)
+        observation.launch = (unit, ())
+        observation.started.set()
+        fields = {
+            "ActiveState": "active",
+            "MainPID": "123",
+            "InaccessiblePaths": " ".join("-" + str(path.parent) for path in native["PROTECTED_FILES"]),
+            **native["UNIT_PROPERTIES"],
+        }
+        for overrides, valid in (({}, True), ({"MainPID": "0"}, False), ({"MainPID": "invalid"}, False),
+                                 ({"ActiveState": "inactive"}, False), ({"InaccessiblePaths": ""}, False),
+                                 ({"DynamicUser": "no"}, False), ({"PrivateTmp": None}, False)):
+            observation.verified = False
+            observation.done.clear()
+            status = dict(fields, **overrides)
+
+            def show(*args, **kwargs):
+                observation.done.set()
+                return "\n".join(f"{key}={value}" for key, value in status.items() if value is not None).encode()
+
+            with self.subTest(overrides=overrides), patch.dict(observation.observe.__func__.__globals__, checked=show):
+                observation.observe()
+                self.assertEqual(observation.verified, valid)
+
+        collected = native["collected"]
+        valid = b"LoadState=not-found\nActiveState=inactive\n"
+        with patch.object(subprocess, "run") as call:
+            call.return_value = subprocess.CompletedProcess([], 1, stdout=valid)
+            collected(unit)
+            self.assertEqual(call.call_args.args[0][-1], unit)
+            for code, output in ((2, valid), (1, b""), (0, b"ActiveState=inactive\n"),
+                                 (0, valid + b"ActiveState=active\n")):
+                call.return_value = subprocess.CompletedProcess([], code, stdout=output)
+                with self.subTest(code=code, output=output), self.assertRaises(AssertionError):
+                    collected(unit)
+
+    def test_pre47_setup_reports_only_fixed_outcomes(self):
+        path = ROOT / "scripts/ci/migration-environment-e2e.py"
+        outcome = runpy.run_path(str(path))["pre47_setup_outcome"]
+        self.assertEqual(outcome(subprocess.CalledProcessError(-15, "private", output="private")), " status=-15")
+        self.assertEqual(outcome(subprocess.TimeoutExpired("private", 60, output="private")), " outcome=timeout")
+        self.assertEqual(outcome(subprocess.CalledProcessError(999, "private")), "")
+        self.assertEqual(outcome(ValueError("private")), "")
+        fixture = path.read_text().split("def exercise_pre47_admin():", 1)[1]
+        stages = re.findall(r"^    PHASE = 'pre-4\.7 fixture (.+)'$", fixture, re.MULTILINE)
+        self.assertEqual(stages, ["configuration", "health", "timestamps", "service runtime", "sentinels"])
+
     def test_qemu_boot_error_emits_only_a_bounded_host_category(self):
         host = (ROOT / "scripts/ci/rocky-vm-host.sh").read_text()
         classify = host[host.index("qemu_boot_error()"):host.index("\nrequire_boot_process()")]

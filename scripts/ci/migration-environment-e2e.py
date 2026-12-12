@@ -469,11 +469,15 @@ def exercise_pre47_admin():
 
     PHASE = 'pre-4.7 fixture configuration'
     cfg, values, original = configure('hybrid')
+    PHASE = 'pre-4.7 fixture health'
     wait_health('4.4.10')
+    PHASE = 'pre-4.7 fixture timestamps'
     initial = timestamps()
     original_config = CONFIG.read_bytes()
     sys.addaudithook(audit_subprocess)
+    PHASE = 'pre-4.7 fixture service runtime'
     runtimes = service_runtimes(cfg, values)
+    PHASE = 'pre-4.7 fixture sentinels'
     django_sentinel(runtimes[0], create=True)
     media_path = create_media_sentinel(cfg, runtimes[0])
     caller = secrets.token_hex(24)
@@ -836,6 +840,15 @@ def exercise(mode, *, rocky=False):
     MILESTONES.append('core/configuration unchanged; credential redaction checks passed')
 
 
+def pre47_setup_outcome(error):
+    if isinstance(error, subprocess.TimeoutExpired):
+        return ' outcome=timeout'
+    if isinstance(error, subprocess.CalledProcessError) and type(error.returncode) is int:
+        if -255 <= error.returncode <= 255:
+            return f' status={error.returncode}'
+    return ''
+
+
 def main():
     rocky = len(sys.argv) == 3 and sys.argv[2] == '--rocky'
     mode = sys.argv[1] if len(sys.argv) == 2 or rocky else ''
@@ -849,6 +862,7 @@ def main():
     with tempfile.TemporaryFile(mode='w+b', dir=STATE) as captured:
         saved = (os.dup(1), os.dup(2))
         failure = False
+        outcome = ''
         try:
             sys.stdout.flush()
             sys.stderr.flush()
@@ -856,8 +870,10 @@ def main():
             os.dup2(captured.fileno(), 2)
             try:
                 exercise(mode, rocky=rocky)
-            except Exception:
+            except Exception as error:
                 failure = True
+                if mode == 'pre47-admin' and PHASE.startswith('pre-4.7 fixture '):
+                    outcome = pre47_setup_outcome(error)
             finally:
                 sys.stdout.flush()
                 sys.stderr.flush()
@@ -879,7 +895,7 @@ def main():
         failure = True
         print('FAIL: migration environment subprocess boundary', file=sys.stderr)
     if failure:
-        print(f'FAIL: migration environment {mode} / {PHASE}', file=sys.stderr)
+        print(f'FAIL: migration environment {mode} / {PHASE}{outcome}', file=sys.stderr)
         return 1
     for milestone in MILESTONES:
         print(f'PASS: {mode}: {milestone}')

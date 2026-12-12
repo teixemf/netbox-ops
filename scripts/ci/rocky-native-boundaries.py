@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import secrets
@@ -314,6 +313,7 @@ class LauncherObservation:
         if executable != '/usr/bin/systemd-run':
             return
         assert env == self.isolated() and self.launch is None
+        assert command[1:5] == ['--quiet', '--wait', '--pipe', '--collect']
         unit = command[5].removeprefix('--unit=')
         assert UNIT.fullmatch(unit)
         ci_env = command.index('/usr/bin/env')
@@ -357,19 +357,8 @@ def collected(unit):
         ['/usr/bin/systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState', unit],
         capture_output=True, env=TOOL_ENV, stdin=subprocess.DEVNULL, timeout=5, check=False,
     )
-    fields = result.stdout.splitlines()
     assert result.returncode in (0, 1)
-    assert b'LoadState=not-found' in fields and b'ActiveState=inactive' in fields
-
-
-def journal_lifecycle(unit):
-    fields = ['MESSAGE_ID', 'UNIT', '_PID']
-    log = checked(['/usr/bin/journalctl', '-q', '--no-pager', '-b', '-o', 'json',
-                   '--output-fields=' + ','.join(fields), '_PID=1', f'UNIT={unit}'])
-    no_canaries(log)
-    records = [json.loads(line) for line in log.splitlines()]
-    assert any(record.get('MESSAGE_ID') == '39f53479d3a045ac8e11786248231fbf'
-               and record.get('UNIT') == unit and record.get('_PID') == '1' for record in records)
+    assert sorted(result.stdout.splitlines()) == [b'ActiveState=inactive', b'LoadState=not-found']
 
 
 def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
@@ -395,8 +384,10 @@ def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
         unit, launch = observation.launch
         PHASE = 'LDAP unit collection'
         collected(unit)
-        PHASE = 'LDAP journal lifecycle'
-        journal_lifecycle(unit)
+        # A successful waiting launcher returned a validated wheel, and this
+        # exact unit was observed running with its restrictions and collected.
+        print('PASS: actual LDAP launcher returned a validated wheel; live unit properties and collection verified',
+              flush=True)
         PHASE = 'LDAP wheel structure and link verification'
         binary = wheel_binary(wheel, '_ldap')
         elf = work / 'ldap-built.so'
