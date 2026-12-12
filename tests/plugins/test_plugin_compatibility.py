@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import ssl
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.request import HTTPSHandler, ProxyHandler, Request
 
 from netbox_ops.plugin_compatibility import (
     CompatibilityDeclaration, CompatibilityError, DependencyPreflight,
     _check_specifiers, assess_compatibility, assess_python_feasibility, assess_upgrade_stages,
-    discover_stable_releases, fetch_pypi_json, isolated_dependency_preflight,
+    _metadata_tls_context, _NoReleaseRedirect, discover_stable_releases, fetch_pypi_json,
+    isolated_dependency_preflight, isolated_metadata_open,
 )
 
 
@@ -265,8 +271,10 @@ class CompatibilityTests(unittest.TestCase):
                 for name, version in [('netbox-plugin-demo', '2.0.0'), ('django', '5.2.1'), ('psycopg', '3.2.10')]]}))
             return subprocess.CompletedProcess(command, 0, '', '')
 
-        result = isolated_dependency_preflight(['netbox-plugin-demo==2.0.0'],
-                                               ['django==5.2.1', 'psycopg[c,pool]==3.2.10'], '3.12.3', runner=run)
+        with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'synthetic-parent',
+                                     'NETBOX_SECRET_KEY': 'synthetic-parent'}):
+            result = isolated_dependency_preflight(['netbox-plugin-demo==2.0.0'],
+                                                   ['django==5.2.1', 'psycopg[c,pool]==3.2.10'], '3.12.3', runner=run)
         self.assertEqual(result.status, 'passed')
         command, kwargs = calls[0]
         self.assertIn('psycopg[c,pool]==3.2.10', command)
@@ -277,6 +285,131 @@ class CompatibilityTests(unittest.TestCase):
         self.assertIn('--isolated', command)
         self.assertEqual(kwargs['timeout'], 120)
         self.assertNotIn('PIP_INDEX_URL', kwargs['env'])
+        self.assertNotIn('NETBOX_DB_PASSWORD', kwargs['env'])
+        self.assertNotIn('NETBOX_SECRET_KEY', kwargs['env'])
+
+    def test_opt_in_metadata_transport_uses_no_proxy_or_redirect(self):
+        request = Request('https://pypi.org/pypi/example/json')
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        opener = Mock()
+        with patch.dict(os.environ, {'HTTPS_PROXY': 'https://untrusted.invalid',
+                                    'HTTP_PROXY': 'http://untrusted.invalid'}), patch(
+                'netbox_ops.plugin_compatibility._metadata_tls_context', return_value=context), patch(
+                'netbox_ops.plugin_compatibility.build_opener', return_value=opener) as factory:
+            result = isolated_metadata_open(request, timeout=8)
+        proxy, https, redirect = factory.call_args.args
+        self.assertIsInstance(proxy, ProxyHandler)
+        self.assertEqual(proxy.proxies, {})
+        self.assertIsInstance(https, HTTPSHandler)
+        self.assertIs(https._context, context)
+        self.assertIsInstance(redirect, _NoReleaseRedirect)
+        self.assertIsNone(redirect.redirect_request(request, None, 302, '', {}, 'https://pypi.org/other'))
+        opener.open.assert_called_once_with(request, timeout=8)
+        self.assertIs(result, opener.open.return_value)
+
+    def test_opt_in_metadata_rejects_non_https_hosts_and_credentials(self):
+        requests = [
+            Request('http://pypi.org/pypi/demo/json'),
+            Request('https://pypi.org.untrusted.invalid/'),
+            Request('https://canary@pypi.org/'),
+            Request('https://pypi.org:8443/'),
+            Request('https://pypi.org/#fragment'),
+            Request('https://pypi.org/', headers={'Authorization': 'canary'}),
+            Request('https://pypi.org/', data=b'canary'),
+        ]
+        with patch('netbox_ops.plugin_compatibility.build_opener') as factory:
+            for request in requests:
+                with self.assertRaisesRegex(OSError, 'Unsupported isolated metadata request') as error:
+                    isolated_metadata_open(request, timeout=8)
+                self.assertNotIn('canary', str(error.exception))
+            factory.assert_not_called()
+
+    def test_opt_in_tls_uses_system_trust_without_caller_keylog_or_ca(self):
+        with tempfile.TemporaryDirectory() as temp:
+            keylog = Path(temp) / 'keys'
+            with patch.dict(os.environ, {
+                    'SSL_CERT_FILE': str(Path(temp) / 'missing-ca'),
+                    'SSL_CERT_DIR': temp, 'SSLKEYLOGFILE': str(keylog)}):
+                context = _metadata_tls_context()
+            self.assertTrue(context.check_hostname)
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertGreaterEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+            self.assertIsNone(context.keylog_filename)
+            self.assertTrue(context.get_ca_certs())
+            self.assertFalse(keylog.exists())
+
+    def test_opt_in_tls_fails_closed_without_system_trust(self):
+        with patch('netbox_ops.plugin_compatibility._SYSTEM_CA_BUNDLES', (Path('/missing/ca-bundle'),)):
+            with self.assertRaisesRegex(OSError, 'Cannot verify system metadata trust bundle'):
+                _metadata_tls_context()
+
+    @unittest.skipUnless(os.geteuid() == 0, 'disposable root fixture required')
+    def test_opt_in_tls_refuses_untrusted_and_invalid_system_bundle(self):
+        with tempfile.TemporaryDirectory(dir='/root', prefix='nbo-ca-') as temp:
+            directory = Path(temp) / 'certs'
+            directory.mkdir(mode=0o700)
+            bundle = directory / 'ca.pem'
+            bundle.write_text('synthetic-private-invalid-certificate')
+            bundle.chmod(0o600)
+            with patch('netbox_ops.plugin_compatibility._SYSTEM_CA_BUNDLES', (bundle,)):
+                with self.assertRaises(OSError) as error:
+                    _metadata_tls_context()
+                self.assertEqual(str(error.exception), 'Cannot verify system metadata trust bundle')
+                # A bundle under a writable ancestor cannot be trusted even
+                # if its contents could otherwise be loaded.
+                directory.chmod(0o770)
+                with patch('netbox_ops.plugin_compatibility.ssl.SSLContext') as create:
+                    with self.assertRaises(OSError) as error:
+                        _metadata_tls_context()
+                    self.assertEqual(str(error.exception), 'Cannot verify system metadata trust bundle')
+                    create.assert_not_called()
+                directory.chmod(0o700)
+                bundle.unlink()
+                bundle.mkdir(mode=0o700)
+                with patch('netbox_ops.plugin_compatibility.ssl.SSLContext') as create:
+                    with self.assertRaises(OSError):
+                        _metadata_tls_context()
+                    create.assert_not_called()
+
+    def test_opt_in_resolver_uses_verified_interpreter_and_minimal_environment(self):
+        interpreter = Path('/opt/netbox/venv/bin/python')
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append((command, kwargs))
+            Path(command[command.index('--report') + 1]).write_text(json.dumps({'install': [
+                {'metadata': {'name': 'Django', 'version': '5.2'}}]}))
+            return subprocess.CompletedProcess(command, 0, '', '')
+
+        with patch.dict(os.environ, {'PATH': '/untrusted', 'NETBOX_DB_PASSWORD': 'canary',
+                                    'HTTPS_PROXY': 'https://untrusted.invalid',
+                                    'LD_PRELOAD': '/untrusted.so', 'PIP_CONFIG_FILE': '/untrusted'}), patch(
+                'netbox_ops.plugin_compatibility.trusted_discovery_executable',
+                return_value=str(interpreter)) as trusted:
+            result = isolated_dependency_preflight([], ['Django==5.2'], '3.12',
+                                                  runner=run, interpreter=interpreter, isolated=True)
+        self.assertEqual(result.status, 'passed')
+        trusted.assert_called_once_with(str(interpreter))
+        command, kwargs = calls[0]
+        self.assertEqual(command[0], str(interpreter))
+        self.assertEqual(set(kwargs['env']), {
+            'PATH', 'HOME', 'LANG', 'PIP_CONFIG_FILE', 'PIP_NO_CACHE_DIR',
+            'PIP_NO_INPUT', 'PYTHONNOUSERSITE',
+        })
+        self.assertEqual(kwargs['env']['PATH'], '/usr/sbin:/usr/bin:/sbin:/bin')
+        self.assertEqual(kwargs['env']['PIP_CONFIG_FILE'], os.devnull)
+        self.assertNotIn('canary', repr(calls))
+
+    def test_opt_in_resolver_never_falls_back_to_unverified_python(self):
+        def run(*args, **kwargs):
+            self.fail('Unverified interpreter reached subprocess')
+
+        for interpreter in (None, Path('relative/python'), Path('/missing/netbox/python')):
+            with self.subTest(interpreter=interpreter):
+                result = isolated_dependency_preflight([], ['Django==5.2'], '3.12',
+                                                      runner=run, interpreter=interpreter, isolated=True)
+                self.assertEqual(result.status, 'unknown')
+                self.assertFalse(result.checked_core)
 
     def test_core_only_report_exposes_safe_versions(self):
         def run(command, **kwargs):

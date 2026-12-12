@@ -21,7 +21,7 @@ from .upgrade_diagnostics import run_checked
 from .upgrade_process import run_managed
 from .upgrade_plan import LocalRequirementDiagnostic, RequirementOverlap, UpgradePlan
 from .upgrade_recovery import _read_config
-from .upgrade_runtime import upgrade_environment
+from .upgrade_runtime import MigrationExecutionContext, upgrade_environment
 from .upgrade_services import require_quiesced_writers
 from .services import SystemdServices
 
@@ -380,12 +380,14 @@ def preflight_plugin_upgrade(plan: UpgradePlan, approval: ExecutionApproval,
         raise UpgradeExecutionError('NetBox core requirements are missing')
     prepared = prepare_plugin_upgrade(plan, _read_config(root, 'local_requirements.txt'), core)
     prepared = bind_reviewed_dependencies(plan, 0, installation.commit, core, prepared)
+    isolation = {'isolated': True} if plan.migration_environment_binding is not None else {}
     if wheelhouse is not None:
         if download is None:
             raise UpgradeExecutionError('Plugin wheel preparation is unavailable')
-        download(prepared, installation, wheelhouse)
+        download(prepared, installation, wheelhouse, **isolation)
         prepared = replace(prepared, wheelhouse=wheelhouse)
     options = {'wheelhouse': wheelhouse} if wheelhouse is not None else {}
+    options.update(isolation)
     result = resolver(prepared.local_pins, prepared.core_pins,
                       installation.python_version, interpreter=installation.python, **options)
     verify_reviewed_resolution(plan, 0, result)
@@ -443,6 +445,7 @@ def run_plugin_stage(
     installation: GitNetBoxInstallation, plan: UpgradePlan, prepared: PluginUpgrade,
     base_python: Path, *, systemd: SystemdServices, runner: Callable = run_managed,
     inspector: Callable = inspect_git_installation, inventory_reader: Callable = inventory_plugins,
+    migration: MigrationExecutionContext | None = None,
 ) -> tuple[tuple[str, str | None], ...]:
     """Install exact pins in the existing venv, then migrate and collect static files.
 
@@ -450,12 +453,29 @@ def run_plugin_stage(
     No NetBox checkout, system package upgrade or rollback is performed.
     """
     root = installation.root
+    binding = plan.migration_environment_binding
+    if ((binding is None) != (migration is None)
+            or (migration is not None and not migration.matches_plan(binding, installation, base_python))):
+        raise UpgradeExecutionError('Migration environment changed after approval')
+
+    def revalidate():
+        if migration is not None:
+            migration.revalidate()
+
+    def application_env():
+        # Legacy stages retain their original environment. Opt-in stages
+        # construct a fresh mapping only for the application command.
+        return env if migration is None else migration.application_environment()
+
+    options = {'isolated': True} if migration is not None else {}
     require_quiesced_writers(systemd)
-    live = inspector(root)
+    live = inspector(root, **options)
     if live != installation or inventory_reader(live) != plan.source.inventory:
         raise UpgradeExecutionError('NetBox installation or plugins changed before installation')
+    revalidate()
     _apply_requirements(root, prepared)
     require_quiesced_writers(systemd)
+    revalidate()
     env = upgrade_environment(base_python)
     env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_CACHE_DIR='1')
     python = str(installation.python)
@@ -467,8 +487,9 @@ def run_plugin_stage(
               *prepared.core_pins, *prepared.local_pins, *additional_dependency_pins(prepared)],
              root, env, 'installation', runner, 3600)
     require_quiesced_writers(systemd)
+    revalidate()
     _command([*pip, 'check'], root, env, 'dependency check', runner)
-    final = inspector(root)
+    final = inspector(root, **options)
     if (final.root, final.commit, final.version, final.python, final.python_version) != (
             root, installation.commit, installation.version, installation.python, installation.python_version):
         raise UpgradeExecutionError('NetBox runtime changed during plugin installation')
@@ -489,8 +510,8 @@ def run_plugin_stage(
         ('migration check', ['migrate', '--check']),
     ):
         require_quiesced_writers(systemd)
-        _command([*manage, *args], root, env, label, runner, 1800)
-    return read_plugin_registry(final, env, systemd=systemd, runner=runner)
+        _command([*manage, *args], root, application_env(), label, runner, 1800)
+    return read_plugin_registry(final, application_env(), systemd=systemd, runner=runner)
 
 
 def read_plugin_registry(

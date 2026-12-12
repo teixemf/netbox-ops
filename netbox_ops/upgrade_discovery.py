@@ -12,10 +12,12 @@ import re
 import stat
 import subprocess
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
 
+from .migration_environment import CREDENTIAL_NAMES, run_isolated_discovery
 from .upgrade_messages import UpgradeMessage
 from .netbox_version import read_netbox_version
 
@@ -93,7 +95,8 @@ class Prerequisite:
 
 def _run(args: list[str], *, cwd: Path, runner: Callable = subprocess.run) -> str:
     # Disable optional index writes and fsmonitor hooks. No shell or network.
-    environment = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    environment = {k: v for k, v in os.environ.items()
+                   if not k.startswith('GIT_') and k not in CREDENTIAL_NAMES}
     environment.update(GIT_OPTIONAL_LOCKS='0', GIT_CONFIG_NOSYSTEM='1',
                        GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1')
     try:
@@ -339,15 +342,19 @@ def _inspect_git(root: Path, runner: Callable, *, read_only: bool) -> GitInstall
 
 
 def inspect_git_installation(root: Path = DEFAULT_NETBOX_ROOT,
-                             *, runner: Callable = subprocess.run) -> GitNetBoxInstallation:
+                             *, runner: Callable = subprocess.run,
+                             isolated: bool = False) -> GitNetBoxInstallation:
     """Strict checkout inspection for plans and operations that can write."""
-    return _inspect_git(root, runner, read_only=False).installation
+    client = partial(run_isolated_discovery, runner=runner) if isolated else runner
+    return _inspect_git(root, client, read_only=False).installation
 
 
 def inspect_git_inventory(root: Path = DEFAULT_NETBOX_ROOT,
-                          *, runner: Callable = subprocess.run) -> GitInstallationInventory:
+                          *, runner: Callable = subprocess.run,
+                          isolated: bool = False) -> GitInstallationInventory:
     """Observe installed metadata and isolated Python even if Git blocks upgrades."""
-    return _inspect_git(root, runner, read_only=True)
+    client = partial(run_isolated_discovery, runner=runner) if isolated else runner
+    return _inspect_git(root, client, read_only=True)
 
 
 def _parse_version(value: str | None) -> tuple[int, ...] | None:

@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
+from netbox_ops.migration_environment import MigrationEnvironmentBinding
 from netbox_ops.plugin_inventory import InstalledPackage, PluginInventory
 from netbox_ops.upgrade_discovery import GitNetBoxInstallation
 from netbox_ops.upgrade_execution import (
@@ -28,7 +29,7 @@ class ExecutionApprovalTests(unittest.TestCase):
             can_execute=True, stages=(stage,), selected_plugins=(),
             source=source, fingerprint='approved',
             requires_strong_confirmation=False, current_netbox='4.4.0',
-            target_netbox='4.4.1',
+            target_netbox='4.4.1', migration_environment_binding=None,
         )
         self.approval = ExecutionApproval('approved', 'a' * 40, '/opt/netbox')
         self.inspector = Mock(return_value=self.install)
@@ -44,6 +45,20 @@ class ExecutionApprovalTests(unittest.TestCase):
         validate_execution_approval(self.plan, self.approval, inspector=self.inspector,
                                     fresh_plan=self.plan)
         self.inspector.assert_called_once_with(Path('/opt/netbox'))
+
+    def test_bound_plugin_approval_reinspects_with_isolation(self):
+        self.plan.stages = (replace(self.plan.stages[0], kind='plugins', netbox_version='4.4.0'),)
+        self.plan.target_netbox = self.plan.current_netbox
+        self.plan.source.inventory = replace(
+            self.plan.source.inventory,
+            packages=(InstalledPackage('plugin', '1.0', ('plugin',)),),
+            enabled=('plugin',),
+        )
+        self.plan.selected_plugins = (('plugin', '1.1'),)
+        self.plan.migration_environment_binding = MigrationEnvironmentBinding(bytes(32))
+        validate_execution_approval(self.plan, self.approval, inspector=self.inspector,
+                                    fresh_plan=self.plan, operation='plugins')
+        self.inspector.assert_called_once_with(Path('/opt/netbox'), isolated=True)
 
     def test_wrong_fingerprint_rejected_before_inspection(self):
         self.check_rejected(approval=replace(self.approval, fingerprint='stale'))

@@ -8,6 +8,7 @@ from dataclasses import replace
 from typing import Callable
 
 from .config import Configuration
+from .migration_environment import MigrationEnvironmentBinding
 from .services import ExclusiveLock, SystemdServices, write_audit
 from .upgrade_execution import (
     ExecutionApproval, UpgradeExecutionError, validate_execution_approval,
@@ -22,13 +23,19 @@ from .plugin_upgrade import preflight_plugin_upgrade, run_plugin_stage
 from .upgrade_maintenance import begin_maintenance, finish_maintenance
 from .upgrade_plan import UpgradePlan
 from .upgrade_recovery import UpgradeRecovery, _capture_quiesced_recovery, _private_directory
-from .upgrade_runtime import probe_ltree, validate_upgrade_runtime
+from .upgrade_runtime import MigrationExecutionContext, probe_ltree, validate_upgrade_runtime
 from .upgrade_services import (
     require_quiesced_writers, start_upgrade_writers, stop_upgrade_writers,
 )
 from .upgrade_stage import resolve_base_python
 from .upgrade_process import ManagedProcessError, UpgradeInterrupted, check_cancelled, upgrade_signals
 from .upgrade_diagnostics import CommandFailure
+
+
+# The opt-in plan blocker and this separate executor gate remain in place
+# until Phase A disposable lifecycle and security validation is complete.
+# No CLI, configuration or environment override is provided.
+_MIGRATION_EXECUTION_ENABLED = False
 
 
 # Only fixed, reviewed backend messages may be included in a recovery diagnostic.
@@ -54,6 +61,7 @@ _SAFE_STAGE_ERRORS = frozenset({
     'Cannot verify the configured plugin registry',
     'PostgreSQL ltree prerequisites changed after approval',
     'PostgreSQL ltree not usable after migrations',
+    'Migration environment changed after approval',
     *(
         f'NetBox {label} {reason}'
         for label in ('upgrade script', 'Django system check', 'migration check')
@@ -116,6 +124,15 @@ def _execute_upgrade(
             except Exception:
                 pass  # A display failure must not interrupt maintenance.
 
+    configured = isinstance(cfg, Configuration) and cfg.migration_environment is not None
+    binding = getattr(plan, 'migration_environment_binding', None)
+    if configured or binding is not None:
+        # Even after Phase A validation, core/combined opt-in must remain
+        # independently blocked until the upstream script boundary is reviewed.
+        if not _MIGRATION_EXECUTION_ENABLED or operation != 'plugins':
+            raise UpgradeExecutionError('Migration environment execution is not yet enabled')
+        if not configured or not isinstance(binding, MigrationEnvironmentBinding):
+            raise UpgradeExecutionError('Migration environment changed after approval')
     check_cancelled()
     report('preflight')
     if os.geteuid() != 0:
@@ -123,6 +140,8 @@ def _execute_upgrade(
     with ExclusiveLock(), tempfile.TemporaryDirectory(prefix='netbox-ops-upgrade-') as wheel_root:
         fresh = rebuild_plan()
         validate_execution_approval(plan, approval, fresh_plan=fresh, operation=operation)
+        if configured and fresh.migration_environment_binding != binding:
+            raise UpgradeExecutionError('Migration environment changed after approval')
         live = plan.source.installation
         # All executors use the currently selected interpreter.
         # An explicitly different runtime requires a separately approved workflow.
@@ -133,18 +152,33 @@ def _execute_upgrade(
             validate_netbox_only_pins(plan)
         if inventory_plugins(live) != plan.source.inventory:
             raise UpgradeExecutionError('Plugin inventory changed before dependency preflight')
+        migration = None
+        if configured:
+            # Construct exactly one approved snapshot under the same lock as
+            # plan revalidation, before preparing wheels or entering maintenance.
+            base_python = resolve_base_python(live, isolated=True)
+            migration = MigrationExecutionContext(
+                cfg, live, base_python, plan.source.inventory.enabled, binding,
+            )
         if operation == 'plugins':
             prepared = preflight_plugin_upgrade(
                 plan, approval, wheelhouse=Path(wheel_root) / 'plugins', download=download_stage_wheels,
             )
-        base_python = resolve_base_python(live)
-        validate_upgrade_runtime(cfg, live, base_python, plan.source.inventory.enabled)
+        if migration is None:
+            base_python = resolve_base_python(live)
+            validate_upgrade_runtime(cfg, live, base_python, plan.source.inventory.enabled)
+
+        def revalidate_migration() -> None:
+            if migration is not None:
+                migration.revalidate()
+
         def verify_ltree(index: int, *, after_migration: bool = False) -> None:
             planned = plan.stages[index]
             if tuple(map(int, planned.netbox_version.split('.')[:2])) < (4, 7):
                 return
             review = plan.dependency_reviews[index]
-            evidence = probe_ltree(cfg, live)
+            evidence = (probe_ltree(cfg, live) if migration is None
+                        else migration.ltree_evidence())
             allowed = ('installed',) if after_migration or review.ltree == 'installed' or operation == 'plugins' else ('installed', 'available')
             if evidence.status not in allowed or evidence.identity != review.ltree_identity:
                 raise UpgradeExecutionError(
@@ -161,22 +195,29 @@ def _execute_upgrade(
                   (PinnedStage(live.version, live.commit),))
         combined = (prepare_combined_stages(cfg, plan, approval, stages, wheel_root=Path(wheel_root))
                     if operation != 'plugins' else ())
-        systemd = SystemdServices(cfg)
+        systemd = SystemdServices(cfg, isolated=True) if migration is not None else SystemdServices(cfg)
         recovery = None
         phase = 'stop writers'
         completed = 0
+        check_cancelled()
+        revalidate_migration()
         check_cancelled()
         write_audit(f'NetBox {operation} upgrade maintenance requested')
         begin_maintenance()
         try:
             check_cancelled()
             report('stop')
+            revalidate_migration()
+            check_cancelled()
             stop_upgrade_writers(systemd)
             check_cancelled()
             phase = 'capture recovery'
             report('backup')
+            revalidate_migration()
+            check_cancelled()
             recovery = _capture_quiesced_recovery(cfg, plan, systemd=systemd, pinned_stages=stages)
             write_audit(f'NetBox upgrade recovery={recovery.directory.name}')
+            revalidate_migration()
             check_cancelled()
             expected_health = baseline
             if operation == 'plugins':
@@ -184,7 +225,16 @@ def _execute_upgrade(
                 report('stage', completed)
                 if prepared is None:
                     raise UpgradeExecutionError('Plugin preflight was not completed')
-                loaded = run_plugin_stage(live, plan, prepared, base_python, systemd=systemd)
+                if migration is not None:
+                    require_quiesced_writers(systemd)
+                    verify_ltree(0)
+                    revalidate_migration()
+                    check_cancelled()
+                    loaded = run_plugin_stage(live, plan, prepared, base_python,
+                                              systemd=systemd, migration=migration)
+                    revalidate_migration()
+                else:
+                    loaded = run_plugin_stage(live, plan, prepared, base_python, systemd=systemd)
                 verify_ltree(0, after_migration=True)
                 if {name for name, _ in loaded} != {name for name, _ in baseline.plugins}:
                     raise UpgradeExecutionError('Configured plugin registry changed during installation')
@@ -224,15 +274,19 @@ def _execute_upgrade(
             check_cancelled()
             phase = 'start writers'
             report('start', completed)
+            revalidate_migration()
             try:
                 check_cancelled()
                 start_upgrade_writers(systemd)
                 check_cancelled()
                 phase = 'functional health check'
+                revalidate_migration()
+                check_cancelled()
                 report('health', completed)
                 wait_for_netbox_health(
                     health_url, plan.target_netbox, expected_health, authorization=authorization,
                 )
+                revalidate_migration()
                 check_cancelled()
             except (Exception, KeyboardInterrupt):
                 # Try both writers independently: one failed unit must not

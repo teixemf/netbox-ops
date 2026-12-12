@@ -574,6 +574,7 @@ class UpgradeDashboard:
                                 reason=t('upgrade_local_' + item.reason),
                                 action=t('upgrade_local_action_' + item.action.replace('-', '_'))), 'failure'))
         lines.extend((self._message(warning), 'warning') for warning in dict.fromkeys(plan.warnings))
+        lines.extend((self._message(detail), 'muted') for detail in plan.migration_environment_details)
         lines.append((t('ut_validation'), 'section'))
         reviews = {review.version: review for review in plan.dependency_reviews}
         for stage in plan.stages:
@@ -697,6 +698,8 @@ class UpgradeDashboard:
                 parts = dict(detail.params)
                 message, context = parts['message'], parts['prefix']
                 probe_failed = getattr(message, 'key', None) == 'probe_database_failed'
+                if getattr(message, 'key', None) in ('probe_missing_variable', 'probe_authentication'):
+                    return [(self._message(detail), style)]
                 if probe_failed and not include_source:
                     role = dict(context.params).get('context') if isinstance(context, UpgradeMessage) else None
                     key = ('ut_ltree_migration_probe_short' if getattr(role, 'key', None) == 'probe_migration'

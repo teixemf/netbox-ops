@@ -16,8 +16,11 @@ from unittest.mock import Mock, patch
 
 from netbox_ops.cli import build_parser, dispatch
 from netbox_ops.config import Configuration, DEFAULT_UNITS
+from netbox_ops.migration_environment import MigrationEnvironmentPolicy
 from netbox_ops.i18n import LANGUAGES, Translator
-from netbox_ops.plugin_compatibility import PluginCompatibility, PluginReview
+from netbox_ops.plugin_compatibility import (
+    PluginCompatibility, PluginReview, isolated_metadata_open, review_plugin_upgrade,
+)
 from netbox_ops.plugin_inventory import (
     DeclaredRequirement, InstalledPackage, PinProposal, PluginInventory, PluginInventoryError,
 )
@@ -32,7 +35,7 @@ from netbox_ops.upgrade_plan import build_upgrade_plan
 from netbox_ops.upgrade_tui import netbox_overview
 from netbox_ops.upgrade_ui import (
     UpgradeContext, alternative_release_choices, discover_context, execute_plan, make_plan, official_tags,
-    parse_plugins, summary_lines,
+    parse_plugins, review_plan_paths, summary_lines,
 )
 from tests.helpers.fake_screen import FakeScreen
 
@@ -86,6 +89,37 @@ class SharedInterfaceTests(InterfaceFixture):
         self.assertEqual(official_tags(runner=runner), ('v4.4.10', 'v4.4.2'))
         self.assertIn('ls-remote', runner.call_args.args[0])
 
+    def test_isolated_release_lookup_uses_trusted_git_without_caller_credentials(self):
+        tag = f'{"a" * 40}\trefs/tags/v4.4.2\n'
+        runner = Mock(return_value=SimpleNamespace(returncode=0, stdout=tag))
+        with patch('netbox_ops.migration_environment.trusted_discovery_executable',
+                   return_value='/usr/bin/git') as trusted, patch.dict(os.environ, {
+                       'NETBOX_DB_PASSWORD': 'synthetic-secret', 'GIT_CONFIG_COUNT': '1',
+                       'HTTPS_PROXY': 'https://example.invalid', 'PATH': '/untrusted',
+                   }):
+            self.assertEqual(official_tags(runner=runner, isolated=True), ('v4.4.2',))
+            trusted.assert_called_once_with('git')
+            self.assertEqual(runner.call_args.args[0][0], '/usr/bin/git')
+            env = runner.call_args.kwargs['env']
+            self.assertEqual(env['PATH'], '/usr/sbin:/usr/bin:/sbin:/bin')
+            self.assertEqual(env['GIT_ALLOW_PROTOCOL'], 'https')
+            self.assertFalse({'NETBOX_DB_PASSWORD', 'GIT_CONFIG_COUNT', 'HTTPS_PROXY'} & env.keys())
+
+    def test_opt_in_discovery_routes_inspection_and_release_lookup_to_isolation(self):
+        cfg = replace(self.cfg, migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        with patch('netbox_ops.upgrade_ui.inspect_git_inventory',
+                   return_value=GitInstallationInventory(self.installation, ())) as observed, patch(
+                'netbox_ops.upgrade_ui.inspect_git_installation', return_value=self.installation) as strict, patch(
+                'netbox_ops.upgrade_ui.inventory_plugins', return_value=self.inventory), patch(
+                'netbox_ops.upgrade_ui.probe_server_versions', return_value=('15.2', '7.2')), patch(
+                'netbox_ops.upgrade_ui.official_tags', return_value=('v4.4.2',)) as tags:
+            discover_context(cfg, read_only=True)
+            discover_context(cfg)
+        observed.assert_called_once_with(isolated=True)
+        strict.assert_called_once_with(isolated=True)
+        self.assertEqual([item.kwargs for item in tags.call_args_list], [{'isolated': True}] * 2)
+
     def test_release_lookup_failure_categories_and_safe_command(self):
         private = 'token=https://user:secret@example.invalid/\x1b[2J'
         tag = f'{"a" * 40}\trefs/tags/v4.4.2\n'
@@ -103,7 +137,8 @@ class SharedInterfaceTests(InterfaceFixture):
         for reason, result in cases:
             with self.subTest(reason=reason, result_type=type(result)):
                 runner = Mock(side_effect=result) if isinstance(result, Exception) else Mock(return_value=result)
-                with patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1', 'GIT_DIR': private}):
+                with patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1', 'GIT_DIR': private,
+                                             'NETBOX_DB_PASSWORD': 'synthetic-parent'}):
                     with self.assertRaises(ReleaseCatalogueError) as error:
                         official_tags(runner=runner)
                 self.assertIs(error.exception.reason, reason)
@@ -113,6 +148,7 @@ class SharedInterfaceTests(InterfaceFixture):
                 self.assertEqual(options['timeout'], 60)
                 self.assertEqual(options['cwd'], '/')
                 self.assertFalse(options['check'])
+                self.assertNotIn('NETBOX_DB_PASSWORD', options['env'])
                 self.assertEqual({key: value for key, value in options['env'].items() if key.startswith('GIT_')},
                                  {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
                                   'GIT_TERMINAL_PROMPT': '0'})
@@ -263,6 +299,36 @@ class SharedInterfaceTests(InterfaceFixture):
         with patch('netbox_ops.upgrade_ui.fetch_pypi_json', return_value=project):
             choices = alternative_release_choices(self.context, 'example-plugin')
         self.assertEqual([(c.version, c.status) for c in choices], [('3.0.0', 'blocked'), ('2.0.0', 'ok')])
+
+    def test_opt_in_metadata_routes_alternative_choices_and_full_review(self):
+        cfg = replace(self.cfg, migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        context = replace(self.context, cfg=cfg)
+        project = {'releases': {
+            '2.0.0': [{'packagetype': 'bdist_wheel', 'requires_python': '>=3.12'}],
+        }}
+        with patch('netbox_ops.upgrade_ui.fetch_pypi_json', return_value=project) as fetch:
+            choices = alternative_release_choices(context, 'example-plugin')
+        self.assertEqual([choice.version for choice in choices], ['2.0.0'])
+        fetch.assert_called_once_with('example-plugin', opener=isolated_metadata_open)
+        plan = self.build('plugins', None, {'example-plugin': '2.0.0'})
+        with patch('netbox_ops.upgrade_ui.build_upgrade_plan', return_value=plan) as build:
+            self.assertIs(make_plan(context, 'plugins', None, {'example-plugin': '2.0.0'}), plan)
+        reviewer = build.call_args.kwargs['reviewer']
+        self.assertIs(reviewer.func, review_plugin_upgrade)
+        self.assertIs(reviewer.keywords['fetcher'].keywords['opener'], isolated_metadata_open)
+        self.assertIs(reviewer.keywords['docs_fetcher'].keywords['opener'], isolated_metadata_open)
+
+    def test_opt_in_path_advisories_use_isolated_opener_even_without_binding(self):
+        plan = self.build('plugins', None, {'example-plugin': '2.0.0'})
+        self.assertIsNone(plan.migration_environment_binding)
+        with patch('netbox_ops.upgrade_ui.PluginPathReview') as review:
+            review.return_value.assess.return_value = ()
+            self.assertIs(review_plan_paths(plan, isolated=True), plan)
+            review.assert_called_once_with(plan.source.inventory, opener=isolated_metadata_open)
+            review.reset_mock()
+            self.assertIs(review_plan_paths(plan), plan)
+            review.assert_called_once_with(plan.source.inventory)
 
     def test_wrong_fingerprint_or_unknown_confirmation_never_executes(self):
         plan = replace(self.build(), requires_strong_confirmation=True)
@@ -976,6 +1042,28 @@ class UpgradeTuiTests(InterfaceFixture):
                     self.assertIn('F5', footer())
                     dashboard._draw_picker(*arguments, leaving=True)
                     self.assertEqual(' '.join(footer()), t('ut_picker_returning'))
+
+    def test_ltree_credential_diagnostics_retain_specific_safe_context_in_both_languages(self):
+        from netbox_ops.upgrade_messages import UpgradeMessage, diagnostic_prefix, render_upgrade_message
+        from netbox_ops.upgrade_targets import TargetEvidence
+
+        context = UpgradeMessage('{name} / {context}', 'probe_context', name='netbox',
+                                 context=UpgradeMessage('migration', 'probe_migration'))
+        for language in LANGUAGES:
+            dashboard, menu = self._dashboard(language=language)
+            for message in (
+                    UpgradeMessage('required environment variable missing: {variable}',
+                                   'probe_missing_variable', variable='NETBOX_DB_PASSWORD'),
+                    UpgradeMessage('database authentication failed', 'probe_authentication')):
+                detail = diagnostic_prefix(context, message)
+                item = TargetEvidence('PostgreSQL ltree', detail, 'blocks', 'ltree_diagnostic', '4.7.3')
+                for include_source in (True, False):
+                    with self.subTest(language=language, key=message.key, source=include_source):
+                        lines = dashboard._finding_lines(SimpleNamespace(target='4.7.3'), item,
+                                                         include_source=include_source)
+                        self.assertEqual(lines, [(render_upgrade_message(detail, menu.t), 'failure')])
+                        if message.key == 'probe_missing_variable':
+                            self.assertIn('NETBOX_DB_PASSWORD', lines[0][0])
 
     def test_missing_ltree_summary_uses_one_failure_and_keeps_context(self):
         from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
@@ -2593,3 +2681,58 @@ class UpgradeTuiTests(InterfaceFixture):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+
+class MigrationEnvironmentCLITests(unittest.TestCase):
+    def test_binding_key_failure_reports_safe_diagnostic_and_does_not_claim_success(self):
+        from netbox_ops.migration_environment import MigrationEnvironmentError, MigrationEnvironmentReason
+        from netbox_ops.upgrade_messages import render_upgrade_message
+        from netbox_ops.upgrade_runtime import migration_environment_message
+
+        args = build_parser().parse_args(['upgrade', 'environment', 'init'])
+        cfg = replace(Configuration(DEFAULT_UNITS), migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        failure = MigrationEnvironmentError(MigrationEnvironmentReason.KEY_UNSAFE)
+        for language in LANGUAGES:
+            t = Translator(language)
+            with self.subTest(language=language), patch('netbox_ops.cli.load_config', return_value=cfg), patch(
+                    'netbox_ops.migration_environment.initialize_binding_key', side_effect=failure) as init, patch(
+                    'netbox_ops.services.ExclusiveLock'), patch(
+                    'netbox_ops.config.reload_migration_configuration', return_value=cfg), patch(
+                    'netbox_ops.upgrade_ui.os.geteuid', return_value=0), redirect_stdout(io.StringIO()) as out, \
+                    redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(dispatch(args, t), 1)
+                init.assert_called_once_with()
+                self.assertEqual(out.getvalue(), '')
+                self.assertEqual(error.getvalue().strip(),
+                                 render_upgrade_message(migration_environment_message(failure), t))
+
+    def test_explicit_key_setup_requires_policy_and_root(self):
+        args = build_parser().parse_args(['upgrade', 'environment', 'init'])
+        cfg = Configuration(DEFAULT_UNITS)
+        policy = MigrationEnvironmentPolicy(Path('/etc/netbox/credentials.env'),
+                                            ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json'))
+        configured = replace(cfg, migration_environment=policy)
+        with patch('netbox_ops.cli.load_config', return_value=cfg) as loader, \
+                patch('netbox_ops.migration_environment.initialize_binding_key') as init, \
+                patch('netbox_ops.services.ExclusiveLock'), \
+                patch('netbox_ops.config.reload_migration_configuration') as reload, \
+                patch('netbox_ops.upgrade_ui.os.geteuid', return_value=0) as uid, \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(dispatch(args, Translator('en')), 1)
+            init.assert_not_called()
+            self.assertIn(Translator('en')('upgrade_environment_policy_required'), error.getvalue())
+            loader.return_value = configured
+            uid.return_value = 1001
+            self.assertEqual(dispatch(args, Translator('en')), 1)
+            init.assert_not_called()
+            uid.return_value = 0
+            init.return_value = True
+            self.assertEqual(dispatch(args, Translator('en')), 0)
+            reload.assert_called_once_with(configured)
+            init.assert_called_once_with()
+            init.return_value = False
+            self.assertEqual(dispatch(args, Translator('pt')), 0)
+            self.assertIn(Translator('en')('upgrade_environment_key_created'), out.getvalue())
+            self.assertIn(Translator('pt')('upgrade_environment_key_exists'), out.getvalue())

@@ -5,14 +5,19 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Callable
 
 from .config import Configuration
+from .migration_environment import CREDENTIAL_NAMES, run_isolated_discovery
 from .i18n import Translator
 from .plugin_inventory import (
     PluginInventory, PluginInventoryError, inventory_plugins, normalize_name, resolve_plugin_package,
 )
-from .plugin_compatibility import CompatibilityError, ReleaseChoice, discover_stable_releases, fetch_pypi_json
+from .plugin_compatibility import (
+    CompatibilityError, ReleaseChoice, discover_stable_releases, fetch_pypi_json,
+    fetch_release_declaration, isolated_metadata_open, review_plugin_upgrade,
+)
 from .upgrade_combined import probe_server_versions
 from .upgrade_messages import render_upgrade_evidence, render_upgrade_message
 from .upgrade_diagnostics import (
@@ -38,11 +43,14 @@ _TAG_REF = re.compile(r'[0-9a-f]{40}\trefs/tags/(\S+)')
 _STABLE_TAG = re.compile(r'v([0-9]+)\.([0-9]+)\.([0-9]+)')
 
 
-def official_tags(*, runner: Callable = subprocess.run) -> tuple[str, ...]:
+def official_tags(*, runner: Callable = subprocess.run, isolated: bool = False) -> tuple[str, ...]:
     """Discover stable releases without fetching or modifying the checkout."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith('GIT_') and k not in CREDENTIAL_NAMES}
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                GIT_TERMINAL_PROMPT='0')
+    if isolated:
+        runner = partial(run_isolated_discovery, runner=runner)
     try:
         response = run_checked(
             'git.release_lookup',
@@ -127,11 +135,12 @@ class UpgradeContext:
 
 
 def discover_context(cfg: Configuration, *, releases: bool = True, read_only: bool = False) -> UpgradeContext:
+    options = {'isolated': True} if cfg.migration_environment is not None else {}
     if read_only:
-        observed = inspect_git_inventory()
+        observed = inspect_git_inventory(**options)
         installation, blockers = observed.installation, observed.blockers
     else:
-        installation, blockers = inspect_git_installation(), ()
+        installation, blockers = inspect_git_installation(**options), ()
     reasons = []
     try:
         inventory = inventory_plugins(installation)
@@ -156,7 +165,7 @@ def discover_context(cfg: Configuration, *, releases: bool = True, read_only: bo
     release_failure = None
     if releases:
         try:
-            tags = official_tags()
+            tags = official_tags(**options)
         except ReleaseCatalogueError as exc:
             if not read_only:
                 raise
@@ -181,8 +190,11 @@ def alternative_release_choices(context: UpgradeContext, package: str) -> tuple[
     name = normalize_name(package)
     if name not in dict(context.plugins):
         raise UpgradeExecutionError('Select a reliably mapped installed configured plugin')
+    options = ({'opener': isolated_metadata_open}
+               if context.cfg is not None and context.cfg.migration_environment is not None else {})
     try:
-        listing = discover_stable_releases(name, fetch_pypi_json(name), context.installation.python_version)
+        listing = discover_stable_releases(
+            name, fetch_pypi_json(name, **options), context.installation.python_version)
     except (CompatibilityError, OSError, ValueError):
         raise UpgradeExecutionError('Cannot retrieve alternative plugin releases') from None
     return listing.stable
@@ -231,23 +243,31 @@ def make_plan(context: UpgradeContext, operation: str, target: str | None,
         raise UpgradeExecutionError('Select only reliably mapped installed configured plugins')
     if operation != 'plugins' and not context.tags:
         raise ReleaseCatalogueError(context.release_failure or ReleaseCatalogueReason.EMPTY)
+    options = {}
+    if context.cfg is not None and context.cfg.migration_environment is not None:
+        options['reviewer'] = partial(
+            review_plugin_upgrade,
+            fetcher=partial(fetch_pypi_json, opener=isolated_metadata_open),
+            docs_fetcher=partial(fetch_release_declaration, opener=isolated_metadata_open),
+        )
     plan = build_upgrade_plan(
         context.installation, inventory, target_netbox=target,
         # Plugin-only plans do not use the NetBox release catalogue. Match
         # CLI preview and locked rebuild even when the TUI has discovered tags.
         selected_plugins=selected, available_tags=() if operation == 'plugins' else context.tags,
-        postgres_version=context.postgres, redis_version=context.redis,
+        postgres_version=context.postgres, redis_version=context.redis, **options,
     )
     return review_plan_dependencies(plan, context.cfg)
 
 
-def review_plan_paths(plan: UpgradePlan) -> UpgradePlan:
+def review_plan_paths(plan: UpgradePlan, *, isolated: bool = False) -> UpgradePlan:
     """Attach documentary evidence for display, outside the locked planner."""
     inventory = plan.source.inventory
     current = dict(_configured_packages(inventory))
     selected = tuple((item.package, item.proposed_version if item.selected else item.installed_version)
                      for item in plan.plugins if item.enabled)
-    review = PluginPathReview(inventory)
+    options = {'opener': isolated_metadata_open} if isolated else {}
+    review = PluginPathReview(inventory, **options)
     paths = review.assess(plan.current_netbox, plan.target_netbox, plan.source.installation.python_version,
                           current, selected, target_python=dict(plan.source.python_by_stage).get(plan.target_netbox))
     return replace(plan, plugin_paths=paths) if paths else plan
@@ -304,6 +324,7 @@ def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False, lo
         if details:
             lines.append('  ' + present(review.resolution.detail))
             lines.extend(f'  {name}=={version}' for name, version in review.exact_pins)
+    lines.extend(map(present, plan.migration_environment_details))
     lines.extend(t('upgrade_warning', message=present(warning)) for warning in plan.warnings)
     lines.extend(t('upgrade_blocker', message=present(blocker)) for blocker in plan.blockers)
     if details:
@@ -345,6 +366,27 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
     import sys
     from .upgrade_process import UpgradeInterrupted
     try:
+        if args.action == 'environment':
+            from .config import reload_migration_configuration
+            from .migration_environment import MigrationEnvironmentError, initialize_binding_key
+            from .services import ExclusiveLock
+            from .upgrade_runtime import migration_environment_message
+
+            if cfg.migration_environment is None:
+                print(t('upgrade_environment_policy_required'), file=sys.stderr)
+                return 1
+            if os.geteuid() != 0:
+                print(t('upgrade_msg_migration_key_root_required'), file=sys.stderr)
+                return 1
+            try:
+                with ExclusiveLock():
+                    reload_migration_configuration(cfg)
+                    created = initialize_binding_key()
+            except MigrationEnvironmentError as exc:
+                print(render_upgrade_message(migration_environment_message(exc), t), file=sys.stderr)
+                return 1
+            print(t('upgrade_environment_key_created' if created else 'upgrade_environment_key_exists'))
+            return 0
         if args.action == 'pins':
             from .plugin_pin_ui import run_pin_cli
             return run_pin_cli(args, t)
@@ -384,7 +426,8 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
                   args.netbox_version if args.action == 'stack' else None)
         if args.action != 'plugins' and target is None:
             target = context.targets[0] if context.targets else None
-        plan = review_plan_paths(make_plan(context, args.action, target, selected))
+        options = {'isolated': True} if cfg.migration_environment is not None else {}
+        plan = review_plan_paths(make_plan(context, args.action, target, selected), **options)
         for line in summary_lines(plan, t, details=args.details):
             print(line)
         if not args.execute:

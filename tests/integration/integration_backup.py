@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from netbox_ops.backups import BackupManager, _pg, _sql
+from netbox_ops.backups import BackupError, BackupManager, _pg, _sql
 from netbox_ops.config import Configuration, DEFAULT_UNITS
 
 
@@ -116,6 +116,60 @@ class RealBackupTests(unittest.TestCase):
                  self.database, cfg=self.cfg), 'A',
         )
         self.assertEqual(self.manager.list_backups('db'), [report.path])
+
+    def test_isolated_database_and_combined_backup_ignore_caller_environment(self):
+        # Real PostgreSQL clients/backup on both distributions, not a full
+        # systemd or NetBox upgrade lifecycle test.
+        socket = Path('/var/run/postgresql') / f'.s.PGSQL.{self.cfg.postgres_port}'
+        self.assertTrue(socket.is_socket())
+        query = ("SELECT current_database(), current_user, "
+                 "current_setting('port'), pg_postmaster_start_time()")
+        identity = _sql(query, self.database, cfg=self.cfg)
+        canary = 'migration-ci-secret-' + uuid.uuid4().hex
+        with patch.dict(os.environ, {
+            'PATH': '/nonexistent/ci-path',
+            'PGHOST': '/nonexistent/ci-socket',
+            'PGHOSTADDR': '192.0.2.1',
+            'PGPORT': '1',
+            'PGUSER': 'untrusted_ci_role',
+            'PGPASSWORD': canary,
+            'PGSERVICE': 'untrusted_ci_service',
+            'PGSERVICEFILE': '/nonexistent/ci-service-file',
+            'PGPASSFILE': '/nonexistent/ci-passfile',
+            'PGOPTIONS': '-c search_path=untrusted_ci_schema',
+            'PGCLIENTENCODING': 'invalid_ci_encoding',
+            'NETBOX_DB_PASSWORD': canary,
+            'NETBOX_SECRET_KEY': canary,
+        }):
+            self.assertEqual(_sql(query, self.database, cfg=self.cfg, isolated=True), identity)
+            database = self.manager._backup('db', isolated=True)
+            db_manifest = self.manager.verify('db', database.path, isolated=True)
+            combined = self.manager._backup('combined', isolated=True)
+            combined_manifest = self.manager.verify('combined', combined.path, isolated=True)
+            self.assertEqual(os.environ['PGPASSWORD'], canary)
+            self.assertEqual(os.environ['PATH'], '/nonexistent/ci-path')
+            # A real failing client must not expose caller values or stderr.
+            with self.assertRaises(BackupError) as error:
+                _sql('SELECT 1', 'nbo_missing_' + uuid.uuid4().hex[:12],
+                     cfg=self.cfg, isolated=True)
+            self.assertEqual(str(error.exception), 'Isolated PostgreSQL client failed')
+            self.assertNotIn(canary, str(error.exception))
+        for report, manifest in ((database, db_manifest), (combined, combined_manifest)):
+            self._check_permissions(report.path)
+            self.assertEqual(manifest['database'], self.database)
+            self.assertEqual(manifest['kind'], report.kind)
+            self.assertNotIn(canary, repr(manifest))
+            self.assertNotIn(canary.encode(), Path(str(report.path) + '.json').read_bytes())
+        self._verify_dump_data(database.path)
+        with tarfile.open(combined.path, 'r:gz') as archive:
+            extracted = combined.path.parent.parent / 'isolated-combined.dump'
+            extracted.write_bytes(archive.extractfile('database/netbox.dump').read())
+            self.assertEqual(archive.extractfile('payload/media/uploads/photo.bin').read(), self.photo)
+            self.assertNotIn(canary.encode(), archive.extractfile('manifest.json').read())
+        self._verify_dump_data(extracted)
+        self.assertEqual(_sql(query, self.database, cfg=self.cfg), identity)
+        self.assertEqual(_sql('SELECT marker FROM public.ci_marker WHERE id=1',
+                              self.database, cfg=self.cfg), 'A')
 
     def test_media_backup(self):
         report = self.manager.backup('media')

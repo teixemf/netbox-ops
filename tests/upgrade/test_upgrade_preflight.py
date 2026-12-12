@@ -1,21 +1,27 @@
 """Offline plan dependency review and immutable approval regression tests."""
 import hashlib
 import json
+import pickle
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from netbox_ops.config import Configuration, DEFAULT_UNITS
 from netbox_ops.i18n import Translator
+from netbox_ops.migration_environment import (
+    MigrationEnvironmentError, MigrationEnvironmentPolicy, MigrationEnvironmentReason,
+    MigrationEnvironmentSnapshot,
+)
 from netbox_ops.plugin_compatibility import DependencyPreflight, PluginCompatibility, PluginReview
 from netbox_ops.plugin_inventory import InstalledPackage, PluginInventory
 from netbox_ops.plugin_upgrade import bind_reviewed_dependencies, prepare_plugin_upgrade
 from netbox_ops.upgrade_discovery import GitNetBoxInstallation
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_git import PinnedStage
+from netbox_ops.upgrade_messages import UpgradeMessage
 from netbox_ops.upgrade_plan import UpgradePlanError, build_upgrade_plan
 from netbox_ops.upgrade_preflight import review_plan_dependencies, target_requirements
 from netbox_ops.upgrade_runtime import LtreeEvidence, probe_ltree
@@ -278,6 +284,190 @@ class DependencyReviewTests(unittest.TestCase):
                 plan = self.review(self.build())
                 self.assertFalse(plan.can_execute)
                 self.assertEqual(plan.dependency_reviews[0].ltree, status)
+
+    def opt_in_review(self, plan, snapshot, *, identity='a' * 64, error=None):
+        policy = MigrationEnvironmentPolicy(Path('/etc/netbox/credentials.env'),
+                                            ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json'))
+        cfg = replace(self.cfg, migration_environment=policy)
+        resolve = Mock(return_value=snapshot, side_effect=error)
+        runtime = Mock(return_value=identity)
+        base = Mock(return_value=Path('/usr/bin/python3'))
+        with patch('netbox_ops.upgrade_preflight.reload_migration_configuration', return_value=cfg):
+            result = review_plan_dependencies(
+                plan, cfg, pin=self.pin, core_reader=self.read, resolver=self.resolver,
+                download=self.download, ltree_probe=self.ltree, resolve_environment=resolve,
+                runtime_check=runtime, base_resolver=base,
+            )
+        return result, resolve, runtime
+
+    def plugin_only(self):
+        local = self.root / 'local_requirements.txt'
+        local.write_bytes(b'example-plugin==1.0\n')
+        self.resolver.return_value = DependencyPreflight(
+            'passed', 'resolved', True, (('django', '5.2.1'), ('example-plugin', '2.0')))
+        return self.build(target=None, selected={'example-plugin': '2.0'},
+                          inventory_packages=(*self.installed, InstalledPackage(
+                              'example-plugin', '1.0', ('example_plugin',))),
+                          enabled=('example_plugin',))
+
+    def test_opt_in_core_blocked_before_resolution(self):
+        result, resolve, runtime = self.opt_in_review(self.build(), None)
+        self.assertFalse(result.can_execute)
+        self.assertIn('Core and combined upgrades with external credentials', ' '.join(result.blockers))
+        resolve.assert_not_called()
+        runtime.assert_not_called()
+        self.pin.assert_not_called()
+        self.resolver.assert_not_called()
+
+    def test_opt_in_plugin_review_binds_environment_without_activating_execution(self):
+        plan = self.plugin_only()
+        snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-secret'}, b'a' * 32)
+        result, resolve, runtime = self.opt_in_review(plan, snapshot)
+        self.assertFalse(result.can_execute)
+        self.assertIsNotNone(result.migration_environment_binding)
+        self.assertIn('Migration environment verified', result.migration_environment_details)
+        self.assertIn('Migration environment execution is not yet enabled', result.blockers)
+        self.assertEqual(resolve.call_count, 2)
+        self.assertIs(runtime.call_args.kwargs['snapshot'], snapshot)
+        self.ltree.assert_not_called()  # runtime validation is required even below 4.7.
+        self.resolver.assert_called_once()
+        self.assertTrue(self.resolver.call_args.kwargs['isolated'])
+        self.assertEqual(result.dependency_reviews[0].resolution.status, 'passed')
+        self.assertIn(('example-plugin', '2.0'), result.dependency_reviews[0].exact_pins)
+        repeated, _, _ = self.opt_in_review(plan, snapshot)
+        self.assertEqual(result.fingerprint, repeated.fingerprint)
+        rotated = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-changed'}, b'b' * 32)
+        changed, _, _ = self.opt_in_review(plan, rotated)
+        different_db, _, _ = self.opt_in_review(plan, snapshot, identity='b' * 64)
+        self.assertNotEqual(result.fingerprint, changed.fingerprint)
+        self.assertNotEqual(result.fingerprint, different_db.fingerprint)
+        self.resolver.return_value = replace(self.resolver.return_value,
+            packages=(('django', '5.2.1'), ('example-plugin', '2.0'), ('transitive', '1.0')))
+        changed_dependencies, _, _ = self.opt_in_review(plan, snapshot)
+        self.assertNotEqual(result.fingerprint, changed_dependencies.fingerprint)
+        rendered = '\n'.join(summary_lines(result, Translator('en'), details=True)) + repr(result)
+        self.assertNotIn('synthetic-secret', rendered)
+        self.assertNotIn(snapshot.revision.hex(), rendered)
+        self.assertNotIn(result.migration_environment_binding.fingerprint_input(), rendered)
+        with self.assertRaises(TypeError):
+            pickle.dumps(result)
+
+    def test_opt_in_wheel_fallback_and_retry_are_isolated(self):
+        plan = self.plugin_only()
+        passed = self.resolver.return_value
+        self.resolver.side_effect = [DependencyPreflight('unknown', 'network'), passed]
+        snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-secret'}, b'a' * 32)
+        result, _, _ = self.opt_in_review(plan, snapshot)
+        self.assertFalse(result.can_execute)
+        self.assertEqual(result.dependency_reviews[0].resolution.status, 'passed')
+        self.assertEqual(self.resolver.call_count, 2)
+        self.assertTrue(all(call.kwargs['isolated'] for call in self.resolver.call_args_list))
+        self.download.assert_called_once()
+        self.assertTrue(self.download.call_args.kwargs['isolated'])
+        self.assertEqual(self.download.call_args.args[2], self.resolver.call_args.kwargs['wheelhouse'])
+
+    def test_private_plan_gate_allows_only_verified_plugin_plan(self):
+        plan = self.plugin_only()
+        snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-secret'}, b'a' * 32)
+        with patch('netbox_ops.upgrade_preflight._MIGRATION_PLAN_EXECUTION_ENABLED', True):
+            verified, _, _ = self.opt_in_review(plan, snapshot)
+            self.assertTrue(verified.can_execute)
+            self.assertIsNotNone(verified.migration_environment_binding)
+            core, resolve, runtime = self.opt_in_review(self.build(), snapshot)
+            self.assertFalse(core.can_execute)
+            resolve.assert_not_called()
+            runtime.assert_not_called()
+        blocked, _, _ = self.opt_in_review(plan, snapshot)
+        self.assertFalse(blocked.can_execute)
+        self.assertIn('Migration environment execution is not yet enabled', blocked.blockers)
+
+    def test_opt_in_ltree_requires_matching_database_identity(self):
+        self.live = replace(self.live, version='4.7.3', tag='v4.7.3')
+        plan = self.plugin_only()
+        snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-secret'}, b'a' * 32)
+        self.ltree.return_value = LtreeEvidence('installed', identity='b' * 64)
+        result, _, _ = self.opt_in_review(plan, snapshot)
+        self.assertIn('PostgreSQL ltree prerequisites or database identity unverified', result.blockers)
+        self.assertIs(self.ltree.call_args.kwargs['snapshot'], snapshot)
+        self.assertEqual(self.ltree.call_args.kwargs['base_python'], Path('/usr/bin/python3'))
+        self.assertFalse(result.can_execute)
+        self.ltree.return_value = LtreeEvidence('installed', identity='a' * 64)
+        verified, _, _ = self.opt_in_review(plan, snapshot)
+        self.assertNotIn('PostgreSQL ltree prerequisites or database identity unverified', verified.blockers)
+        self.assertFalse(verified.can_execute)
+        self.assertEqual(verified.dependency_reviews[0].ltree_identity, 'a' * 64)
+        self.assertEqual(verified.dependency_reviews[0].resolution.status, 'passed')
+
+    def test_opt_in_rotation_during_dependency_review_discards_binding(self):
+        plan = self.plugin_only()
+        policy = MigrationEnvironmentPolicy(Path('/etc/netbox/credentials.env'),
+                                            ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json'))
+        cfg = replace(self.cfg, migration_environment=policy)
+        snapshots = [MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-old'}, b'a' * 32),
+                     MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-new'}, b'b' * 32)]
+        with patch('netbox_ops.upgrade_preflight.reload_migration_configuration', return_value=cfg):
+            result = review_plan_dependencies(
+                plan, cfg, resolver=self.resolver, download=self.download,
+                resolve_environment=Mock(side_effect=snapshots), runtime_check=Mock(return_value='a' * 64),
+                base_resolver=Mock(return_value=Path('/usr/bin/python3')),
+            )
+        self.assertFalse(result.can_execute)
+        self.assertIsNone(result.migration_environment_binding)
+        self.assertEqual(result.migration_environment_details, ())
+        self.assertIn('migration environment configuration changed or unavailable', result.blockers)
+
+    def test_opt_in_missing_key_is_specific_blocker(self):
+        result, _, runtime = self.opt_in_review(
+            self.plugin_only(), None,
+            error=MigrationEnvironmentError(MigrationEnvironmentReason.KEY_MISSING))
+        self.assertFalse(result.can_execute)
+        self.assertIsNone(result.migration_environment_binding)
+        self.assertIn('migration environment binding key missing', result.blockers)
+        runtime.assert_not_called()
+        self.resolver.assert_not_called()
+
+    def test_opt_in_unresolved_snapshot_and_resolver_failures_block_without_disclosure(self):
+        plan = self.plugin_only()
+        typed = UpgradeMessage('Migration environment must be explicitly resolved', 'migration_unresolved')
+        for error, expected in (
+                (None, 'Migration environment must be explicitly resolved'),
+                (UpgradeExecutionError(typed), str(typed)),
+                (UpgradeExecutionError('synthetic-secret'), 'Cannot verify migration environment'),
+                (OSError('synthetic-secret'), 'Cannot verify migration environment'),
+                (ValueError('synthetic-secret'), 'Cannot verify migration environment'),
+                (TypeError('synthetic-secret'), 'Cannot verify migration environment')):
+            with self.subTest(error=type(error).__name__):
+                result, resolve, runtime = self.opt_in_review(plan, None, error=error)
+                self.assertFalse(result.can_execute)
+                self.assertIsNone(result.migration_environment_binding)
+                self.assertIn(expected, result.blockers)
+                self.assertNotIn('synthetic-secret', repr(result))
+                resolve.assert_called_once()
+                runtime.assert_not_called()
+        self.resolver.assert_not_called()
+        self.download.assert_not_called()
+
+    def test_opt_in_missing_variable_reports_only_approved_name(self):
+        result, _, runtime = self.opt_in_review(
+            self.plugin_only(), None,
+            error=MigrationEnvironmentError(MigrationEnvironmentReason.REQUIRED_VARIABLE,
+                                            'NETBOX_DB_PASSWORD'))
+        self.assertFalse(result.can_execute)
+        self.assertIsNone(result.migration_environment_binding)
+        self.assertIn('required environment variable missing: NETBOX_DB_PASSWORD', result.blockers)
+        runtime.assert_not_called()
+        self.resolver.assert_not_called()
+
+    def test_ltree_migration_configuration_failure_is_specific_blocker(self):
+        diagnostic = UpgradeMessage('required environment variable missing: {variable}',
+                                    'probe_missing_variable', variable='NETBOX_DB_PASSWORD')
+        self.ltree.return_value = LtreeEvidence(
+            'unknown', (diagnostic,), migration_configuration_failed=True)
+        result = self.review(self.build())
+        self.assertFalse(result.can_execute)
+        self.assertEqual(result.dependency_reviews[0].ltree, 'unknown')
+        self.assertIn('required environment variable missing: NETBOX_DB_PASSWORD', ' '.join(result.blockers))
+        self.assertNotIn('extension prerequisites unverified', ' '.join(result.blockers))
 
     def test_target_requirements_use_private_git_scratch(self):
         git = Mock(side_effect=['', '', 'b' * 40, 'Django==6.1.0'])

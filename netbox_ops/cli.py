@@ -94,6 +94,9 @@ def build_parser() -> argparse.ArgumentParser:
     upgrade = top.add_parser('upgrade', help='Inspect, plan and execute NetBox upgrades.')
     upgrade_commands = upgrade.add_subparsers(dest='action', required=True)
     upgrade_commands.add_parser('inspect', help='Inspect installed plugins and official NetBox releases.')
+    environment = upgrade_commands.add_parser('environment', help='Manage the local migration environment binding key.')
+    environment.add_subparsers(dest='environment_action', required=True).add_parser(
+        'init', help='Explicitly initialize the binding key without replacing an existing key.')
     pins = upgrade_commands.add_parser('pins', help='Review exact local plugin pin corrections.')
     pin_selection = pins.add_mutually_exclusive_group()
     pin_selection.add_argument('--plugin', action='append', help='Select a proposed pin; repeat for more.')

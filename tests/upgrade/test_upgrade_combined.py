@@ -12,10 +12,12 @@ from unittest.mock import Mock, patch
 from netbox_ops.plugin_compatibility import DependencyPreflight, PluginCompatibility, PluginReview
 from netbox_ops.plugin_inventory import InstalledPackage, PluginInventory
 from netbox_ops.upgrade_combined import (
-    _build_ldap_wheel, download_stage_wheels, prepare_combined_stages, recheck_combined_stage, run_combined_stage,
+    _build_ldap_wheel, _stop_ldap_builder, download_stage_wheels, prepare_combined_stages,
+    recheck_combined_stage, run_combined_stage,
     probe_server_versions,
 )
 from netbox_ops.config import Configuration, DEFAULT_UNITS
+from netbox_ops.migration_environment import MigrationEnvironmentPolicy
 from netbox_ops.upgrade_discovery import GitNetBoxInstallation
 from netbox_ops.upgrade_execution import (
     ExecutionApproval, UpgradeExecutionError, validate_execution_approval,
@@ -203,6 +205,73 @@ class CombinedStageTests(unittest.TestCase):
         unit = next(arg.split('=', 1)[1] for arg in runner.call_args.args[0] if arg.startswith('--unit='))
         stop.assert_called_once_with(unit)
 
+    def test_opt_in_wheel_build_checks_executable_and_uses_minimal_environment(self):
+        pins = self.prepare()[1].pins
+        directory = self.root / 'isolated-wheel-download'
+
+        def fetch(command, **kwargs):
+            (directory / 'fixture.whl').touch()
+            return SimpleNamespace(returncode=0)
+
+        runner = Mock(side_effect=fetch)
+        with patch('netbox_ops.upgrade_combined.trusted_discovery_executable',
+                   return_value=str(self.install.python)) as trusted:
+            download_stage_wheels(pins, self.install, directory, runner=runner, isolated=True)
+        trusted.assert_called_once_with(str(self.install.python))
+        self.assertEqual(runner.call_args.args[0][0], str(self.install.python))
+        self.assertEqual(runner.call_args.kwargs['env']['PATH'], '/usr/sbin:/usr/bin:/sbin:/bin')
+        self.assertNotIn('NETBOX_DB_PASSWORD', runner.call_args.kwargs['env'])
+
+    def test_opt_in_ldap_launcher_and_failure_cleanup_are_isolated(self):
+        runner = Mock(return_value=SimpleNamespace(returncode=1))
+        with patch('netbox_ops.upgrade_combined.trusted_discovery_executable',
+                   side_effect=[str(self.install.python), '/usr/bin/systemd-run']), patch(
+                'netbox_ops.upgrade_combined._stop_ldap_builder') as stop:
+            with self.assertRaisesRegex(UpgradeExecutionError, 'Isolated python-ldap wheel build'):
+                _build_ldap_wheel('python-ldap==3.4.8', self.install, self.root,
+                                  runner=runner, isolated=True)
+        command = runner.call_args.args[0]
+        self.assertEqual(command[0], '/usr/bin/systemd-run')
+        self.assertIn('PATH=/usr/bin:/bin', command)
+        self.assertIn(str(self.install.python), command)
+        unit = next(arg.split('=', 1)[1] for arg in command if arg.startswith('--unit='))
+        stop.assert_called_once_with(unit, isolated=True)
+        cleanup = Mock(return_value=SimpleNamespace(returncode=0))
+        with patch('netbox_ops.migration_environment.trusted_discovery_executable',
+                   return_value='/usr/bin/systemctl'):
+            _stop_ldap_builder(unit, cleanup=cleanup, isolated=True)
+        self.assertEqual(cleanup.call_args.args[0], ['/usr/bin/systemctl', 'stop', unit])
+        self.assertEqual(cleanup.call_args.kwargs['env']['PATH'], '/usr/sbin:/usr/bin:/sbin:/bin')
+
+    def test_opt_in_ldap_refuses_untrusted_interpreter_or_launcher(self):
+        runner = Mock()
+        directory = self.root / 'rejected-ldap-build'
+        for responses in ([OSError('synthetic-secret')],
+                          [str(self.install.python), OSError('synthetic-secret')]):
+            with self.subTest(checks=len(responses)), patch(
+                    'netbox_ops.upgrade_combined.trusted_discovery_executable',
+                    side_effect=responses), patch('netbox_ops.upgrade_combined._stop_ldap_builder') as stop:
+                with self.assertRaisesRegex(UpgradeExecutionError,
+                                            'Cannot verify isolated LDAP wheel executables') as error:
+                    _build_ldap_wheel('python-ldap==3.4.8', self.install, directory,
+                                      runner=runner, isolated=True)
+                self.assertNotIn('synthetic-secret', str(error.exception))
+                stop.assert_not_called()
+                runner.assert_not_called()
+                self.assertFalse(directory.exists())
+
+    def test_opt_in_wheel_build_refuses_untrusted_interpreter_before_writes(self):
+        pins = self.prepare()[1].pins
+        directory = self.root / 'rejected-wheel-download'
+        runner = Mock()
+        with patch('netbox_ops.upgrade_combined.trusted_discovery_executable',
+                   side_effect=OSError('synthetic-secret')):
+            with self.assertRaisesRegex(UpgradeExecutionError, 'Cannot verify isolated wheel interpreter') as error:
+                download_stage_wheels(pins, self.install, directory, runner=runner, isolated=True)
+        self.assertNotIn('synthetic-secret', str(error.exception))
+        self.assertFalse(directory.exists())
+        runner.assert_not_called()
+
     def test_psycopg_build_failure_has_safe_prerequisite_hint(self):
         pins = self.prepare()[1].pins
         runner = Mock(return_value=SimpleNamespace(returncode=1))
@@ -345,6 +414,30 @@ class CombinedStageTests(unittest.TestCase):
             run_combined_stage(self.install, self.plan, prepared, Path('/usr/bin/python3.12'),
                                systemd=systemd, stage_runner=stage_runner, inventory_reader=reader)
         stage_runner.assert_not_called()
+
+    def test_opt_in_server_probe_isolates_only_systemd_discovery(self):
+        cfg = replace(Configuration(DEFAULT_UNITS), migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        runtime = SimpleNamespace(python=self.install.python, working_directory=self.root / 'netbox',
+                                  username='netbox', environment={'NETBOX_DB_PASSWORD': 'service-canary'})
+        runner = Mock(return_value=SimpleNamespace(returncode=0, stdout='["15.2", "7.2.1", "6.2.5"]'))
+
+        def discover(config, runner):
+            runner(['systemctl', 'show', config.units['netbox']])
+            return runtime
+
+        with patch('netbox_ops.upgrade_combined.pwd.getpwnam',
+                   return_value=SimpleNamespace(pw_uid=1001, pw_gid=1001, pw_name='netbox')), patch(
+                'netbox_ops.upgrade_combined.os.getgrouplist', return_value=[1001]), patch(
+                'netbox_ops.migration_environment.trusted_discovery_executable',
+                return_value='/usr/bin/systemctl'):
+            self.assertEqual(probe_server_versions(cfg, self.install, runner=runner, discover=discover),
+                             ('15.2', '6.2.5'))
+        systemd, app = runner.call_args_list
+        self.assertEqual(systemd.args[0][0], '/usr/bin/systemctl')
+        self.assertEqual(set(systemd.kwargs['env']), {'PATH', 'HOME', 'LANG'})
+        self.assertEqual(app.kwargs['env'], runtime.environment)
+        self.assertEqual(app.kwargs['user'], 1001)
 
     def test_probe_uses_lowest_redis_version_and_nonroot_user(self):
         runtime = SimpleNamespace(python=self.install.python,

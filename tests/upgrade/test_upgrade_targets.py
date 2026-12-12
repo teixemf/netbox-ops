@@ -6,7 +6,11 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from netbox_ops.plugin_compatibility import DependencyPreflight, assess_compatibility
+from netbox_ops.config import Configuration, DEFAULT_UNITS
+from netbox_ops.migration_environment import MigrationEnvironmentPolicy
+from netbox_ops.plugin_compatibility import (
+    DependencyPreflight, assess_compatibility, fetch_pypi_json, isolated_metadata_open,
+)
 from netbox_ops.plugin_inventory import InstalledPackage, PluginInventory
 from netbox_ops.upgrade_diagnostics import ReleaseCatalogueError, ReleaseCatalogueReason
 from netbox_ops.upgrade_discovery import GitNetBoxInstallation
@@ -853,12 +857,49 @@ class TargetModelTests(unittest.TestCase):
             raise ReleaseCatalogueError(ReleaseCatalogueReason.COMMAND_FAILED)
         with (patch('netbox_ops.upgrade_targets.discover_context', return_value=self.context),
               patch('netbox_ops.upgrade_targets.official_tags', side_effect=releases)):
-            context = discover_target_context(Mock(), progress=notify)
+            context = discover_target_context(Configuration(DEFAULT_UNITS), progress=notify)
         self.assertEqual(context.tags, ())
         self.assertEqual([event[:2] for event in events],
                          [('inventory', 'running'), ('inventory', 'done'),
                           ('releases', 'running'), ('releases', 'failed')])
         self.assertIs(events[-1][2].release_failure, ReleaseCatalogueReason.COMMAND_FAILED)
+
+    def test_opt_in_target_discovery_uses_isolated_remote_lookup(self):
+        cfg = replace(Configuration(DEFAULT_UNITS), migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        with patch('netbox_ops.upgrade_targets.discover_context', return_value=self.context), patch(
+                'netbox_ops.upgrade_targets.official_tags', return_value=('v4.4.2',)) as releases:
+            context = discover_target_context(cfg)
+        releases.assert_called_once_with(isolated=True)
+        self.assertEqual(context.tags, ('v4.4.2',))
+
+    def test_target_refresh_reselects_metadata_transport_on_policy_change(self):
+        legacy = replace(self.context, cfg=Configuration(DEFAULT_UNITS))
+        configured = replace(legacy, cfg=replace(
+            legacy.cfg, migration_environment=MigrationEnvironmentPolicy(
+                Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json'))))
+        original = TargetModel(legacy)
+        self.assertIs(original._fetcher, fetch_pypi_json)
+        self.assertNotIn('opener', original._docs_fetcher.keywords)
+        isolated = original.refreshed(configured)
+        self.assertIs(isolated._fetcher.keywords['opener'], isolated_metadata_open)
+        self.assertIs(isolated._docs_fetcher.keywords['opener'], isolated_metadata_open)
+        self.assertTrue(isolated._docs_fetcher.keywords['preliminary'])
+        self.assertIs(isolated._path_review._open, isolated_metadata_open)
+        restored = isolated.refreshed(legacy)
+        self.assertIs(restored._fetcher, fetch_pypi_json)
+        self.assertNotIn('opener', restored._docs_fetcher.keywords)
+        self.assertIsNot(restored._path_review._open, isolated_metadata_open)
+
+    def test_target_refresh_preserves_explicit_test_transport_injection(self):
+        opener = Mock()
+        model = self.model(path_opener=opener)
+        cfg = replace(Configuration(DEFAULT_UNITS), migration_environment=MigrationEnvironmentPolicy(
+            Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
+        updated = model.refreshed(replace(self.context, cfg=cfg))
+        self.assertIs(updated._fetcher, self.fetcher)
+        self.assertIs(updated._docs_fetcher, self.docs)
+        self.assertIs(updated._path_review._open, opener)
 
     def test_discovery_cancellation_before_remote_lookup(self):
         from concurrent.futures import CancelledError
