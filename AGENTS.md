@@ -6,6 +6,16 @@
 - Keep changes focused, preserve existing work and reuse project patterns. Write documentation and PR text in English. Keep EN and PT-PT application messages aligned and consult the [TUI conventions](docs/TUI_UX.md) for terminal UI changes.
 - Start with the affected files and their direct callers or tests. Read linked documents as needed for the task and inspect relevant sections of long files.
 
+## Engineering principles
+
+- **KISS:** choose the simplest solution that meets the concrete requirement. Prefer mature distribution, operating-system, standard-library and existing project mechanisms over custom substitutes.
+- **YAGNI:** do not add speculative features, layers, abstractions, configurations or validation without a demonstrated need.
+- **DRY:** reuse reliable mechanisms and a single authoritative implementation of each invariant. Do not duplicate platform safeguards or force abstractions across distinct semantics.
+- **Convention over configuration:** prefer documented, supported deployment and package-management conventions; keep test installations representative of actual NetBox installations.
+- Complexity must earn its place. Justify additional controls by a distinct requirement or demonstrated risk, why existing mechanisms are insufficient, observable acceptance evidence and maintenance cost. Review alternatives before adding machinery. Simplicity does not authorize removal of approved safeguards or changes to security, functional, regression or release contracts; material changes require explicit maintainer approval.
+- Test the product, not the operating system. Prefer native package management and signature verification with trusted official sources, SELinux Enforcing where applicable, actual product behavior and proportionate regression checks. Do not substitute mocks for required real validation. Reuse valid exact-revision evidence and avoid redundant runs or validation layers.
+- When a supporting mechanism repeatedly fails without decisive new evidence, or its requirement is doubtful, stop and reassess the approach before another diagnostic attempt. Propose a simpler alternative and residual risk; never use simplification to bypass a gate or self-authorize a reserved action. Keep work orders, documentation and evidence concise, link authoritative sources, and prefer direct routine operations to unnecessary agent handoffs.
+
 ## Autonomy and safety
 
 - Within an approved task, proceed with read-only investigation, scoped edits, proportionate checks, retries of transient CI failures, commits, pushes to short-lived branches and opening PRs without separate approval. Ask the maintainer before expanding scope, changing operational safety contracts, using elevated privileges outside disposable fixtures, or taking destructive actions. Require explicit authorization to merge PRs, change repository protections or permissions, delete permanent branches, manually dispatch CI other than targeted transient-failure retries, or tag or publish releases.
