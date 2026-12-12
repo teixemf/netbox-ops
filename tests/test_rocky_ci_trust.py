@@ -400,6 +400,59 @@ scenario=$1
                     self.assertIn(f"FAIL: QEMU exited during boot readiness (status={exit_status})", result.stderr)
                     self.assertIn("QEMU host error category: unavailable", result.stderr)
 
+    def test_rocky_boot_restores_only_runner_acl_and_requires_effective_access(self):
+        host = (ROOT / "scripts/ci/rocky-vm-host.sh").read_text()
+        access = host[host.index("require_kvm_access()"):host.index("\nboot()")]
+        self.assertIn("  require_kvm_access\n  env -i PATH=/usr/bin:/bin LC_ALL=C qemu-system-x86_64", host)
+        fixture = r"""
+set -Eeuo pipefail
+scenario=$1
+readable=yes writable=yes
+test() {
+  [[ $# == 2 && "$2" == /dev/kvm ]] || return 99
+  case "$1" in
+    -c) [[ "$scenario" != missing ]] ;;
+    -r) [[ "$readable" == yes ]] ;;
+    -w) [[ "$writable" == yes ]] ;;
+    *) return 99 ;;
+  esac
+}
+id() { [[ "$*" == -un ]] && echo runner; }
+sudo() {
+  [[ "$*" == "-n setfacl -m u:runner:rw /dev/kvm" ]] || return 99
+  echo acl
+  [[ "$scenario" != denied ]] || return 1
+  if [[ "$scenario" != ineffective ]]; then readable=yes writable=yes; fi
+}
+fail() { exit 1; }
+"""
+        launches = """
+require_kvm_access
+echo launch
+if [[ "$scenario" != retained ]]; then
+  writable=no
+  if [[ "$scenario" != read_only ]]; then readable=no; fi
+fi
+require_kvm_access
+echo launch
+"""
+        for scenario, acl_writes, allowed_launches in (
+            ("retained", 0, 2),
+            ("restored", 1, 2),
+            ("read_only", 1, 2),
+            ("denied", 1, 1),
+            ("ineffective", 1, 1),
+            ("missing", 0, 0),
+        ):
+            with self.subTest(scenario=scenario):
+                result = subprocess.run(
+                    ["bash", "-c", fixture + access + launches, "rocky-kvm", scenario],
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode == 0, allowed_launches == 2, result.stderr)
+                self.assertEqual(result.stdout.splitlines().count("acl"), acl_writes)
+                self.assertEqual(result.stdout.splitlines().count("launch"), allowed_launches)
+
     def test_prepared_image_requires_sanitation_shutdown_request_and_clean_exit(self):
         host = (ROOT / "scripts/ci/rocky-vm-host.sh").read_text()
         wait = host[host.index("wait_vm_exit()"):host.index("stop_vm()")]

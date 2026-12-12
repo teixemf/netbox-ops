@@ -121,8 +121,6 @@ jobs:
           python3 -m py_compile scripts/ci/{rocky_ci_trust,rocky-native-boundaries,migration-environment-e2e}.py
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils acl
-          test -c /dev/kvm
-          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
       - name: Verify the signed image and run independent Rocky overlays
         env:
           ROCKY_PR_HEAD: ${{ github.event.pull_request.head.sha }}

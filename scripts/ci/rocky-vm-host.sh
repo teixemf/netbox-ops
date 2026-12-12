@@ -18,7 +18,7 @@ trap cleanup EXIT
 trap fail ERR
 trap 'exit 1' INT TERM
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]
-[[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" && -c /dev/kvm && -w /dev/kvm ]]
+[[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" && -c /dev/kvm ]]
 [[ $(uname -m) == x86_64 ]]
 repo=$GITHUB_WORKSPACE
 tmp=$(mktemp -d "$RUNNER_TEMP/rocky-ci.XXXXXXXX")
@@ -134,6 +134,16 @@ wait_for_boot() {
   fail
 }
 
+require_kvm_access() {
+  test -c /dev/kvm || fail
+  # The device can lose its ACL between launches on the hosted runner.
+  if ! test -r /dev/kvm || ! test -w /dev/kvm; then
+    printf 'Restoring the Rocky runner user ACL on /dev/kvm\n'
+    sudo -n setfacl -m "u:$(id -un):rw" /dev/kvm || fail
+  fi
+  test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm || fail
+}
+
 boot() {
   local disk=$1 name=$2 port=$3 host_type host_key
   boot_dir="$tmp/boot-$name"
@@ -155,6 +165,7 @@ boot() {
   cloud-localds "$boot_dir/seed.img" "$boot_dir/user-data" "$boot_dir/meta-data"
   local -a drive_options=(-drive "file=$disk,format=qcow2,if=virtio,discard=unmap"
                           -drive "file=$boot_dir/seed.img,format=raw,if=virtio,readonly=on")
+  require_kvm_access
   env -i PATH=/usr/bin:/bin LC_ALL=C qemu-system-x86_64 \
     -machine q35,accel=kvm -cpu host -smp 2 -m 4096 \
     "${drive_options[@]}" \
