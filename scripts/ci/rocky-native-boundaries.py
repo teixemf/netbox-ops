@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import zipfile
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,6 +22,11 @@ ROOT = Path('/opt/netbox')
 PYTHON = Path('/usr/bin/python3.12')
 PIN = 'python-ldap==3.4.8'
 PREFIX = 'nbo-ci-parent-'
+PROTECTED_FILES = (
+    ROOT / 'netbox/manage.py',
+    Path('/etc/netbox-ops/.ci-native-probe'),
+    Path('/var/lib/netbox-ops/.ci-native-probe'),
+)
 HOSTILE_NAMES = (
     'NETBOX_DB_PASSWORD', 'NETBOX_SECRET_KEY', 'PIP_INDEX_URL',
     'PIP_EXTRA_INDEX_URL', 'PYTHONPATH', 'CC', 'CFLAGS', 'LDFLAGS', 'LD_PRELOAD',
@@ -113,7 +119,8 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         status = Path("/proc/self/status").read_text().splitlines()
         assert "NoNewPrivs:\t1" in status
         assert os.environ["PATH"] == "/usr/bin:/bin"
-        for path in ("/opt/netbox/netbox", "/etc/netbox-ops", "/var/lib/netbox-ops"):
+        for path in PROTECTED_FILES:
+            assert not os.access(Path(path).parent, os.R_OK)
             assert not os.access(path, os.R_OK)
         print("controlled transient backend uid and restrictions passed", flush=True)
     tag = "cp312-cp312-linux_x86_64"
@@ -203,9 +210,31 @@ def no_canaries(data):
     assert PREFIX.encode() not in data
 
 
-def report_failure(reason, status=None):
+def report_failure(status=None):
     detail = f' status={status}' if type(status) is int and -255 <= status <= 255 else ''
-    print(f'FAIL: Rocky native boundary / {PHASE} reason={reason}{detail}', flush=True)
+    print(f'FAIL: Rocky native boundary / {PHASE}{detail}', flush=True)
+
+
+@contextmanager
+def protected_path_probes():
+    # These directories are installed only later. Use readable synthetic files
+    # so the sandbox must deny a real access that succeeds outside the unit.
+    directories = [path.parent for path in PROTECTED_FILES[1:]]
+    with ExitStack() as cleanup:
+        for path in PROTECTED_FILES[1:]:
+            path.parent.mkdir(mode=0o700)
+            cleanup.callback(path.parent.rmdir)
+            with path.open('x') as probe:
+                cleanup.callback(path.unlink)
+                probe.write('Rocky CI protected path probe\n')
+            path.chmod(0o644)
+            path.parent.chmod(0o755)
+        checked(['/usr/sbin/restorecon', '-RF', *map(str, directories)])
+        checked(['/usr/sbin/runuser', '-u', 'netbox', '--', str(PYTHON), '-I', '-c',
+                 'import os, sys; from pathlib import Path; '
+                 'assert all(os.access(Path(p).parent, os.R_OK) and os.access(p, os.R_OK) '
+                 'for p in sys.argv[1:])', *map(str, PROTECTED_FILES)])
+        yield
 
 
 def prepare_source(source, run_managed, isolated):
@@ -214,7 +243,8 @@ def prepare_source(source, run_managed, isolated):
     (source / 'extension.c').write_text(EXTENSION)
     names = ', '.join(f'"{name}"' for name in HOSTILE_NAMES)
     (source / 'compiler.c').write_text(COMPILER.replace('HOSTILE_NAMES', names))
-    (source / 'backend.py').write_text(BACKEND.replace('HOSTILE_NAMES', repr(HOSTILE_NAMES)))
+    backend = BACKEND.replace('HOSTILE_NAMES', repr(HOSTILE_NAMES))
+    (source / 'backend.py').write_text(backend.replace('PROTECTED_FILES', repr(tuple(map(str, PROTECTED_FILES)))))
     (source / 'pyproject.toml').write_text(
         '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n'
     )
@@ -293,6 +323,8 @@ class LauncherObservation:
         ]
         for name, value in UNIT_PROPERTIES.items():
             assert f'--property={name}={value}' in command
+        inaccessible, = (arg.split('=', 2)[2] for arg in command if arg.startswith('--property=InaccessiblePaths='))
+        assert set(inaccessible.split()) == {'-' + str(path.parent) for path in PROTECTED_FILES}
         assert '--property=RuntimeMaxSec=300' in command
         assert '--property=TimeoutStopSec=10' in command
         assert command[-2:] == [PIN, 'https://pypi.org/simple']
@@ -303,13 +335,15 @@ class LauncherObservation:
         if not self.started.wait(10):
             return
         unit, _ = self.launch
-        fields = ['ActiveState', 'MainPID', *UNIT_PROPERTIES]
+        fields = ['ActiveState', 'MainPID', 'InaccessiblePaths', *UNIT_PROPERTIES]
         request = ['/usr/bin/systemctl', 'show', '-p', ','.join(fields), unit]
         while not self.done.is_set():
             try:
                 status = dict(line.split('=', 1) for line in checked(request, timeout=3).decode().splitlines())
                 if (status['ActiveState'] in {'active', 'activating'}
                         and int(status['MainPID']) > 0
+                        and {path.lstrip('-') for path in status['InaccessiblePaths'].split()}
+                        == {str(path.parent) for path in PROTECTED_FILES}
                         and all(status.get(key) == value for key, value in UNIT_PROPERTIES.items())):
                     self.verified = True
                     return
@@ -338,80 +372,6 @@ def journal_lifecycle(unit):
                and record.get('UNIT') == unit and record.get('_PID') == '1' for record in records)
 
 
-def launcher_error_category(stderr):
-    detail = stderr[:4096].lower()
-    _, manager_rejection, reply = detail.partition(b'failed to start transient service unit:')
-    if manager_rejection:
-        reply = reply.split(b'\n', 1)[0].strip()
-        if any(text in reply for text in (b'selinux policy denies access', b'failed to open the selinux avc',
-                                          b'failed to get current context')):
-            return 'manager-selinux'
-        if any(text in reply for text in (b'access denied', b'permission denied', b'authentication required',
-                                          b'operation not permitted', b'accessdenied')):
-            return 'manager-access'
-        missing = re.fullmatch(rb'unit ([a-z0-9_.@-]+) (?:not found|not loaded|does not exist)\.?', reply)
-        if missing:
-            return {
-                b'sysinit.target': 'manager-sysinit-missing',
-                b'basic.target': 'manager-basic-missing',
-                b'system.slice': 'manager-system-slice-missing',
-                b'systemd-journald.socket': 'manager-journal-socket-missing',
-            }.get(missing[1], 'manager-unit-missing')
-        if b'unit is masked' in reply or re.fullmatch(rb'unit [a-z0-9_.@-]+ is masked\.?', reply):
-            return 'manager-unit-masked'
-        if any(text in reply for text in (b'transaction contains conflicting jobs',
-                                          b'transaction order is cyclic', b'is destructive',
-                                          b'already exists', b'only be requested by dependency')):
-            return 'manager-unit-conflict'
-        if any(text in reply for text in (b'bad unit file setting', b'unknown property', b'no such property',
-                                          b'invalid argument', b'invalid setting', b'not loaded properly',
-                                          b'operation not supported', b'cannot set property')):
-            return 'manager-setting'
-        if any(text in reply for text in (b'read-only file system', b'no space left on device',
-                                          b'input/output error', b'cannot allocate memory')):
-            return 'manager-resources'
-        return 'manager-rejected'
-    if b'failed to connect to bus' in detail:
-        return 'manager-bus'
-    if b'calledprocesserror' in detail and b'returned non-zero exit status' in detail:
-        return 'child-subprocess-exit'
-    if b'timeoutexpired' in detail:
-        return 'child-timeout'
-    if b'permission denied' in detail:
-        return 'permission-denied'
-    if b'no such file or directory' in detail:
-        return 'file-missing'
-    return 'unrecognized' if detail else 'empty'
-
-
-def launcher_unit_result(unit):
-    fields = ['MESSAGE_ID', 'UNIT', '_PID', 'EXIT_CODE', 'EXIT_STATUS', 'UNIT_RESULT']
-    if not UNIT.fullmatch(unit):
-        return 'invalid-unit', 'none'
-    try:
-        data = checked(['/usr/bin/journalctl', '-q', '--no-pager', '-b', '-n', '16', '-o', 'json',
-                        '--output-fields=' + ','.join(fields), '_PID=1', f'UNIT={unit}'], timeout=5)
-        if len(data) > 16384:
-            return 'oversize', 'none'
-        records = [json.loads(line) for line in data.splitlines()]
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return 'unavailable', 'none'
-    result = status = 'none'
-    for record in records:
-        if not isinstance(record, dict) or record.get('UNIT') != unit or record.get('_PID') != '1':
-            continue
-        message = record.get('MESSAGE_ID')
-        outcome = record.get('UNIT_RESULT')
-        if message == 'd9b373ed55a64feb8242e02dbe79a49c' and outcome in (
-                'resources', 'protocol', 'timeout', 'exit-code', 'signal', 'core-dump', 'start-limit-hit'):
-            result = outcome
-        code = record.get('EXIT_STATUS')
-        if (message == '98e322203f7a4ed290d09fe03c09fe15' and record.get('EXIT_CODE') == 'exited'
-                and isinstance(code, str) and re.fullmatch(r'[0-9]{1,3}', code) and int(code) <= 255):
-            status = str(int(code))
-    return result, status
-
-
 def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
     global PHASE
     PHASE = 'LDAP launcher and wheel build'
@@ -423,19 +383,10 @@ def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
         if not observation.done.is_set():
             observation.audit(event, arguments)
 
-    def observe_builder(command, **kwargs):
-        result = run_managed(command, **kwargs)
-        if result.returncode and observation.launch:
-            unit_result, exit_status = launcher_unit_result(observation.launch[0])
-            category = launcher_error_category(result.stderr)
-            print(f'LDAP launcher evidence: category={category} unit-result={unit_result} unit-exit={exit_status}',
-                  flush=True)
-        return result
-
     sys.addaudithook(audit)
     try:
         try:
-            wheel = builder(PIN, live, work, isolated=True, runner=observe_builder)
+            wheel = builder(PIN, live, work, isolated=True)
         finally:
             observation.done.set()
             observer.join(12)
@@ -497,9 +448,9 @@ def main():
     from netbox_ops.upgrade_combined import _build_ldap_wheel, _stop_ldap_builder
     from netbox_ops.upgrade_diagnostics import CommandFailure
     from netbox_ops.upgrade_discovery import inspect_git_installation
-    from netbox_ops.upgrade_execution import UpgradeExecutionError
     from netbox_ops.upgrade_process import run_managed
 
+    PHASE = 'strict NetBox discovery'
     live = inspect_git_installation(ROOT, isolated=True)
     assert live is not None and live.python == ROOT / 'venv/bin/python'
     canaries = {name: PREFIX + secrets.token_hex(16) for name in HOSTILE_NAMES}
@@ -513,18 +464,15 @@ def main():
             PHASE = 'managed compiler'
             prepare_source(source, run_managed, isolated_dependency_environment)
             compiler_boundary(work, source, live, run_managed, isolated_dependency_environment)
+            PHASE = 'protected path controls'
             try:
-                ldap_boundary(work, source, live, run_managed, isolated_dependency_environment,
-                              _build_ldap_wheel, _stop_ldap_builder)
+                with protected_path_probes():
+                    ldap_boundary(work, source, live, run_managed, isolated_dependency_environment,
+                                  _build_ldap_wheel, _stop_ldap_builder)
+                    PHASE = 'protected path cleanup'
+                print('PASS: protected paths readable outside the unit and denied inside the controlled unit')
             except CommandFailure as error:
-                report_failure(f'managed-{error.reason}', error.code)
-                return 1
-            except UpgradeExecutionError as error:
-                reason = {
-                    'Cannot verify isolated LDAP wheel executables': 'executable-trust',
-                    'Cannot verify cleanup of temporary LDAP wheel builder': 'unit-cleanup',
-                }.get(str(error), 'product-validation')
-                report_failure(reason)
+                report_failure(error.code)
                 return 1
     return 0
 
@@ -532,18 +480,9 @@ def main():
 if __name__ == '__main__':
     try:
         raise SystemExit(main())
-    except AssertionError:
-        report_failure('assertion')
-        raise SystemExit(1) from None
     except subprocess.CalledProcessError as error:
-        report_failure('command-exit', error.returncode)
-        raise SystemExit(1) from None
-    except subprocess.TimeoutExpired:
-        report_failure('command-timeout')
-        raise SystemExit(1) from None
-    except OSError:
-        report_failure('os-error')
+        report_failure(error.returncode)
         raise SystemExit(1) from None
     except Exception:
-        report_failure('unexpected')
+        report_failure()
         raise SystemExit(1) from None

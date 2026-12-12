@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import re
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -540,3 +541,51 @@ export case
             self.assertIn(f"      - '{path}'", workflow)
             self.assertIn("netbox", test_scope.file_scope(path))
         self.assertEqual(test_scope.file_scope("scripts/ci/unknown.py"), test_scope.ALL)
+
+    def test_native_check_runs_once_on_the_verified_external_overlay(self):
+        guest = (ROOT / "scripts/ci/rocky-vm-guest.sh").read_text()
+        command = '/opt/netbox-ops/scripts/ci/rocky-native-boundaries.py'
+        self.assertEqual(guest.count(command), 1)
+        early = guest.index('if [[ "$mode" == external ]]; then\n  stage=native-boundaries')
+        self.assertLess(guest.index("PASS: clean independent overlay"), early)
+        self.assertLess(early, guest.index(command))
+        self.assertLess(guest.index(command), guest.index("stage=postgresql-socket-and-label"))
+        self.assertLess(guest.index("stage=product-install"), guest.index("stage=real-migration-lifecycle"))
+
+    def test_native_path_probes_create_readable_files_and_leave_no_fixture_state(self):
+        script = ROOT / "scripts/ci/rocky-native-boundaries.py"
+        probes = runpy.run_path(str(script))["protected_path_probes"]
+        namespace = probes.__wrapped__.__globals__
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "manage.py"
+            source.write_text("source fixture")
+            paths = (source, root / "state/probe", root / "config/probe")
+
+            def check_access(command):
+                if command[0] == "/usr/sbin/restorecon":
+                    self.assertEqual(command[1:], ["-RF", str(paths[1].parent), str(paths[2].parent)])
+                    return
+                self.assertEqual(command[:4], ["/usr/sbin/runuser", "-u", "netbox", "--"])
+                self.assertEqual(command[-3:], list(map(str, paths)))
+                for path in paths[1:]:
+                    self.assertEqual(path.parent.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+                    self.assertTrue(path.read_text())
+
+            with patch.dict(namespace, PROTECTED_FILES=paths, checked=check_access):
+                with probes():
+                    self.assertTrue(all(path.is_file() for path in paths))
+                self.assertFalse(any(path.parent.exists() for path in paths[1:]))
+                with self.assertRaisesRegex(RuntimeError, "failed native check"):
+                    with probes():
+                        raise RuntimeError("failed native check")
+                self.assertFalse(any(path.parent.exists() for path in paths[1:]))
+                paths[2].parent.mkdir()
+                paths[2].write_text("existing state")
+                with self.assertRaises(FileExistsError):
+                    with probes():
+                        self.fail("Existing paths must prevent the native check")
+                self.assertFalse(paths[1].parent.exists())
+                self.assertEqual(paths[2].read_text(), "existing state")
+                self.assertEqual(source.read_text(), "source fixture")

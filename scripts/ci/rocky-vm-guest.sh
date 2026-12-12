@@ -7,7 +7,11 @@ umask 077
 stage=guard
 mode=${1:-}
 input_digest=${2:-}
-fail() { printf 'FAIL: Rocky guest / %s\n' "$stage" >&3; exit 1; }
+fail() {
+  local status=${1:-}
+  printf 'FAIL: Rocky guest / %s%s\n' "$stage" "${status:+ status=$status}" >&3
+  exit 1
+}
 exec 3>&1
 trap fail ERR
 [[ "$#" == 2 && "$input_digest" =~ ^[0-9a-f]{64}$ && $EUID == 0 ]]
@@ -201,6 +205,13 @@ rm -f /home/rocky/product.tar.gz /home/rocky/rocky-vm-guest.sh
 [[ ! -e /opt/netbox-ops/.git && ! -e /opt/netbox-ops/venv ]]
 echo 'PASS: clean independent overlay, verified root-owned checkout archive' >&3
 
+if [[ "$mode" == external ]]; then
+  stage=native-boundaries
+  # Apply the same stock labels to the prepared interpreter before early use.
+  restorecon -RF "$netbox" || fail "$?"
+  timeout --kill-after=10s 900 "$python" -I -B /opt/netbox-ops/scripts/ci/rocky-native-boundaries.py >&3 || fail "$?"
+fi
+
 stage=postgresql-socket-and-label
 /usr/bin/postgresql-setup --initdb
 pgdata=/var/lib/pgsql/data
@@ -308,22 +319,26 @@ for unit in netbox netbox-rq; do
 done
 restorecon -RF /opt/netbox /etc/systemd/system
 systemctl daemon-reload
-stage=source-schema-and-plugin
-(
-  umask 022
-  cd "$netbox"
-  timeout --kill-after=10s 300 "$netbox/venv/bin/python" netbox/manage.py migrate --noinput
-  timeout --kill-after=10s 180 "$netbox/venv/bin/python" netbox/manage.py collectstatic --no-input
-)
+stage=source-migrate
+(umask 022 && cd "$netbox" &&
+  timeout --kill-after=10s 300 "$netbox/venv/bin/python" netbox/manage.py migrate --noinput) || fail "$?"
+echo 'PASS: source schema migration' >&3
+stage=source-collectstatic
+(umask 022 && cd "$netbox" &&
+  timeout --kill-after=10s 180 "$netbox/venv/bin/python" netbox/manage.py collectstatic --no-input) || fail "$?"
+echo 'PASS: source static files' >&3
+stage=source-plugin-version
 "$netbox/venv/bin/python" -I -c '
 from importlib.metadata import version
 assert version("netbox-inventory") == "2.7.0"
-'
-systemctl start netbox.service netbox-rq.service
+' || fail "$?"
+echo 'PASS: source plugin version' >&3
+stage=source-service-startup
+systemctl start netbox.service netbox-rq.service || fail "$?"
 for unit in netbox netbox-rq; do
-  username=$(systemctl show -p User --value "$unit.service")
-  pid=$(systemctl show -p MainPID --value "$unit.service")
-  [[ "$username" == netbox && "$pid" =~ ^[1-9][0-9]*$ && $(ps -p "$pid" -o user=) == netbox ]]
+  username=$(systemctl show -p User --value "$unit.service") || fail "$?"
+  pid=$(systemctl show -p MainPID --value "$unit.service") || fail "$?"
+  [[ "$username" == netbox && "$pid" =~ ^[1-9][0-9]*$ && $(ps -p "$pid" -o user=) == netbox ]] || fail "$?"
   printf 'PASS: live %s.service running as %s\n' "$unit" "$username" >&3
 done
 stage=product-install
@@ -347,10 +362,6 @@ stage=real-migration-lifecycle
   timeout --kill-after=10s 1200 "$python" -I -B \
     /opt/netbox-ops/scripts/ci/migration-environment-e2e.py "$mode" --rocky
 ) >&3
-if [[ "$mode" == external ]]; then
-  stage=native-boundaries
-  timeout --kill-after=10s 900 "$python" -I -B /opt/netbox-ops/scripts/ci/rocky-native-boundaries.py >&3
-fi
 stage=final-enforcement
 [[ $(getenforce) == Enforcing ]]
 getsebool httpd_can_network_connect | grep -qx 'httpd_can_network_connect --> off'
