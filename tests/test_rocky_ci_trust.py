@@ -309,14 +309,41 @@ class SignedFixtureTests(unittest.TestCase):
 
 
 class RoutingTests(unittest.TestCase):
+    def test_qemu_boot_error_emits_only_a_bounded_host_category(self):
+        host = (ROOT / "scripts/ci/rocky-vm-host.sh").read_text()
+        classify = host[host.index("qemu_boot_error()"):host.index("\nrequire_boot_process()")]
+        prefix = "qemu-system-x86_64: "
+        for error, category in (
+            (prefix + "Could not set up host forwarding rule 'private'", "host-forward"),
+            (prefix + "Failed to get shared write lock on '/private/data'", "disk-lock"),
+            (prefix + "Could not open '/private/data': Permission denied", "disk-permission"),
+            (prefix + "Could not open backing file '/private/data'", "disk-open"),
+            (prefix + "Could not open /dev/kvm: No such file or directory", "kvm-setup"),
+            (prefix + "write failed: No space left on device", "storage-full"),
+            ("KVM internal error. Suberror: 1", "kvm-runtime"),
+            ("guest console: " + prefix + "Could not open '/private/data'", "unrecognized"),
+            ("x" * 8192 + "\n" + prefix + "Could not open '/private/data'", "unrecognized"),
+            ("", "no-output"),
+        ):
+            with self.subTest(category=category), tempfile.TemporaryDirectory() as work:
+                log = Path(work) / "qemu.log"
+                log.write_text(error)
+                result = subprocess.run(
+                    ["bash", "-o", "pipefail", "-c", classify + '\nqemu_boot_error "$1"', "qemu-test", log],
+                    capture_output=True, text=True, timeout=5, check=True,
+                )
+                self.assertEqual(result.stdout, category + "\n")
+                self.assertEqual(result.stderr, "")
+
     def test_rocky_boot_fails_on_any_qemu_exit_and_keeps_bounded_readiness(self):
         host = (ROOT / "scripts/ci/rocky-vm-host.sh").read_text()
         self.assertNotIn("-no-reboot", host)
         self.assertIn("StrictHostKeyChecking=yes", host)
-        readiness = host[host.index("require_boot_process()"):host.index("\nboot()")]
+        readiness = host[host.index("qemu_boot_error()"):host.index("\nboot()")]
         fixture = r"""
 set -Eeuo pipefail
 vm_pid=42
+boot_dir=/nonexistent-rocky-test-directory
 ssh_command=(ssh)
 checks=0
 kill() {
@@ -362,6 +389,7 @@ scenario=$1
                 else:
                     self.assertEqual(result.stdout.splitlines().count("reaped"), 1)
                     self.assertIn(f"FAIL: QEMU exited during boot readiness (status={exit_status})", result.stderr)
+                    self.assertIn("QEMU host error category: unavailable", result.stderr)
 
     def test_prepared_image_requires_sanitation_shutdown_request_and_clean_exit(self):
         host = (ROOT / "scripts/ci/rocky-vm-host.sh").read_text()

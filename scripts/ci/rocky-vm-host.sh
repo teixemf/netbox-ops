@@ -51,12 +51,46 @@ assert not data.get("corrupt") and info["virtual-size"] <= 12 * 1024**3
 '
 image_hash=$(sha256sum "$image" | cut -d' ' -f1)
 
+qemu_boot_error() {
+  # This is QEMU's private host stderr, with guest serial output disabled.
+  # Emit a fixed category only, even when stderr contains paths or arguments.
+  head -c 8192 -- "$1" | LC_ALL=C awk '
+    found || /^qemu-system-x86_64: warning:/ { next }
+    /^KVM internal error[.:]/ { print "kvm-runtime"; found=1; next }
+    /^qemu-system-x86_64: / {
+      line = tolower($0)
+      if (line ~ /could not set up host forwarding rule|failed to bind.*address already in use/)
+        category = "host-forward"
+      else if (line ~ /failed to get .*lock|failed to lock byte|another process using the image/)
+        category = "disk-lock"
+      else if (line ~ /no space left on device|disk quota exceeded/)
+        category = "storage-full"
+      else if (line ~ /failed to initialize kvm|could not (access|open).*kvm|kvm acceleration not available|failed to create kvm/)
+        category = "kvm-setup"
+      else if (line ~ /could not allocate|cannot allocate memory|failed to allocate/)
+        category = "memory-allocation"
+      else if (line ~ /could not open.*permission denied|block node is read-only|failed to open.*permission denied/)
+        category = "disk-permission"
+      else if (line ~ /could not open|failed to open|backing file|not in qcow2 format/)
+        category = "disk-open"
+      else if (line ~ /input\/output error|i\/o error/)
+        category = "host-io"
+      else if (line ~ /terminating on signal/)
+        category = "host-signal"
+      if (category != "") { print category; found=1 }
+    }
+    END { if (!found) print NR ? "unrecognized" : "no-output" }
+  '
+}
+
 require_boot_process() {
-  local status=0
+  local status=0 cause
   if ! kill -0 "$vm_pid" 2>/dev/null; then
     wait "$vm_pid" || status=$?
     vm_pid=
     printf 'FAIL: QEMU exited during boot readiness (status=%s)\n' "$status" >&2
+    cause=$(qemu_boot_error "$boot_dir/qemu.log" 2>/dev/null) || cause=unavailable
+    printf 'QEMU host error category: %s\n' "$cause" >&2
     fail
   fi
 }
