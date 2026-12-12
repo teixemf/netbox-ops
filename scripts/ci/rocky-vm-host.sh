@@ -34,7 +34,8 @@ if [[ "$head" != "$expected_head" ]]; then
 fi
 [[ $(git -C "$repo" rev-parse "$expected_head^{tree}") == "$tree" ]]
 [[ -z $(git -C "$repo" status --porcelain --untracked-files=no) ]]
-git -C "$repo" archive --format=tar "$tree" | gzip -n > product.tar.gz
+# Root tar preserves archived modes. Keep the checkout free of group/other writes.
+git -C "$repo" -c tar.umask=0022 archive --format=tar "$tree" | gzip -n > product.tar.gz
 archive_hash=$(sha256sum product.tar.gz | cut -d' ' -f1)
 printf 'PASS: PR head %s, checkout %s, tree %s, source archive SHA-256 %s\n' \
   "$expected_head" "$head" "$tree" "$archive_hash"
