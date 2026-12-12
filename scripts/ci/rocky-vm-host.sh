@@ -101,12 +101,11 @@ guest() {
   timeout --kill-after=10s 33m "${ssh_command[@]}" "$@"
 }
 
-stop_vm() {
+wait_vm_exit() {
   local attempt
-  guest 'sudo systemctl poweroff --no-block' >/dev/null 2>&1 || true
   for ((attempt=0; attempt<90; attempt++)); do
     if ! kill -0 "$vm_pid" 2>/dev/null; then
-      wait "$vm_pid"
+      wait "$vm_pid" || fail
       vm_pid=
       rm -rf -- "$boot_dir"
       return
@@ -116,6 +115,11 @@ stop_vm() {
   fail
 }
 
+stop_vm() {
+  guest 'sudo systemctl poweroff --no-block' >/dev/null 2>&1 || true
+  wait_vm_exit
+}
+
 stage=prepare
 qemu-img create -q -f qcow2 -F qcow2 -b "$image" prepare.qcow2
 qemu-img resize -q prepare.qcow2 12G
@@ -123,8 +127,14 @@ boot "$tmp/prepare.qcow2" prepare 2231
 guest 'umask 077; cat > rocky-vm-guest.sh' < "$repo/scripts/ci/rocky-vm-guest.sh"
 guest 'umask 077; cat > rocky-release-key.asc' < "$tmp/trust/release-key.asc"
 key_hash=$(sha256sum "$tmp/trust/release-key.asc" | cut -d' ' -f1)
-guest "sudo /usr/bin/bash /home/rocky/rocky-vm-guest.sh prepare $key_hash"
-stop_vm
+# Sanitation removes the SSH keys. Schedule poweroff in this connection
+# and give SSH time to return the scheduling status before shutdown.
+guest "sudo /usr/bin/bash /home/rocky/rocky-vm-guest.sh prepare $key_hash &&
+  sudo systemd-run --quiet --on-active=2s --timer-property=AccuracySec=100ms \
+    /usr/bin/systemctl poweroff --no-block"
+echo 'PASS: prepared guest scheduled graceful poweroff'
+wait_vm_exit
+echo 'PASS: prepared VM exited normally'
 qemu-img convert -q -c -O qcow2 prepare.qcow2 prepared.qcow2
 qemu-img check -q -f qcow2 prepared.qcow2
 rm -- prepare.qcow2

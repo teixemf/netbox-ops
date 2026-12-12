@@ -309,6 +309,52 @@ class SignedFixtureTests(unittest.TestCase):
 
 
 class RoutingTests(unittest.TestCase):
+    def test_prepared_image_requires_sanitation_shutdown_request_and_clean_exit(self):
+        host = (ROOT / "scripts/ci/rocky-vm-host.sh").read_text()
+        wait = host[host.index("wait_vm_exit()"):host.index("stop_vm()")]
+        prepare = host[host.index("# Sanitation removes"):host.index("qemu-img check -q -f qcow2 prepared.qcow2")]
+        fixture = r"""
+set -Eeuo pipefail
+key_hash=fixture vm_pid=42 boot_dir=fixture
+fail() { exit 1; }
+sudo() {
+  case "$1" in
+    /usr/bin/bash) echo sanitation; [[ "$1:$2:$3:$4" == /usr/bin/bash:/home/rocky/rocky-vm-guest.sh:prepare:fixture && "$case" != sanitation ]] ;;
+    systemd-run)
+      echo schedule
+      [[ "$*" == "systemd-run --quiet --on-active=2s --timer-property=AccuracySec=100ms /usr/bin/systemctl poweroff --no-block" && "$case" != schedule ]]
+      ;;
+    *) return 1 ;;
+  esac
+}
+guest() { echo ssh; bash -c "$1" && [[ "$case" != disconnect ]]; }
+kill() { [[ "$case" == timeout ]]; }
+sleep() { :; }
+wait() { echo wait; [[ "$case" != abnormal-exit ]]; }
+rm() { :; }
+qemu-img() { echo convert; }
+export -f sudo
+case=$1
+export case
+"""
+        for case, expected in {
+            "success": ["ssh", "sanitation", "schedule", "wait", "convert"],
+            "sanitation": ["ssh", "sanitation"],
+            "schedule": ["ssh", "sanitation", "schedule"],
+            "disconnect": ["ssh", "sanitation", "schedule"],
+            "timeout": ["ssh", "sanitation", "schedule"],
+            "abnormal-exit": ["ssh", "sanitation", "schedule", "wait"],
+        }.items():
+            with self.subTest(case=case):
+                result = subprocess.run(
+                    ["bash", "-c", fixture + wait + prepare, "rocky-preparation", case],
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode == 0, case == "success", result.stderr)
+                self.assertEqual(
+                    [line for line in result.stdout.splitlines() if not line.startswith("PASS:")], expected
+                )
+
     def test_guest_requires_signed_native_dnf_before_identity_checks(self):
         guest = (ROOT / "scripts/ci/rocky-vm-guest.sh").read_text()
         self.assertIn("for repo in BaseOS AppStream CRB", guest)
