@@ -203,6 +203,11 @@ def no_canaries(data):
     assert PREFIX.encode() not in data
 
 
+def report_failure(reason, status=None):
+    detail = f' status={status}' if type(status) is int and -255 <= status <= 255 else ''
+    print(f'FAIL: Rocky native boundary / {PHASE} reason={reason}{detail}', flush=True)
+
+
 def prepare_source(source, run_managed, isolated):
     source.mkdir(mode=0o755)
     source.chmod(0o755)
@@ -256,7 +261,8 @@ def compiler_boundary(work, source, live, run_managed, isolated):
     python = str(venv / 'bin/python')
     checked([python, '-I', '-m', 'pip', '--isolated', 'install', '--no-index', '--no-deps', str(wheel)])
     checked([python, '-I', '-c', 'import _rocky_ci_probe; assert _rocky_ci_probe.compiled() == 47'])
-    print('PASS: real GCC extension built by pip and imported; controlled backend, compiler boundary and artifact clean')
+    print('PASS: real GCC extension built by pip and imported; controlled backend, compiler boundary and artifact clean',
+          flush=True)
 
 
 class LauncherObservation:
@@ -333,6 +339,8 @@ def journal_lifecycle(unit):
 
 
 def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
+    global PHASE
+    PHASE = 'LDAP launcher and wheel build'
     observation = LauncherObservation(isolated)
     observer = threading.Thread(target=observation.observe, daemon=True)
     observer.start()
@@ -348,10 +356,14 @@ def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
         finally:
             observation.done.set()
             observer.join(12)
+        PHASE = 'LDAP live unit observation'
         assert observation.launch and observation.verified
         unit, launch = observation.launch
+        PHASE = 'LDAP unit collection'
         collected(unit)
+        PHASE = 'LDAP journal lifecycle'
         journal_lifecycle(unit)
+        PHASE = 'LDAP wheel structure and link verification'
         binary = wheel_binary(wheel, '_ldap')
         elf = work / 'ldap-built.so'
         elf.write_bytes(binary)
@@ -359,7 +371,8 @@ def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
         assert re.search(rb'\[libldap[^]]*\.so[^]]*\]', link) and b'libsasl2.so' in link
         with wheel.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-        print(f'PASS: actual isolated python-ldap 3.4.8 wheel SHA-256 {digest}')
+        print(f'PASS: actual isolated python-ldap 3.4.8 wheel SHA-256 {digest}', flush=True)
+        PHASE = 'LDAP controlled transient compiler'
         probe = 'netbox-ops-ci-native-' + secrets.token_hex(8) + '.service'
         command = [f'--unit={probe}' if item == f'--unit={unit}' else item for item in launch]
         try:
@@ -376,6 +389,7 @@ def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
         if observation.launch:
             stop(observation.launch[0], isolated=True)
 
+    PHASE = 'LDAP independent wheel installation and import'
     venv = work / 'ldap-venv'
     checked([str(PYTHON), '-I', '-m', 'venv', str(venv)])
     python = str(venv / 'bin/python')
@@ -398,7 +412,9 @@ def main():
     sys.path.insert(0, str(PRODUCT))
     from netbox_ops.migration_environment import isolated_dependency_environment
     from netbox_ops.upgrade_combined import _build_ldap_wheel, _stop_ldap_builder
+    from netbox_ops.upgrade_diagnostics import CommandFailure
     from netbox_ops.upgrade_discovery import inspect_git_installation
+    from netbox_ops.upgrade_execution import UpgradeExecutionError
     from netbox_ops.upgrade_process import run_managed
 
     live = inspect_git_installation(ROOT, isolated=True)
@@ -414,15 +430,37 @@ def main():
             PHASE = 'managed compiler'
             prepare_source(source, run_managed, isolated_dependency_environment)
             compiler_boundary(work, source, live, run_managed, isolated_dependency_environment)
-            PHASE = 'real isolated LDAP unit and controlled transient compiler'
-            ldap_boundary(work, source, live, run_managed, isolated_dependency_environment,
-                          _build_ldap_wheel, _stop_ldap_builder)
+            try:
+                ldap_boundary(work, source, live, run_managed, isolated_dependency_environment,
+                              _build_ldap_wheel, _stop_ldap_builder)
+            except CommandFailure as error:
+                report_failure(f'managed-{error.reason}', error.code)
+                return 1
+            except UpgradeExecutionError as error:
+                reason = {
+                    'Cannot verify isolated LDAP wheel executables': 'executable-trust',
+                    'Cannot verify cleanup of temporary LDAP wheel builder': 'unit-cleanup',
+                }.get(str(error), 'product-validation')
+                report_failure(reason)
+                return 1
     return 0
 
 
 if __name__ == '__main__':
     try:
         raise SystemExit(main())
+    except AssertionError:
+        report_failure('assertion')
+        raise SystemExit(1) from None
+    except subprocess.CalledProcessError as error:
+        report_failure('command-exit', error.returncode)
+        raise SystemExit(1) from None
+    except subprocess.TimeoutExpired:
+        report_failure('command-timeout')
+        raise SystemExit(1) from None
+    except OSError:
+        report_failure('os-error')
+        raise SystemExit(1) from None
     except Exception:
-        print(f'FAIL: Rocky native boundary / {PHASE}', file=sys.stderr)
+        report_failure('unexpected')
         raise SystemExit(1) from None
