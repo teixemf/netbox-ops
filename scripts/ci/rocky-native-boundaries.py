@@ -338,6 +338,56 @@ def journal_lifecycle(unit):
                and record.get('UNIT') == unit and record.get('_PID') == '1' for record in records)
 
 
+def launcher_error_category(stderr):
+    detail = stderr[:4096].lower()
+    if b'failed to start transient service unit:' in detail:
+        if any(text in detail for text in (b'access denied', b'permission denied', b'authentication required')):
+            return 'manager-access'
+        if any(text in detail for text in (b'bad unit file setting', b'unknown property',
+                                           b'invalid argument', b'invalid setting')):
+            return 'manager-setting'
+        return 'manager-rejected'
+    if b'failed to connect to bus' in detail:
+        return 'manager-bus'
+    if b'calledprocesserror' in detail and b'returned non-zero exit status' in detail:
+        return 'child-subprocess-exit'
+    if b'timeoutexpired' in detail:
+        return 'child-timeout'
+    if b'permission denied' in detail:
+        return 'permission-denied'
+    if b'no such file or directory' in detail:
+        return 'file-missing'
+    return 'unrecognized' if detail else 'empty'
+
+
+def launcher_unit_result(unit):
+    fields = ['MESSAGE_ID', 'UNIT', '_PID', 'EXIT_CODE', 'EXIT_STATUS', 'UNIT_RESULT']
+    if not UNIT.fullmatch(unit):
+        return 'invalid-unit', 'none'
+    try:
+        data = checked(['/usr/bin/journalctl', '-q', '--no-pager', '-b', '-n', '16', '-o', 'json',
+                        '--output-fields=' + ','.join(fields), '_PID=1', f'UNIT={unit}'], timeout=5)
+        if len(data) > 16384:
+            return 'oversize', 'none'
+        records = [json.loads(line) for line in data.splitlines()]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 'unavailable', 'none'
+    result = status = 'none'
+    for record in records:
+        if not isinstance(record, dict) or record.get('UNIT') != unit or record.get('_PID') != '1':
+            continue
+        message = record.get('MESSAGE_ID')
+        outcome = record.get('UNIT_RESULT')
+        if message == 'd9b373ed55a64feb8242e02dbe79a49c' and outcome in (
+                'resources', 'protocol', 'timeout', 'exit-code', 'signal', 'core-dump', 'start-limit-hit'):
+            result = outcome
+        code = record.get('EXIT_STATUS')
+        if (message == '98e322203f7a4ed290d09fe03c09fe15' and record.get('EXIT_CODE') == 'exited'
+                and isinstance(code, str) and re.fullmatch(r'[0-9]{1,3}', code) and int(code) <= 255):
+            status = str(int(code))
+    return result, status
+
+
 def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
     global PHASE
     PHASE = 'LDAP launcher and wheel build'
@@ -349,10 +399,19 @@ def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
         if not observation.done.is_set():
             observation.audit(event, arguments)
 
+    def observe_builder(command, **kwargs):
+        result = run_managed(command, **kwargs)
+        if result.returncode and observation.launch:
+            unit_result, exit_status = launcher_unit_result(observation.launch[0])
+            category = launcher_error_category(result.stderr)
+            print(f'LDAP launcher evidence: category={category} unit-result={unit_result} unit-exit={exit_status}',
+                  flush=True)
+        return result
+
     sys.addaudithook(audit)
     try:
         try:
-            wheel = builder(PIN, live, work, isolated=True)
+            wheel = builder(PIN, live, work, isolated=True, runner=observe_builder)
         finally:
             observation.done.set()
             observer.join(12)
