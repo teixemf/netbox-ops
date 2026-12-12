@@ -1,311 +1,6 @@
 #!/usr/bin/env bash
 # Packages and upstream source are prepared without NetBox credentials.
 # Provisioning and all product execution occur only in independent overlays.
-# Emit only fixed labels, numeric results and validated package identities.
-RPM_NEVRA='%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}'
-RPM_RECEIPT="%{NAME}|$RPM_NEVRA|%{RSAHEADER:pgpsig}\n"
-ROCKY_RPM_KEY_ID=702d426d350d275d
-RPM_NEVRA_PATTERN='^[a-zA-Z0-9_.+~^-]+-[0-9]+:[a-zA-Z0-9_.+~^-]+\.(x86_64|noarch)$'
-RPM_CACHE_LIMIT=512
-
-valid_rpm_nevra() {
-  [[ ${#1} -le 200 && "$1" =~ $RPM_NEVRA_PATTERN ]]
-}
-
-rpm_file_label() {
-  local name=${1##*/}
-  if [[ ${#name} -le 200 && "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+~^-]*\.rpm$ ]]; then
-    printf '%s' "$name"
-  else
-    printf '%s' 'unavailable'
-  fi
-}
-
-rpm_check() {
-  local label=$1 rc
-  shift
-  if "$@"; then rc=0; else rc=$?; fi
-  printf 'RPM check=%s rc=%s\n' "$label" "$rc" >&3
-  return "$rc"
-}
-
-rpm_selinux_type() {
-  local context=$1
-  if [[ "$context" =~ ^[[:alnum:]_]+:[[:alnum:]_]+:([a-z][a-z0-9_]{0,62}_t):[^[:space:]]+$ ]]; then
-    printf '%s' "${BASH_REMATCH[1]}"
-  elif [[ -z "$context" || "$context" == '?' ]]; then
-    printf '%s' unavailable
-  else
-    printf '%s' unrecognized
-  fi
-}
-
-rpm_init_path() {
-  local target=$1 path=$2 attributes fs context
-  attributes=$(stat -Lc '%u:%g:%a' -- "$path" 2>/dev/null) || attributes=unavailable
-  fs=$(stat -f -c '%T' -- "$path" 2>/dev/null) || fs=unavailable
-  context=$(stat -Lc '%C' -- "$path" 2>/dev/null) || context=
-  if [[ "$attributes" != unavailable && ! "$attributes" =~ ^[0-9]{1,10}:[0-9]{1,10}:[0-7]{3,4}$ ]]; then
-    attributes=unrecognized
-  fi
-  case "$fs" in
-    tmpfs|xfs|ext2/ext3|btrfs|overlayfs|unavailable) ;;
-    *) fs=unrecognized ;;
-  esac
-  printf 'RPM init-path target=%s uid-gid-mode=%s fs=%s selinux-type=%s\n' \
-    "$target" "$attributes" "$fs" "$(rpm_selinux_type "$context")" >&3
-}
-
-rpm_init_context() {
-  local backend context enforcing
-  backend=$(rpm --dbpath "$work/rpmdb" --eval '%{_db_backend}' 2>/dev/null) || backend=
-  case "$backend" in
-    sqlite|bdb|bdb_ro|ndb|lmdb) ;;
-    '') backend=unavailable ;;
-    *) backend=unrecognized ;;
-  esac
-  context=$(id -Z 2>/dev/null) || context=
-  enforcing=$(getenforce 2>/dev/null) || enforcing=unavailable
-  case "$enforcing" in Enforcing|Permissive|Disabled|unavailable) ;; *) enforcing=unrecognized ;; esac
-  printf 'RPM init-context backend=%s mode=%s caller-type=%s\n' \
-    "$backend" "$enforcing" "$(rpm_selinux_type "$context")" >&3
-  rpm_init_path run /run
-  rpm_init_path work "$work"
-  rpm_init_path isolated-db "$work/rpmdb"
-  rpm_init_path rpm-executable /usr/bin/rpm
-  rpm_init_path stock-db /var/lib/rpm
-}
-
-rpm_init_stderr() {
-  local input size category
-  if ! size=$(stat -c '%s' -- "$work/rpm-init.stderr" 2>/dev/null) || [[ ! "$size" =~ ^[0-9]{1,14}$ ]]; then
-    category=unavailable
-  elif (( size > 8192 )); then
-    category=oversize
-  elif ! input=$(head -c 8192 -- "$work/rpm-init.stderr" 2>/dev/null); then
-    category=unavailable
-  elif [[ -z "$input" ]]; then
-    category=empty
-  elif [[ "$input" == *'transaction lock'* && "$input" == *'Permission denied'* ]]; then
-    category=lock-permission-denied
-  elif [[ "$input" == *'Permission denied'* || "$input" == *'Operation not permitted'* ]]; then
-    category=permission-denied
-  elif [[ "$input" == *'Read-only file system'* ]]; then
-    category=read-only-filesystem
-  elif [[ "$input" == *'No space left on device'* || "$input" == *'database or disk is full'* ]]; then
-    category=storage-exhausted
-  elif [[ "$input" == *'Resource temporarily unavailable'* || "$input" == *'database is locked'* ]]; then
-    category=lock-unavailable
-  elif [[ "$input" == *'transaction lock'* ]]; then
-    category=transaction-lock
-  elif [[ "$input" == *'cannot open Packages database'* || "$input" == *'unable to open database file'* ]]; then
-    category=database-open
-  elif [[ "$input" == *'sqlite failure'* || "$input" == *'unsupported database backend'* ]]; then
-    category=backend-error
-  else
-    category=unrecognized
-  fi
-  printf 'RPM init-stderr category=%s\n' "$category" >&3
-}
-
-rpm_init_audit_match() {
-  local source=$1 input=$2 pid=$3 record subject object target class operation
-  while IFS= read -r record; do
-    [[ "$record" =~ avc:[[:space:]]+denied[[:space:]]+\{[[:space:]]+([a-z_]+)[[:space:]] ]] || continue
-    operation=${BASH_REMATCH[1]}
-    case "$operation" in
-      add_name|create|getattr|lock|open|read|search|setattr|write) ;;
-      *) operation=unrecognized ;;
-    esac
-    [[ "$record" =~ [[:space:]]pid=$pid([[:space:]]|$) &&
-       "$record" =~ [[:space:]]comm=\"rpm(db)?\"([[:space:]]|$) &&
-       "$record" =~ [[:space:]]permissive=0([[:space:]]|$) ]] || continue
-    case "$record" in
-      *' name=".rpm.lock"'*) target=transaction-lock ;;
-      *' name="rpmdb"'*|*" path=\"$work/rpmdb\""*) target=isolated-db ;;
-      *" name=\"${work##*/}\""*) target=work-parent ;;
-      *' name="rpmdb.sqlite"'*|*' name="rpmdb.sqlite-wal"'*|*' name="rpmdb.sqlite-shm"'*|*' name="Packages"'*)
-        target=database-file ;;
-      *) continue ;;
-    esac
-    [[ "$record" =~ [[:space:]]scontext=([^[:space:]]+) ]] || continue
-    subject=$(rpm_selinux_type "${BASH_REMATCH[1]}")
-    [[ "$record" =~ [[:space:]]tcontext=([^[:space:]]+) ]] || continue
-    object=$(rpm_selinux_type "${BASH_REMATCH[1]}")
-    [[ "$record" =~ [[:space:]]tclass=(file|dir)([[:space:]]|$) ]] || continue
-    class=${BASH_REMATCH[1]}
-    printf 'RPM init-audit status=enforcing-denial source=%s target=%s class=%s first-op=%s subject-type=%s object-type=%s\n' \
-      "$source" "$target" "$class" "$operation" "$subject" "$object" >&3
-    return 0
-  done <<< "$input"
-  return 1
-}
-
-rpm_init_audit() {
-  local LC_ALL=C pid input rc status=unavailable
-  if ! read -r pid < "$work/rpm-init.pid" || [[ ! "$pid" =~ ^[1-9][0-9]{0,9}$ ]]; then
-    printf 'RPM init-audit status=unavailable source=pid\n' >&3
-    return
-  fi
-  # Read only existing records, filter by the init process, and cap input.
-  if command -v ausearch >/dev/null; then
-    rc=0
-    input=$(timeout 4s ausearch --input-logs -m AVC,USER_AVC -p "$pid" -ts recent --raw 2>/dev/null | head -c 8193) || rc=$?
-    if (( ${#input} == 8193 )); then
-      printf 'RPM init-audit status=oversize source=audit\n' >&3
-      return
-    fi
-    if rpm_init_audit_match audit "$input" "$pid"; then return; fi
-    if (( rc == 0 )); then status=no-matching-record; fi
-  fi
-  if command -v journalctl >/dev/null; then
-    rc=0
-    input=$(timeout 4s journalctl -k -b --no-pager -q -n 16 -o cat \
-      --grep "avc:.*denied.*pid=$pid([[:space:]]|$)" 2>/dev/null | head -c 8193) || rc=$?
-    if (( ${#input} == 8193 )); then
-      printf 'RPM init-audit status=oversize source=kernel-journal\n' >&3
-      return
-    fi
-    if rpm_init_audit_match kernel-journal "$input" "$pid"; then return; fi
-    if (( rc == 0 )); then status=no-matching-record; fi
-  fi
-  printf 'RPM init-audit status=%s\n' "$status" >&3
-}
-
-rpm_init_command() (
-  printf '%s\n' "$BASHPID" > "$work/rpm-init.pid" || true
-  if exec 2> "$work/rpm-init.stderr"; then :; fi
-  exec rpm --dbpath "$work/rpmdb" --initdb
-)
-
-rpm_init_database() {
-  local rc
-  rpm_init_context
-  if rpm_check db-init rpm_init_command; then
-    return 0
-  else
-    rc=$?
-  fi
-  rpm_init_stderr
-  rpm_init_audit
-  return "$rc"
-}
-
-rpm_verify_file() {
-  local file=$1 rc=0 state label
-  local accepted='RSA/[^,]+ Signature, key ID 350d275d: OK$'
-  label=$(rpm_file_label "$file")
-  stage=independent-rpm-file-verification
-  rpmkeys --dbpath "$work/rpmdb" --checksig --verbose "$file" \
-    > "$work/signature" 2> "$work/signature-error" || rc=$?
-
-  # Keep the original success predicate on rpmkeys stdout and require rc=0.
-  # The broader matches below only classify a refusal.
-  if (( rc == 0 )) && grep -Eiq "$accepted" "$work/signature"; then
-    return 0
-  fi
-  if grep -Eiq 'digest.*: (BAD|NOT OK)' "$work/signature" "$work/signature-error"; then
-    state=digest-failure
-  elif grep -Eiq 'Signature.*: (NOKEY|NOTTRUSTED)' "$work/signature" "$work/signature-error"; then
-    state=key-unavailable-or-untrusted
-  elif grep -Eiq 'Signature.*: (BAD|NOT OK)' "$work/signature" "$work/signature-error"; then
-    state=signature-failure
-  elif grep -Eiq "$accepted" "$work/signature"; then
-    state=verifier-exit-failure
-  elif grep -Eiq "$accepted" "$work/signature-error"; then
-    state=signature-on-stderr
-  elif grep -Eiq 'Signature, key ID (702d426d)?350d275d: OK$' "$work/signature" "$work/signature-error"; then
-    state=approved-key-output-format
-  elif grep -Eiq 'Signature, key ID [a-f0-9]+: OK$' "$work/signature" "$work/signature-error"; then
-    state=unapproved-key-id
-  else
-    state=signature-output-unrecognized
-  fi
-  printf 'RPM check=verify-file result=%s rc=%s file=%s\n' "$state" "$rc" "$label" >&3
-  return 1
-}
-
-rpm_cache_receipts() {
-  local file nevra rc
-  local -a rpms
-  stage=independent-rpm-cache-directory
-  if [[ ! -d "$work/cache" ]]; then
-    printf 'RPM check=cache result=missing-directory\n' >&3
-    return 1
-  fi
-  stage=independent-rpm-cache-scan
-  rpm_check cache-scan find "$work/cache" -type f -name '*.rpm' -print0 > "$work/rpm-cache-list"
-  mapfile -d '' -n "$(( RPM_CACHE_LIMIT + 1 ))" -t rpms < "$work/rpm-cache-list"
-  stage=independent-rpm-cache-count
-  if (( ${#rpms[@]} == 0 || ${#rpms[@]} > RPM_CACHE_LIMIT )); then
-    printf 'RPM check=cache result=count-out-of-range count=%s max=%s\n' "${#rpms[@]}" "$RPM_CACHE_LIMIT" >&3
-    return 1
-  fi
-  printf 'RPM check=cache result=present count=%s\n' "${#rpms[@]}" >&3
-  : > "$work/verified-rpm-nevras"
-  for file in "${rpms[@]}"; do
-    rpm_verify_file "$file"
-    stage=independent-rpm-cache-identity
-    rc=0
-    nevra=$(rpm --dbpath "$work/rpmdb" -qp --qf "$RPM_NEVRA" "$file") || rc=$?
-    if [[ "$rc" != 0 ]] || ! valid_rpm_nevra "$nevra"; then
-      printf 'RPM check=cache-identity result=unverified rc=%s file=%s\n' "$rc" "$(rpm_file_label "$file")" >&3
-      return 1
-    fi
-    printf '%s\n' "$nevra" >> "$work/verified-rpm-nevras"
-  done
-  printf 'RPM check=verify-cache result=verified count=%s\n' "${#rpms[@]}" >&3
-}
-
-rpm_receipt() {
-  local name line actual nevra signature rc origin state
-  local cached=0 from_image=0
-  for name in "${package_names[@]}"; do
-    stage=independent-rpm-installed-query
-    rc=0
-    line=$(rpm -q --qf "$RPM_RECEIPT" "$name") || rc=$?
-    if [[ "$rc" != 0 ]]; then
-      printf 'RPM check=installed-query result=failed rc=%s package=%s\n' "$rc" "$name" >&3
-      return 1
-    fi
-    stage=independent-rpm-installed-identity
-    IFS='|' read -r actual nevra signature <<< "$line"
-    if [[ "$line" == *$'\n'* || "$actual" != "$name" || "$nevra" != "$name-"*
-          || "$signature" == *'|'* ]] || ! valid_rpm_nevra "$nevra"; then
-      printf 'RPM check=installed-identity result=malformed-or-ambiguous package=%s\n' "$name" >&3
-      return 1
-    fi
-    stage=independent-rpm-installed-signature
-    if [[ "${signature,,}" != *"key id $ROCKY_RPM_KEY_ID" ]]; then
-      case "${signature,,}" in
-        ''|'(none)') state=signature-field-missing ;;
-        *'key id '*) state=unapproved-key-id ;;
-        *) state=signature-field-unrecognized ;;
-      esac
-      printf 'RPM check=installed-signature result=%s nevra=%s\n' "$state" "$nevra" >&3
-      return 1
-    fi
-    stage=independent-rpm-installed-coverage
-    if grep -Fqx -- "$nevra" "$work/verified-rpm-nevras"; then
-      origin=verified-cache
-      cached=$((cached + 1))
-    elif grep -Fqx -- "$line" "$work/image-rpm-receipts"; then
-      origin=verified-image
-      from_image=$((from_image + 1))
-    else
-      printf 'RPM check=installed-coverage result=unaccounted nevra=%s\n' "$nevra" >&3
-      return 1
-    fi
-    printf 'RPM nevra=%s key-id=%s evidence=%s\n' "$nevra" "$ROCKY_RPM_KEY_ID" "$origin" >&3
-  done
-  printf 'RPM check=installed-coverage result=verified cached=%s from-image=%s\n' "$cached" "$from_image" >&3
-}
-
-# Permit offline shell fixtures to load the checks without starting a guest.
-if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
-  return 0
-fi
-
 set -Eeuo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8
 umask 077
@@ -340,24 +35,9 @@ psql_admin=(runuser -u postgres -- /usr/bin/psql -Xw -v ON_ERROR_STOP=1 -h /var/
 if [[ "$mode" == prepare ]]; then
   stage=repository-signature-key
   [[ ! -e "$netbox" && ! -e /etc/netbox-ops ]]
-  rpm_version=$(rpm --version 2>/dev/null || true)
-  if [[ "$rpm_version" =~ ^RPM\ version\ ([0-9]{1,3}(\.[0-9]{1,3}){1,4})$ ]]; then
-    printf 'RPM version=%s\n' "${BASH_REMATCH[1]}" >&3
-  else
-    printf 'RPM version=unavailable\n' >&3
-  fi
-  # The host authenticated the image before boot. Preserve only pre-DNF
-  # receipts so an installed package absent from the cache has a provenance check.
-  stage=independent-rpm-image-inventory
-  rpm_check image-inventory rpm -qa --qf "$RPM_RECEIPT" > "$work/image-rpm-receipts"
-  if [[ ! -s "$work/image-rpm-receipts" ]]; then
-    printf 'RPM check=image-inventory result=empty\n' >&3
-    fail
-  fi
-  stage=repository-signature-key
   printf '%s  %s\n' "$input_digest" /home/rocky/rocky-release-key.asc | sha256sum -c -
   install -m 0644 /home/rocky/rocky-release-key.asc "$work/rocky-release-key.asc"
-  install -d -m 0700 "$work/repos" "$work/rpmdb"
+  install -d -m 0700 "$work/repos" "$work/gpg"
   for repo in BaseOS AppStream CRB; do
     cat > "$work/repos/$repo.repo" <<REPO
 [rocky-ci-$repo]
@@ -371,9 +51,60 @@ sslverify=1
 skip_if_unavailable=0
 REPO
   done
-  dnf_ci=(dnf -y --setopt="reposdir=$work/repos" --setopt="cachedir=$work/cache"
-    --setopt=gpgcheck=1 --setopt=localpkg_gpgcheck=1 --setopt=keepcache=1
-    --setopt=plugins=0 --setopt=retries=0 --setopt=timeout=30 --setopt=install_weak_deps=False)
+  # These job-local repos retain signed metadata even if stock defaults differ.
+  cat > "$work/dnf.conf" <<CONF
+[main]
+reposdir=$work/repos
+cachedir=$work/cache
+gpgcheck=1
+localpkg_gpgcheck=1
+plugins=0
+retries=0
+timeout=30
+install_weak_deps=False
+CONF
+  stage=effective-repository-policy
+  /usr/bin/python3 - "$work" >&3 <<'PYDNF'
+import sys
+import dnf
+
+work = sys.argv[1]
+with dnf.Base() as base:
+    base.conf.read(work + '/dnf.conf')
+    base.read_all_repos()
+    repos = {repo.id: repo for repo in base.repos.iter_enabled()}
+    expected = {f'rocky-ci-{name}': name for name in ('BaseOS', 'AppStream', 'CRB')}
+    if set(repos) != set(expected) or not base.conf.localpkg_gpgcheck or base.conf.plugins:
+        raise SystemExit('FAIL: unexpected effective DNF sources or global settings')
+    for repo_id, name in expected.items():
+        repo = repos[repo_id]
+        url = f'https://download.rockylinux.org/pub/rocky/9/{name}/x86_64/os/'
+        if (list(repo.baseurl) != [url] or repo.metalink or repo.mirrorlist
+                or list(repo.gpgkey) != ['file://' + work + '/rocky-release-key.asc']
+                or not (repo.gpgcheck and repo.repo_gpgcheck and repo.sslverify)
+                or repo.skip_if_unavailable):
+            raise SystemExit(f'FAIL: unexpected effective DNF policy for {repo_id}')
+        print(f'PASS: {repo_id} {url} gpgcheck=1 repo_gpgcheck=1 sslverify=1 '
+              'skip_if_unavailable=0 key=authenticated-Rocky-9-release-key')
+PYDNF
+  dnf_ci=(dnf -c "$work/dnf.conf" -y)
+  stage=native-rpm-key-policy
+  # Inspect native trust anchors read-only. DNF imports the approved key as
+  # needed for its own transaction, with no secondary RPM database.
+  native_keys() {
+    local armor fingerprints
+    armor=$(rpm -qa gpg-pubkey --qf '%{DESCRIPTION}\n')
+    if [[ -z "$armor" ]]; then
+      [[ "$1" == before ]] || return 1
+      printf 'Native RPM trust anchors (%s): none\n' "$1" >&3
+      return
+    fi
+    fingerprints=$(printf '%s\n' "$armor" | gpg --no-options --batch --homedir "$work/gpg" \
+      --with-colons --show-keys | awk -F: '$1=="pub" { primary=1; next } $1=="fpr" && primary { print $10; primary=0 }')
+    [[ "$fingerprints" == 21CB256AE16FC54C6E652949702D426D350D275D ]]
+    printf 'Native RPM trust anchor (%s): %s\n' "$1" "$fingerprints" >&3
+  }
+  native_keys before
   for repo in BaseOS AppStream CRB; do
     stage="signed-repository-$repo"
     timeout --kill-after=10s 120 "${dnf_ci[@]}" --disablerepo='*' --enablerepo="rocky-ci-$repo" makecache
@@ -384,13 +115,26 @@ REPO
   timeout --kill-after=10s 60 "${dnf_ci[@]}" module list --enabled postgresql |
     grep -Eq '^postgresql[[:space:]]+16[[:space:]].*\[e\]'
   stage=signed-rpm-install
-  timeout --kill-after=10s 400 "${dnf_ci[@]}" install "${package_names[@]}"
-  stage=independent-rpm-db-init
-  rpm_init_database
-  stage=independent-rpm-key-import
-  rpm_check key-import rpmkeys --dbpath "$work/rpmdb" --import "$work/rocky-release-key.asc"
-  rpm_cache_receipts
-  rpm_receipt
+  if timeout --kill-after=10s 400 "${dnf_ci[@]}" install "${package_names[@]}" > "$work/dnf-install" 2>&1; then
+    printf 'PASS: signed native DNF installation transaction\n' >&3
+  else
+    rc=$?
+    printf 'FAIL: native DNF install exit=%s\n' "$rc" >&3
+    if grep -Eiq 'GPG check FAILED|GPG signature verification error|Public key .* is not installed' "$work/dnf-install"; then
+      printf 'DNF failure category: signature verification\n' >&3
+    fi
+    fail
+  fi
+  stage=native-rpm-key-policy
+  native_keys after
+  stage=installed-rpm-identities
+  for name in "${package_names[@]}"; do
+    identity=$(rpm -q --qf '%{NAME}|%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' "$name")
+    [[ "${identity%%|*}" == "$name" && "${identity#*|}" =~ ^[0-9]+:[a-zA-Z0-9_.+~^-]+-[a-zA-Z0-9_.+~^-]+\.(x86_64|noarch)$ ]]
+    printf 'Installed RPM: %s-%s\n' "$name" "${identity#*|}" >&3
+  done
+  [[ $(getenforce) == Enforcing ]]
+  printf 'PASS: SELinux Enforcing after DNF provisioning\n' >&3
   stage=prepared-source-and-tools
   "$python" -I -c 'import sys; assert sys.version_info[:2] == (3, 12); print(sys.version.split()[0])' >&3
   /usr/bin/gcc -dumpfullversion | grep -Ex '[0-9]+(\.[0-9]+)+$' >&3

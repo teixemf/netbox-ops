@@ -4,7 +4,6 @@ import hashlib
 import io
 import json
 import re
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -309,285 +308,23 @@ class SignedFixtureTests(unittest.TestCase):
             self.assertEqual(acquire_image.call_count, 2)
 
 
-@unittest.skipUnless(shutil.which("bash"), "Rocky RPM diagnostics exercise the guest Bash fixture")
-class RpmDiagnosticTests(unittest.TestCase):
-    FIXTURE = r"""
-set -Eeuo pipefail
-source "$1"
-work=$2
-scenario=$3
-package_names=(postgresql openssl)
-fixture_cached='postgresql-0:16.12-2.el9.x86_64'
-fixture_preinstalled='openssl-1:3.5.0-1.el9.x86_64'
-fixture_signature='RSA/SHA256, fixed date, Key ID 702d426d350d275d'
-exec 3>&1
-exec >"$work/detail" 2>&1
-trap 'printf "FAIL stage=%s\n" "$stage" >&3; exit 1' ERR
-stage=fixture
-
-rpmkeys() {
-  [[ "$1" == --dbpath && "$2" == "$work/rpmdb" ]] || return 90
-  if [[ "$3" == --import && "$scenario" == key-import ]]; then
-    printf 'raw diagnostic should never be published\n' >&2
-    return 42
-  fi
-  [[ "$3" == --checksig && "$4" == --verbose ]] || return 91
-  case "$scenario" in
-    wrong-key) echo '    Header V4 RSA/SHA256 Signature, key ID 12345678: OK' ;;
-    bad-digest) echo '    Payload SHA256 digest: BAD' >&2; return 3 ;;
-    bad-signature) echo '    Header V4 RSA/SHA256 Signature, key ID 350d275d: BAD'; return 4 ;;
-    unavailable-key) echo '    Header V4 RSA/SHA256 Signature, key ID 350d275d: NOKEY'; return 5 ;;
-    long-key-format) echo '    Header V4 RSA/SHA256 Signature, key ID 702d426d350d275d: OK' ;;
-    stderr-only) echo '    Header V4 RSA/SHA256 Signature, key ID 350d275d: OK' >&2 ;;
-    verify-exit) echo '    Header V4 RSA/SHA256 Signature, key ID 350d275d: OK'; return 6 ;;
-    *)
-      printf '    Header V4 RSA/SHA256 Signature, key ID 350d275d: OK\n'
-      printf '    Payload SHA256 digest: OK\n'
-      ;;
-  esac
-}
-
-rpm() {
-  if [[ "$1" == --dbpath ]]; then
-    [[ "$2" == "$work/rpmdb" && "$3" == -qp && "$4" == --qf && "$5" == "$RPM_NEVRA" ]] || return 92
-    if [[ "$scenario" == cache-identity ]]; then printf '%s\n' 'invalid path /not/published'; return; fi
-    printf '%s' "$fixture_cached"
-    return
-  fi
-  [[ "$1" == -q && "$2" == --qf && "$3" == "$RPM_RECEIPT" ]] || return 93
-  local name=$4 nevra=$fixture_cached signature=$fixture_signature
-  if [[ "$name" == openssl ]]; then nevra=$fixture_preinstalled; fi
-  case "$scenario" in
-    installed-query) echo 'raw query error'; return 7 ;;
-    installed-mismatch) name=unexpected ;;
-    installed-malformed) nevra='/malformed/not-published' ;;
-    installed-missing-signature) signature='(none)' ;;
-    installed-unapproved) signature='RSA/SHA256, fixed date, Key ID fedcba9876543210' ;;
-    installed-unaccounted) nevra='postgresql-0:16.13-1.el9.x86_64' ;;
-  esac
-  printf '%s|%s|%s\n' "$name" "$nevra" "$signature"
-  if [[ "$scenario" == installed-ambiguous ]]; then
-    printf '%s|%s|%s\n' "$name" "$nevra" "$signature"
-  fi
-}
-
-if [[ "$scenario" == key-import ]]; then
-  stage=independent-rpm-key-import
-  rpm_check key-import rpmkeys --dbpath "$work/rpmdb" --import "$work/rocky-release-key.asc"
-fi
-if [[ "$scenario" != missing-cache ]]; then
-  mkdir "$work/cache"
-  if [[ "$scenario" != empty-cache ]]; then
-    touch "$work/cache/postgresql-16.12-2.el9.x86_64.rpm"
-  fi
-fi
-printf 'openssl|%s|%s\n' "$fixture_preinstalled" "$fixture_signature" > "$work/image-rpm-receipts"
-rpm_cache_receipts
-rpm_receipt
-"""
-
-    def run_fixture(self, scenario):
-        guest = ROOT / "scripts/ci/rocky-vm-guest.sh"
-        with tempfile.TemporaryDirectory() as work:
-            result = subprocess.run(
-                ["bash", "-c", self.FIXTURE, "rpm-diagnostic-test", str(guest), work, scenario],
-                capture_output=True, text=True, timeout=5,
-                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-            )
-        self.assertEqual(result.stderr, "")
-        self.assertNotIn(work, result.stdout)
-        self.assertNotIn("raw ", result.stdout)
-        return result
-
-    def assert_refused(self, scenario, diagnostic, stage):
-        result = self.run_fixture(scenario)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(diagnostic, result.stdout)
-        self.assertIn(f"FAIL stage=independent-rpm-{stage}", result.stdout)
-        self.assertNotIn("installed-coverage result=verified", result.stdout)
-
-    def test_expected_signature_and_required_installed_coverage(self):
-        result = self.run_fixture("valid")
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("verify-cache result=verified count=1", result.stdout)
-        self.assertIn("nevra=postgresql-0:16.12-2.el9.x86_64", result.stdout)
-        self.assertIn("evidence=verified-cache", result.stdout)
-        self.assertIn("nevra=openssl-1:3.5.0-1.el9.x86_64", result.stdout)
-        self.assertIn("evidence=verified-image", result.stdout)
-        self.assertIn("installed-coverage result=verified cached=1 from-image=1", result.stdout)
-
-    def test_key_import_reports_only_fixed_exit_status(self):
-        self.assert_refused("key-import", "check=key-import rc=42", "key-import")
-
-    def test_cache_and_cached_identity_refusals(self):
-        for scenario, diagnostic, stage in (
-            ("missing-cache", "result=missing-directory", "cache-directory"),
-            ("empty-cache", "result=count-out-of-range count=0", "cache-count"),
-            ("cache-identity", "check=cache-identity result=unverified rc=0", "cache-identity"),
-        ):
-            with self.subTest(scenario=scenario):
-                self.assert_refused(scenario, diagnostic, stage)
-
-    def test_signature_and_digest_refusals(self):
-        for scenario, diagnostic in (
-            ("wrong-key", "result=unapproved-key-id rc=0"),
-            ("bad-digest", "result=digest-failure rc=3"),
-            ("bad-signature", "result=signature-failure rc=4"),
-            ("unavailable-key", "result=key-unavailable-or-untrusted rc=5"),
-            ("long-key-format", "result=approved-key-output-format rc=0"),
-            ("stderr-only", "result=signature-on-stderr rc=0"),
-            ("verify-exit", "result=verifier-exit-failure rc=6"),
-        ):
-            with self.subTest(scenario=scenario):
-                self.assert_refused(scenario, diagnostic, "file-verification")
-
-    def test_installed_query_identity_signature_and_coverage_refusals(self):
-        for scenario, diagnostic, stage in (
-            ("installed-query", "result=failed rc=7 package=postgresql", "installed-query"),
-            ("installed-mismatch", "result=malformed-or-ambiguous package=postgresql", "installed-identity"),
-            ("installed-malformed", "result=malformed-or-ambiguous package=postgresql", "installed-identity"),
-            ("installed-ambiguous", "result=malformed-or-ambiguous package=postgresql", "installed-identity"),
-            ("installed-missing-signature", "result=signature-field-missing nevra=postgresql", "installed-signature"),
-            ("installed-unapproved", "result=unapproved-key-id nevra=postgresql", "installed-signature"),
-            ("installed-unaccounted", "result=unaccounted nevra=postgresql", "installed-coverage"),
-        ):
-            with self.subTest(scenario=scenario):
-                self.assert_refused(scenario, diagnostic, stage)
-
-
-@unittest.skipUnless(shutil.which("bash"), "Rocky RPM initialization diagnostics use Bash")
-class RpmInitializationTests(unittest.TestCase):
-    FIXTURE = r"""
-set -Eeuo pipefail
-source "$1"
-work=$NBO_RPM_FIXTURE
-mkdir -m 0700 "$work/rpmdb"
-if [[ "$NBO_RPM_SCENARIO" == stderr-unavailable ]]; then mkdir "$work/rpm-init.stderr"; fi
-exec 3>&1
-exec >"$work/detail" 2>&1
-stage=independent-rpm-db-init
-trap 'rc=$?; printf "FAIL stage=%s rc=%s\n" "$stage" "$rc" >&3; exit "$rc"' ERR
-stat() {
-  case "$1:$2" in
-    '-Lc:%u:%g:%a') echo '0:0:700' ;;
-    '-Lc:%C')
-      if [[ "$NBO_RPM_SCENARIO" == invalid-context ]]; then echo "raw-context-$work"; return; fi
-      echo 'system_u:object_r:var_run_t:s0'
-      ;;
-    '-f:-c') echo tmpfs ;;
-    *) command stat "$@" ;;
-  esac
-}
-id() { echo 'system_u:system_r:unconfined_service_t:s0'; }
-getenforce() { echo Enforcing; }
-rpm_init_database
-printf 'continued-to-key-import\n' >&3
-"""
-
-    COMMAND = r"""#!/usr/bin/env bash
-set -eu
-case "${0##*/}" in
-  rpm)
-    [[ "$1" == --dbpath && "$2" == "$NBO_RPM_FIXTURE/rpmdb" ]]
-    if [[ "$3" == --eval && "$4" == '%{_db_backend}' ]]; then
-      case "$NBO_RPM_SCENARIO" in
-        unavailable) exit 2 ;;
-        invalid-context) echo "raw-backend-$NBO_RPM_FIXTURE" ;;
-        *) echo sqlite ;;
-      esac
-      exit
-    fi
-    [[ "$#" == 3 && "$3" == --initdb ]]
-    echo called >> "$NBO_RPM_FIXTURE/init-calls"
-    case "$NBO_RPM_SCENARIO" in
-      success|unavailable|invalid-context) exit 0 ;;
-      empty) exit 255 ;;
-      oversize) printf '%8193s\n' extra >&2 ;;
-      unknown) echo "raw-message-$NBO_RPM_FIXTURE" >&2 ;;
-      database-open) echo "error: unable to open database file $NBO_RPM_FIXTURE/rpmdb" >&2 ;;
-      *) echo "error: can't create transaction lock on $NBO_RPM_FIXTURE/rpmdb/.rpm.lock (Permission denied)" >&2 ;;
-    esac
-    exit 255
-    ;;
-  ausearch|journalctl)
-    read -r pid < "$NBO_RPM_FIXTURE/rpm-init.pid"
-    if [[ "${0##*/}" == ausearch ]]; then
-      [[ "$1" == --input-logs && "$4" == -p && "$5" == "$pid" ]]
-    else
-      [[ "$*" == *"pid=$pid"* ]]
-    fi
-    case "$NBO_RPM_SCENARIO" in
-      denial) [[ "${0##*/}" == ausearch ]] || exit 1 ;;
-      journal-denial) [[ "${0##*/}" == journalctl ]] || exit 1 ;;
-      unrelated) pid=$((pid + 1)) ;;
-      permissive) permissive=1 ;;
-      audit-oversize) printf '%9000s' extra; exit ;;
-      no-match) exit 0 ;;
-      *) exit 2 ;;
-    esac
-    printf 'type=AVC msg=audit(1:2): avc: denied { create } for pid=%s comm="rpm" name=".rpm.lock" path="%s/rpmdb/.rpm.lock" scontext=system_u:system_r:rpm_t:s0 tcontext=system_u:object_r:var_run_t:s0 tclass=file permissive=%s\n' \
-      "$pid" "$NBO_RPM_FIXTURE" "${permissive:-0}"
-    ;;
-esac
-"""
-
-    def run_init(self, scenario):
-        guest = ROOT / "scripts/ci/rocky-vm-guest.sh"
-        with tempfile.TemporaryDirectory() as work:
-            path = Path(work)
-            for name in ("rpm", "ausearch", "journalctl"):
-                executable = path / name
-                executable.write_text(self.COMMAND)
-                executable.chmod(0o700)
-            result = subprocess.run(
-                ["bash", "-c", self.FIXTURE, "rpm-init-test", str(guest)],
-                capture_output=True, text=True, timeout=10,
-                env={"PATH": f"{work}:/usr/bin:/bin", "LC_ALL": "C",
-                     "NBO_RPM_FIXTURE": work, "NBO_RPM_SCENARIO": scenario},
-            )
-            self.assertEqual((path / "init-calls").read_text(), "called\n")
-        self.assertEqual(result.stderr, "")
-        self.assertNotIn(work, result.stdout)
-        self.assertNotIn("raw-", result.stdout)
-        self.assertNotIn("type=AVC", result.stdout)
-        return result
-
-    def test_success_and_unavailable_observations_preserve_continuation(self):
-        for scenario, backend in (("success", "sqlite"), ("unavailable", "unavailable"),
-                                  ("invalid-context", "unrecognized")):
-            with self.subTest(scenario=scenario):
-                result = self.run_init(scenario)
-                self.assertEqual(result.returncode, 0)
-                self.assertIn(f"RPM init-context backend={backend} mode=Enforcing", result.stdout)
-                label = "unrecognized" if scenario == "invalid-context" else "var_run_t"
-                self.assertIn(f"target=isolated-db uid-gid-mode=0:0:700 fs=tmpfs selinux-type={label}", result.stdout)
-                self.assertIn("continued-to-key-import", result.stdout)
-                self.assertNotIn("RPM init-audit", result.stdout)
-
-    def test_failure_retains_exact_exit_and_reports_only_classified_evidence(self):
-        for scenario, category, audit in (
-            ("denial", "lock-permission-denied", "enforcing-denial source=audit target=transaction-lock"),
-            ("journal-denial", "lock-permission-denied", "enforcing-denial source=kernel-journal"),
-            ("unrelated", "lock-permission-denied", "no-matching-record"),
-            ("permissive", "lock-permission-denied", "no-matching-record"),
-            ("audit-oversize", "lock-permission-denied", "oversize source=audit"),
-            ("no-match", "lock-permission-denied", "no-matching-record"),
-            ("empty", "empty", "unavailable"),
-            ("unknown", "unrecognized", "unavailable"),
-            ("database-open", "database-open", "unavailable"),
-            ("oversize", "oversize", "unavailable"),
-            ("stderr-unavailable", "unavailable", "unavailable"),
-        ):
-            with self.subTest(scenario=scenario):
-                result = self.run_init(scenario)
-                self.assertEqual(result.returncode, 255)
-                self.assertIn("RPM check=db-init rc=255", result.stdout)
-                self.assertIn(f"RPM init-stderr category={category}", result.stdout)
-                self.assertIn(f"RPM init-audit status={audit}", result.stdout)
-                self.assertNotIn("continued-to-key-import", result.stdout)
-
-
 class RoutingTests(unittest.TestCase):
+    def test_guest_requires_signed_native_dnf_before_identity_checks(self):
+        guest = (ROOT / "scripts/ci/rocky-vm-guest.sh").read_text()
+        self.assertIn("for repo in BaseOS AppStream CRB", guest)
+        self.assertIn("gpgcheck=1\nrepo_gpgcheck=1\n", guest)
+        self.assertIn("sslverify=1\nskip_if_unavailable=0", guest)
+        self.assertIn('gpgkey=file://$work/rocky-release-key.asc', guest)
+        self.assertIn("base.repos.iter_enabled()", guest)
+        self.assertIn("repo.gpgcheck and repo.repo_gpgcheck and repo.sslverify", guest)
+        self.assertIn('dnf_ci=(dnf -c "$work/dnf.conf" -y)', guest)
+        self.assertNotRegex(guest, r"--nogpgcheck|rpmkeys|--dbpath")
+        install = guest.index('install "${package_names[@]}" >')
+        self.assertLess(guest.index("native_keys before"), install)
+        self.assertLess(install, guest.index("native_keys after"))
+        self.assertLess(guest.index("native_keys after"), guest.index("stage=installed-rpm-identities"))
+        self.assertIn('else\n    rc=$?\n    printf \'FAIL: native DNF install exit=', guest)
+
     def test_one_full_rocky_job_uses_existing_fail_closed_routing(self):
         workflow = (ROOT / ".github/workflows/vm-netbox-upgrades.yml").read_text()
         jobs = workflow.split("\njobs:\n", 1)[1]
