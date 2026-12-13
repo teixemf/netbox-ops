@@ -62,7 +62,8 @@ class OrchestrationTests(unittest.TestCase):
             health_url='https://netbox.example/api/status/',
         )
 
-    def test_opt_in_execution_refused_before_rebuild_or_maintenance(self):
+    @patch.object(orchestration, '_MIGRATION_EXECUTION_ENABLED', False)
+    def test_disabled_opt_in_executor_refuses_before_rebuild_or_maintenance(self):
         cfg = Configuration(DEFAULT_UNITS, migration_environment=MigrationEnvironmentPolicy(
             Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
         with self.assertRaisesRegex(UpgradeExecutionError, 'not yet enabled'):
@@ -313,9 +314,6 @@ class PluginOrchestrationTests(unittest.TestCase):
         )
 
     def prepare_gated_candidate(self, *, version='4.7.2'):
-        # Unit-only switch. Production plan and executor gates remain disabled;
-        # every service, backup, runtime and plugin mutation below is mocked.
-        self.enterContext(patch.object(orchestration, '_MIGRATION_EXECUTION_ENABLED', True))
         cfg = Configuration(DEFAULT_UNITS, migration_environment=MigrationEnvironmentPolicy(
             Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
         binding = MigrationEnvironmentBinding(bytes(32))

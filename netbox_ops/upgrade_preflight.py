@@ -30,7 +30,7 @@ from .upgrade_stage import resolve_base_python
 
 # Keep the plan and execution gates independent. Only disposable tests may
 # patch these module-private constants in process, never through CLI/config/env.
-_MIGRATION_PLAN_EXECUTION_ENABLED = False
+_MIGRATION_PLAN_EXECUTION_ENABLED = True
 
 
 def target_requirements(pinned: PinnedStage, scratch: Path, *, git: Callable = _run_git) -> bytes:

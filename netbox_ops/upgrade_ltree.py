@@ -29,8 +29,7 @@ from .upgrade_stage import resolve_base_python
 
 
 # Separate from the plugin executor gate. No user-controlled override.
-# Keep both review eligibility and apply disabled until the Phase A gates pass.
-_MIGRATION_LTREE_ADMIN_ENABLED = False
+_MIGRATION_LTREE_ADMIN_ENABLED = True
 
 
 @dataclass(frozen=True)

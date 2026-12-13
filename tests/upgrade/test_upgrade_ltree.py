@@ -78,7 +78,8 @@ class LtreeInstallTests(unittest.TestCase):
             self.assertIn(t('upgrade_ltree_migration_configuration'), lines)
             self.assertNotIn(t('upgrade_ltree_admin_unavailable'), lines)
 
-    def test_opt_in_review_never_authorizes_administrative_mutation(self):
+    @patch.object(ltree, '_MIGRATION_LTREE_ADMIN_ENABLED', False)
+    def test_disabled_opt_in_admin_gate_refuses_review_and_mutation(self):
         cfg = replace(self.cfg, migration_environment=MigrationEnvironmentPolicy(
             Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
         review = ltree.build_ltree_review(cfg)
@@ -89,8 +90,6 @@ class LtreeInstallTests(unittest.TestCase):
         self.calls._ltree_admin_sql.assert_not_called()
 
     def prepare_gated_admin(self):
-        # Synthetic candidate only: the production gate remains false.
-        self.enterContext(patch.object(ltree, '_MIGRATION_LTREE_ADMIN_ENABLED', True))
         cfg = replace(self.cfg, migration_environment=MigrationEnvironmentPolicy(
             Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
         for name in ('reload_migration_configuration', 'resolve_migration_environment',

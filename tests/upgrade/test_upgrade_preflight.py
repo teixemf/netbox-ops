@@ -319,14 +319,14 @@ class DependencyReviewTests(unittest.TestCase):
         self.pin.assert_not_called()
         self.resolver.assert_not_called()
 
-    def test_opt_in_plugin_review_binds_environment_without_activating_execution(self):
+    def test_opt_in_plugin_review_binds_environment_by_default(self):
         plan = self.plugin_only()
         snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-secret'}, b'a' * 32)
         result, resolve, runtime = self.opt_in_review(plan, snapshot)
-        self.assertFalse(result.can_execute)
+        self.assertTrue(result.can_execute)
         self.assertIsNotNone(result.migration_environment_binding)
         self.assertIn('Migration environment verified', result.migration_environment_details)
-        self.assertIn('Migration environment execution is not yet enabled', result.blockers)
+        self.assertNotIn('Migration environment execution is not yet enabled', result.blockers)
         self.assertEqual(resolve.call_count, 2)
         self.assertIs(runtime.call_args.kwargs['snapshot'], snapshot)
         self.ltree.assert_not_called()  # runtime validation is required even below 4.7.
@@ -358,7 +358,7 @@ class DependencyReviewTests(unittest.TestCase):
         self.resolver.side_effect = [DependencyPreflight('unknown', 'network'), passed]
         snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-secret'}, b'a' * 32)
         result, _, _ = self.opt_in_review(plan, snapshot)
-        self.assertFalse(result.can_execute)
+        self.assertTrue(result.can_execute)
         self.assertEqual(result.dependency_reviews[0].resolution.status, 'passed')
         self.assertEqual(self.resolver.call_count, 2)
         self.assertTrue(all(call.kwargs['isolated'] for call in self.resolver.call_args_list))
@@ -369,15 +369,19 @@ class DependencyReviewTests(unittest.TestCase):
     def test_private_plan_gate_allows_only_verified_plugin_plan(self):
         plan = self.plugin_only()
         snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-secret'}, b'a' * 32)
-        with patch('netbox_ops.upgrade_preflight._MIGRATION_PLAN_EXECUTION_ENABLED', True):
-            verified, _, _ = self.opt_in_review(plan, snapshot)
-            self.assertTrue(verified.can_execute)
-            self.assertIsNotNone(verified.migration_environment_binding)
-            core, resolve, runtime = self.opt_in_review(self.build(), snapshot)
-            self.assertFalse(core.can_execute)
+        verified, _, _ = self.opt_in_review(plan, snapshot)
+        self.assertTrue(verified.can_execute)
+        self.assertIsNotNone(verified.migration_environment_binding)
+        combined = self.build(selected={'example-plugin': '2.0'}, inventory_packages=plan.source.inventory.packages,
+                              enabled=('example_plugin',))
+        for candidate in (self.build(), combined):
+            refused, resolve, runtime = self.opt_in_review(candidate, snapshot)
+            self.assertFalse(refused.can_execute)
+            self.assertIn('Core and combined upgrades with external credentials are not supported', refused.blockers)
             resolve.assert_not_called()
             runtime.assert_not_called()
-        blocked, _, _ = self.opt_in_review(plan, snapshot)
+        with patch('netbox_ops.upgrade_preflight._MIGRATION_PLAN_EXECUTION_ENABLED', False):
+            blocked, _, _ = self.opt_in_review(plan, snapshot)
         self.assertFalse(blocked.can_execute)
         self.assertIn('Migration environment execution is not yet enabled', blocked.blockers)
 
@@ -394,7 +398,7 @@ class DependencyReviewTests(unittest.TestCase):
         self.ltree.return_value = LtreeEvidence('installed', identity='a' * 64)
         verified, _, _ = self.opt_in_review(plan, snapshot)
         self.assertNotIn('PostgreSQL ltree prerequisites or database identity unverified', verified.blockers)
-        self.assertFalse(verified.can_execute)
+        self.assertTrue(verified.can_execute)
         self.assertEqual(verified.dependency_reviews[0].ltree_identity, 'a' * 64)
         self.assertEqual(verified.dependency_reviews[0].resolution.status, 'passed')
 

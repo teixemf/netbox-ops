@@ -32,10 +32,9 @@ from .upgrade_process import ManagedProcessError, UpgradeInterrupted, check_canc
 from .upgrade_diagnostics import CommandFailure
 
 
-# The opt-in plan blocker and this separate executor gate remain in place
-# until Phase A disposable lifecycle and security validation is complete.
+# Enforce plugin-only opt-in execution independently of plan eligibility.
 # No CLI, configuration or environment override is provided.
-_MIGRATION_EXECUTION_ENABLED = False
+_MIGRATION_EXECUTION_ENABLED = True
 
 
 # Only fixed, reviewed backend messages may be included in a recovery diagnostic.

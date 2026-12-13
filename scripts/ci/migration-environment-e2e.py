@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Real Phase A tests, only inside an independently provisioned CI overlay.
 
-No credential, runtime identity tag or exception text is emitted. The only
-execution switches patched in-process are the two existing private false
-activation gates. Failure scenarios wrap real maintenance boundaries, never
-replace their results. The overlay is discarded by the host.
+No credential, runtime identity tag or exception text is emitted. Positive
+paths use the shipped defaults. Only refusal checks disable a gate in process.
+Failure scenarios wrap real maintenance boundaries and preserve their results.
+The host discards the overlay.
 """
 from __future__ import annotations
 
@@ -540,52 +540,52 @@ def exercise_pre47_admin():
             "SELECT nspacl::text FROM pg_namespace WHERE nspname='public'",
         )
         before = tuple(sql(statement) for statement in privileges)
-        require(not admin._MIGRATION_LTREE_ADMIN_ENABLED, 'production admin gate false')
-        dormant = admin.build_ltree_review(cfg)
-        require(dormant.evidence.status == 'permission' and dormant.fingerprint is None
-                and dormant.migration_environment_binding is None, 'disabled admin review')
-        require('Migration environment execution is not yet enabled' in denied(dormant, 'disabled'),
-                'independent admin refusal')
-        with patch.object(admin, '_MIGRATION_LTREE_ADMIN_ENABLED', True):
-            PHASE = 'real opt-in administrative review'
-            review = admin.build_ltree_review(cfg)
-            require(review.evidence.status == 'permission' and review.fingerprint
-                    and review.evidence.admin_port and review.migration_environment_binding is not None,
-                    'exact local administrative eligibility')
-            for language in ('en', 'pt'):
-                no_leak(('\n'.join(admin.ltree_review_lines(
-                    review, Translator(language), localized=True)) + repr(review)).encode())
-            require('Root and exact ltree installation approval' in denied(review, 'incorrect'),
-                    'wrong administrative fingerprint refused')
-            private_write(MIGRATION_SOURCE, source_bytes(wrong))
-            try:
-                require('PostgreSQL ltree target changed after approval' in denied(review, review.fingerprint),
-                        'rotated administrative approval refused')
-            finally:
-                private_write(MIGRATION_SOURCE, original)
-            require(extension_count() == b'0' and not list(cfg.backup_directory.iterdir())
-                    and timestamps() == initial, 'no DDL or backup before approval')
-            require(admin.build_ltree_review(cfg) == review, 'restored administrative approval stable')
-            PHASE = 'real opt-in administrative installation'
-            backup = admin.apply_ltree_review(cfg, review, review.fingerprint)
-            require(backup.parent == cfg.backup_directory and backup.is_file(), 'actual DB backup')
-            for path in (backup, Path(str(backup) + '.json')):
-                info = path.lstat()
-                require(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0
-                        and stat.S_IMODE(info.st_mode) == 0o600, 'private administrative backup')
-            metadata = BackupManager(cfg).verify('db', backup, isolated=True)
-            require(metadata['kind'] == 'db' and metadata['database'] == cfg.database
-                    and metadata['netbox_version'] == live.version, 'verified administrative backup')
-            no_leak(Path(str(backup) + '.json').read_bytes())
-            observed = admin.build_ltree_review(cfg)
-            require(observed.evidence.status == 'installed' and observed.fingerprint is None
-                    and observed.evidence.identity == identity and extension_count() == b'1',
-                    'real ltree installed on approved database')
+        require(admin._MIGRATION_LTREE_ADMIN_ENABLED, 'shipped administrative gate enabled')
+        with patch.object(admin, '_MIGRATION_LTREE_ADMIN_ENABLED', False):
+            dormant = admin.build_ltree_review(cfg)
+            require(dormant.evidence.status == 'permission' and dormant.fingerprint is None
+                    and dormant.migration_environment_binding is None, 'disabled admin review')
+            require('Migration environment execution is not yet enabled' in denied(dormant, 'disabled'),
+                    'independent admin refusal')
+        PHASE = 'real opt-in administrative review'
+        review = admin.build_ltree_review(cfg)
+        require(review.evidence.status == 'permission' and review.fingerprint
+                and review.evidence.admin_port and review.migration_environment_binding is not None,
+                'exact local administrative eligibility')
+        for language in ('en', 'pt'):
+            no_leak(('\n'.join(admin.ltree_review_lines(
+                review, Translator(language), localized=True)) + repr(review)).encode())
+        require('Root and exact ltree installation approval' in denied(review, 'incorrect'),
+                'wrong administrative fingerprint refused')
+        private_write(MIGRATION_SOURCE, source_bytes(wrong))
+        try:
             require('PostgreSQL ltree target changed after approval' in denied(review, review.fingerprint),
-                    'stale completed administrative approval refused')
-            require(tuple(sql(statement) for statement in privileges) == before,
-                    'no additional privilege or ownership changes')
-        require(not admin._MIGRATION_LTREE_ADMIN_ENABLED, 'administrative gate restored')
+                    'rotated administrative approval refused')
+        finally:
+            private_write(MIGRATION_SOURCE, original)
+        require(extension_count() == b'0' and not list(cfg.backup_directory.iterdir())
+                and timestamps() == initial, 'no DDL or backup before approval')
+        require(admin.build_ltree_review(cfg) == review, 'restored administrative approval stable')
+        PHASE = 'real opt-in administrative installation'
+        backup = admin.apply_ltree_review(cfg, review, review.fingerprint)
+        require(backup.parent == cfg.backup_directory and backup.is_file(), 'actual DB backup')
+        for path in (backup, Path(str(backup) + '.json')):
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0
+                    and stat.S_IMODE(info.st_mode) == 0o600, 'private administrative backup')
+        metadata = BackupManager(cfg).verify('db', backup, isolated=True)
+        require(metadata['kind'] == 'db' and metadata['database'] == cfg.database
+                and metadata['netbox_version'] == live.version, 'verified administrative backup')
+        no_leak(Path(str(backup) + '.json').read_bytes())
+        observed = admin.build_ltree_review(cfg)
+        require(observed.evidence.status == 'installed' and observed.fingerprint is None
+                and observed.evidence.identity == identity and extension_count() == b'1',
+                'real ltree installed on approved database')
+        require('PostgreSQL ltree target changed after approval' in denied(review, review.fingerprint),
+                'stale completed administrative approval refused')
+        require(tuple(sql(statement) for statement in privileges) == before,
+                'no additional privilege or ownership changes')
+        require(admin._MIGRATION_LTREE_ADMIN_ENABLED, 'administrative default restored')
         require(not PENDING.exists() and timestamps() == initial and all(active(unit) for unit in UNITS),
                 'administrative path did not interrupt writers')
         require(SERVICE_SOURCE.read_bytes() == original and MIGRATION_SOURCE.read_bytes() == original
@@ -598,7 +598,7 @@ def exercise_pre47_admin():
         if LOG_PATH.exists():
             no_leak(LOG_PATH.read_bytes())
         no_leak(run('/usr/bin/journalctl', '--no-pager', '-n', '5000', '-u', UNITS[0], '-u', UNITS[1]))
-    MILESTONES.append('real opt-in administrative backup, installation, stale approval and preservation passed')
+    MILESTONES.append('backup, installation, stale approval and preservation passed with shipped admin default')
 
 
 def exercise(mode, *, rocky=False):
@@ -633,7 +633,7 @@ def exercise(mode, *, rocky=False):
         from netbox_ops import upgrade_ltree
         from netbox_ops.migration_environment import BINDING_KEY_PATH
 
-        require(not upgrade_ltree._MIGRATION_LTREE_ADMIN_ENABLED, 'administrative gate false')
+        require(upgrade_ltree._MIGRATION_LTREE_ADMIN_ENABLED, 'shipped administrative gate enabled')
         require(all(runtime.username == 'netbox' for runtime in runtimes), 'discovered netbox service role')
         key = BINDING_KEY_PATH.read_bytes()
         EXTERNAL_CANARIES.update((key, key.hex().encode()))
@@ -642,8 +642,8 @@ def exercise(mode, *, rocky=False):
     old_requirements = requirements.read_bytes()
     original_config = CONFIG.read_bytes()
     require(not list(cfg.backup_directory.iterdir()), 'empty recovery inventory')
-    require(not planner._MIGRATION_PLAN_EXECUTION_ENABLED and not executor._MIGRATION_EXECUTION_ENABLED,
-            'production gates false')
+    require(planner._MIGRATION_PLAN_EXECUTION_ENABLED and executor._MIGRATION_EXECUTION_ENABLED,
+            'shipped plan and executor gates enabled')
     caller_canary = secrets.token_hex(24)
     if values:
         CANARIES.add(caller_canary.encode())
@@ -658,15 +658,15 @@ def exercise(mode, *, rocky=False):
         if values:
             stack.enter_context(patch.dict(os.environ, {'NETBOX_DB_PASSWORD': caller_canary,
                                                         'NETBOX_SECRET_KEY': caller_canary}))
-            PHASE = 'disabled production plan'
-            dormant = review(cfg)
-            require(not dormant.can_execute and dormant.migration_environment_binding is not None
-                    and 'Migration environment execution is not yet enabled' in dormant.blockers,
-                    'default plan refusal')
-            if mode == 'external':
-                PHASE = 'disabled dashboard review'
-                render_dashboard(cfg, dormant, executable=False)
-            stack.enter_context(patch.object(planner, '_MIGRATION_PLAN_EXECUTION_ENABLED', True))
+            with patch.object(planner, '_MIGRATION_PLAN_EXECUTION_ENABLED', False):
+                PHASE = 'disabled plan gate'
+                dormant = review(cfg)
+                require(not dormant.can_execute and dormant.migration_environment_binding is not None
+                        and 'Migration environment execution is not yet enabled' in dormant.blockers,
+                        'independent plan refusal')
+                if mode == 'external':
+                    PHASE = 'disabled dashboard review'
+                    render_dashboard(cfg, dormant, executable=False)
         PHASE = 'real approval'
         plan = verified_review(cfg)
         if rocky:
@@ -677,9 +677,9 @@ def exercise(mode, *, rocky=False):
             render_dashboard(cfg, plan, executable=True)
             MILESTONES.append('EN/PT compact and wide dashboard and review cancellation passed')
         if values:
-            require('Migration environment execution is not yet enabled' in expect_rejection(cfg, plan),
-                    'independent executor refusal')
-            stack.enter_context(patch.object(executor, '_MIGRATION_EXECUTION_ENABLED', True))
+            with patch.object(executor, '_MIGRATION_EXECUTION_ENABLED', False):
+                require('Migration environment execution is not yet enabled' in expect_rejection(cfg, plan),
+                        'independent executor refusal')
             if mode == 'external' or rocky:
                 PHASE = 'bad missing and unsafe source'
                 for kind in ('wrong', 'missing-variable', 'missing-file', 'unsafe-mode'):
@@ -817,11 +817,13 @@ def exercise(mode, *, rocky=False):
             require(f'{PLUGIN}=={NEW}'.encode() in requirements.read_bytes(), 'exact pin updated')
             MILESTONES.append('real upgrade, backup verification and restart passed')
     PHASE = 'invariants and credential redaction'
-    require(not planner._MIGRATION_PLAN_EXECUTION_ENABLED and not executor._MIGRATION_EXECUTION_ENABLED,
-            'private gates restored')
+    require(planner._MIGRATION_PLAN_EXECUTION_ENABLED and executor._MIGRATION_EXECUTION_ENABLED,
+            'shipped plan and executor defaults restored')
+    if values:
+        MILESTONES.append('shipped plan and executor defaults exercised, disabled gates refused')
     if rocky:
-        require(not upgrade_ltree._MIGRATION_LTREE_ADMIN_ENABLED, 'administrative gate remains false')
-        MILESTONES.append('service and migration database identity verified; all three gates remain false')
+        require(upgrade_ltree._MIGRATION_LTREE_ADMIN_ENABLED, 'administrative gate remains enabled')
+        MILESTONES.append('service and migration database identity verified with all three gates enabled')
     require(run('/usr/bin/git', '-C', str(ROOT), 'rev-parse', 'HEAD') == commit
             and CONFIG.read_bytes() == original_config, 'core and configuration unchanged')
     PHASE = 'data and media preservation'
