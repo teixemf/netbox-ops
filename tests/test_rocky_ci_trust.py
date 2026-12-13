@@ -4,6 +4,7 @@ import builtins
 import hashlib
 import io
 import json
+import os
 import re
 import runpy
 import subprocess
@@ -352,71 +353,112 @@ class RoutingTests(unittest.TestCase):
                 with self.subTest(code=code, output=output), self.assertRaises(AssertionError):
                     collected(unit)
 
-    def test_native_ldap_import_requires_new_executable_libraries_and_sasl_capability(self):
-        native = runpy.run_path(str(ROOT / "scripts/ci/rocky-native-boundaries.py"))
-        probe = native["LDAP_IMPORT_PROBE"]
-        openldap = b"1000-2000 r-xp 00000000 08:02 1 /usr/lib64/libldap.so.2.0.200\n"
-        sasl = b"3000-4000 r-xp 00000000 08:02 2 /usr/lib64/libsasl2.so.3.0.0\n"
-        extension = SimpleNamespace(__file__=str(Path(sys.prefix) / "lib/_ldap.so"))
+    def test_ldap_direct_dependency_requires_the_exact_rocky_abi(self):
+        verify = runpy.run_path(str(ROOT / "scripts/ci/rocky-native-boundaries.py"))["verify_ldap_abi"]
+        needed = b" 0x0000000000000001 (NEEDED)  Shared library: [libldap.so.2]\n"
+        verify(needed + needed.replace(b"libldap", b"liblber"))
+        wrong = needed.replace(b".so.2", b".so.20")
+        for link in (b"", wrong, needed + wrong, needed.replace(b"NEEDED", b"SONAME"),
+                     needed.replace(b"libldap", b"libldap_r"), needed.replace(b"libldap", b"/tmp/libldap")):
+            with self.subTest(link=link), self.assertRaises(AssertionError):
+                verify(link)
 
-        cases = (
-            ("both mapped", b"", openldap + sasl, 1, "ok"),
-            ("older OpenLDAP basename", b"", openldap.replace(b"libldap.so.2", b"libldap-2.5.so.0") + sasl, 1, "ok"),
-            ("missing SASL capability", b"", openldap + sasl, 0, "sasl-capability"),
-            ("missing SASL library", b"", openldap, 1, "sasl-mapping"),
-            ("missing OpenLDAP library", b"", sasl, 1, "openldap-mapping"),
-            ("SASL mapped before import", sasl, openldap + sasl, 1, "sasl-mapping"),
-            ("SASL mapping lacks execute permission", b"", openldap + sasl.replace(b"r-xp", b"r--p"), 1, "sasl-mapping"),
-            ("SASL basename is a lookalike", b"", openldap + sasl.replace(b"libsasl2", b"other-libsasl2"), 1, "sasl-mapping"),
-        )
-        for case, before, after, capability, outcome in cases:
-            ldap = SimpleNamespace(__version__="3.4.8", SASL_AVAIL=capability)
-            with (self.subTest(case=case), patch.dict(sys.modules, _ldap=extension, ldap=ldap),
-                  redirect_stdout(io.StringIO()) as log,
-                  patch.object(Path, "read_bytes", side_effect=[before, after]) as maps):
-                if outcome == "ok":
-                    exec(probe, {})
-                else:
-                    with self.assertRaises(SystemExit) as failure:
-                        exec(probe, {})
-                    self.assertEqual(failure.exception.code, 1)
-                self.assertEqual(log.getvalue(), outcome + "\n")
+    _initial = b"0100-0200 rw-p 00000000 00:00 0 [heap]\n"
+    _openldap = b"1000-2000 r-xp 00000000 08:0a 11 /usr/lib64/libldap.so.2.0.200\n"
+    _sasl = b"3000-4000 r-xp 00000000 08:0a 12 /usr/lib64/libsasl2.so.3.0.0\n"
+
+    @staticmethod
+    def _library(inode, *, device=os.makedev(8, 10), mode=0o100755, uid=0, directory="/usr/lib64"):
+        info = SimpleNamespace(st_dev=device, st_ino=inode, st_mode=mode, st_uid=uid)
+        return SimpleNamespace(parent=Path(directory), stat=lambda: info)
+
+    def _check_ldap_probe(self, outcome, *, before=_initial, after=_openldap + _sasl, targets=None,
+                          capability=1, version="3.4.8", origin=None, fail_import=None):
+        probe = runpy.run_path(str(ROOT / "scripts/ci/rocky-native-boundaries.py"))["LDAP_IMPORT_PROBE"]
+        extension = SimpleNamespace(__file__=origin or str(Path(sys.prefix) / "lib/_ldap.so"))
+        ldap = SimpleNamespace(__version__=version, SASL_AVAIL=capability)
+        real_import = builtins.__import__
+        if targets is None:
+            targets = [self._library(11), self._library(12)] * 2
+
+        def observe_import(name, *args, **kwargs):
+            if name == fail_import:
+                raise ImportError("private import error")
+            if name in ("_ldap", "ldap"):
+                self.assertEqual(maps.call_count, 1 if name == "_ldap" else 2)
+            return real_import(name, *args, **kwargs)
+
+        with (patch.dict(sys.modules, _ldap=extension, ldap=ldap), redirect_stdout(io.StringIO()) as log,
+              patch.object(Path, "resolve", autospec=True, side_effect=targets) as resolve,
+              patch.object(Path, "read_bytes", side_effect=[before, after]) as maps,
+              patch.object(builtins, "__import__", observe_import)):
+            if outcome == "ok":
+                exec(probe, {})
                 self.assertEqual(maps.call_count, 2)
+                self.assertEqual([call.args[0] for call in resolve.call_args_list],
+                                 [Path("/usr/lib64/libldap.so.2"), Path("/usr/lib64/libsasl2.so.3")] * 2)
+                self.assertTrue(all(call.kwargs == {"strict": True} for call in resolve.call_args_list))
+            else:
+                with self.assertRaises(SystemExit) as failure:
+                    exec(probe, {})
+                self.assertEqual(failure.exception.code, 1)
+            self.assertEqual(log.getvalue(), outcome + "\n")
+
+    def test_native_ldap_import_requires_new_executable_libraries_and_sasl_capability(self):
+        ldap, sasl = self._openldap, self._sasl
+        self._check_ldap_probe("ok")
+        self._check_ldap_probe("ok", after=ldap.replace(b"libldap.", b"libldap_r.") + sasl)
+        self._check_ldap_probe("sasl-capability", capability=0)
+        self._check_ldap_probe("openldap-preexisting", before=ldap)
+        self._check_ldap_probe("sasl-preexisting", before=sasl.replace(b"r-xp", b"r--p"))
+        self._check_ldap_probe("sasl-mapping", after=ldap)
+        self._check_ldap_probe("openldap-mapping", after=sasl)
+        for old, new in ((b"08:0a", b"09:0a"), (b"08:0a", b"08:0b"), (b" 12 ", b" 13 "),
+                         (b" 12 ", b" 0 "), (b"r-xp", b"r--p")):
+            with self.subTest(replacement=new):
+                self._check_ldap_probe("sasl-mapping", after=ldap + sasl.replace(old, new))
+        for bad in (sasl.rstrip() + b" (deleted)\n", sasl.split(b" /")[0] + b"\n",
+                    sasl.replace(b"08:0a", b"08:zz"), sasl.replace(b"r-xp", b"xxxp"),
+                    sasl.replace(b"3000-4000", b"4000-3000"), sasl.rstrip()):
+            with self.subTest(mapping=bad):
+                self._check_ldap_probe("maps-read", after=ldap + sasl + bad)
+
+    def test_native_ldap_same_file_hardlink_and_symlink(self):
+        with tempfile.TemporaryDirectory() as work:
+            target = Path(work, "libldap.so.2.0.200")
+            target.touch()
+            alias = Path(work, "libldap_r.so.2.0.200")
+            alias.hardlink_to(target)
+            abi = Path(work, "libldap.so.2")
+            abi.symlink_to(target)
+            info = abi.resolve(strict=True).stat()
+            # Simulate Rocky ownership/location but take both identities from the filesystem.
+            targets = [self._library(info.st_ino, device=info.st_dev), self._library(12)] * 2
+            mapped = alias.stat()
+            device = f"{os.major(mapped.st_dev):02x}:{os.minor(mapped.st_dev):02x}"
+            row = f"1000-2000 r-xp 00000000 {device} {mapped.st_ino} {alias}\n".encode()
+            self._check_ldap_probe("ok", after=row + self._sasl, targets=targets)
+
+    def test_native_ldap_requires_stable_trusted_system_files(self):
+        ldap, sasl = self._library(11), self._library(12)
+        for bad in (FileNotFoundError("private"), self._library(0), self._library(11, uid=1),
+                    self._library(11, mode=0o040755), self._library(11, mode=0o100775),
+                    self._library(11, mode=0o100757), self._library(11, directory="/tmp")):
+            with self.subTest(target=bad):
+                self._check_ldap_probe("openldap-identity", targets=[bad])
+        self._check_ldap_probe("sasl-identity", targets=[ldap, ldap])
+        self._check_ldap_probe("openldap-identity", targets=[ldap, sasl, self._library(13)])
+        self._check_ldap_probe("sasl-identity", targets=[ldap, sasl, ldap, self._library(12, device=1)])
 
     def test_native_ldap_child_classifies_import_origin_version_and_map_exceptions(self):
-        probe = runpy.run_path(str(ROOT / "scripts/ci/rocky-native-boundaries.py"))["LDAP_IMPORT_PROBE"]
-        extension = SimpleNamespace(__file__=str(Path(sys.prefix) / "lib/_ldap.so"))
-        ldap = SimpleNamespace(__version__="3.4.8", SASL_AVAIL=1)
-        real_import = builtins.__import__
-
         for module, outcome in (("_ldap", "native-import"), ("ldap", "wrapper-import"), ("re", "unexpected")):
-            def failing_import(name, *args, **kwargs):
-                if name == module:
-                    raise ImportError("private import error")
-                return real_import(name, *args, **kwargs)
-
-            with (self.subTest(outcome=outcome), patch.dict(sys.modules, _ldap=extension, ldap=ldap),
-                  patch.object(Path, "read_bytes", return_value=b""),
-                  patch.object(builtins, "__import__", failing_import), redirect_stdout(io.StringIO()) as log,
-                  self.assertRaises(SystemExit) as failure):
-                exec(probe, {})
-            self.assertEqual(failure.exception.code, 1)
-            self.assertEqual(log.getvalue(), outcome + "\n")
-
-        cases = (
-            ("maps-read", [OSError("private map error")], extension, ldap),
-            ("maps-read", [b"", OSError("private map error")], extension, ldap),
-            ("version", [b"", b""], extension, SimpleNamespace(__version__="private version")),
-            ("origin", [b"", b""], SimpleNamespace(__file__="/outside-venv/private.so"), ldap),
-        )
-        for outcome, maps, native_module, wrapper in cases:
-            with (self.subTest(outcome=outcome, reads=len(maps)),
-                  patch.dict(sys.modules, _ldap=native_module, ldap=wrapper),
-                  patch.object(Path, "read_bytes", side_effect=maps), redirect_stdout(io.StringIO()) as log,
-                  self.assertRaises(SystemExit) as failure):
-                exec(probe, {})
-            self.assertEqual(failure.exception.code, 1)
-            self.assertEqual(log.getvalue(), outcome + "\n")
+            with self.subTest(outcome=outcome):
+                self._check_ldap_probe(outcome, fail_import=module)
+        self._check_ldap_probe("maps-read", before=OSError("private map error"))
+        self._check_ldap_probe("maps-read", after=OSError("private map error"))
+        self._check_ldap_probe("maps-read", before=b"")
+        self._check_ldap_probe("version", version="private version")
+        self._check_ldap_probe("origin", origin="/outside-venv/private.so")
 
     def test_native_ldap_parent_requires_exact_success_or_a_fixed_failure_outcome(self):
         native = runpy.run_path(str(ROOT / "scripts/ci/rocky-native-boundaries.py"))

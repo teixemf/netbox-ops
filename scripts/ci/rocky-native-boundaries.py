@@ -190,27 +190,61 @@ print("controlled transient native descendant passed")
 # Run inside the existing fresh venv. Snapshot around the native import alone
 # so a library mapped at startup or by the Python wrapper cannot count.
 LDAP_IMPORT_PROBE = r"""
-def executable_libraries():
-    libraries = set()
-    for line in Path('/proc/self/maps').read_bytes().splitlines():
-        fields = line.split(maxsplit=5)
-        if (len(fields) == 6 and fields[1][2:3] == b'x'
-                and fields[4] != b'0' and fields[5].startswith(b'/')):
-            libraries.add(fields[5].rsplit(b'/', 1)[-1])
-    return libraries
+def library_identity(abi):
+    directory = Path('/usr/lib64')
+    target = (directory / abi).resolve(strict=True)
+    assert target.parent == directory
+    info = target.stat()
+    assert stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+    assert info.st_ino > 0
+    return os.major(info.st_dev), os.minor(info.st_dev), info.st_ino
+
+def mappings(expected):
+    # Count any pre-existing segment, but require executable code after import.
+    mapped = {}
+    data = Path('/proc/self/maps').read_bytes()
+    assert data.endswith(b'\n')
+    for line in data.splitlines():
+        match = re.fullmatch(
+            rb'([0-9a-f]+)-([0-9a-f]+) ([r-][w-][x-][ps]) [0-9a-f]+ '
+            rb'([0-9a-f]+):([0-9a-f]+) ([0-9]+)(?: +(.*))?', line)
+        assert match is not None
+        start, end, perms, major, minor, inode, path = match.groups()
+        assert int(start, 16) < int(end, 16)
+        identity = int(major, 16), int(minor, 16), int(inode)
+        if identity in expected:
+            assert path and path.startswith(b'/') and not path.endswith(b' (deleted)')
+            mapped[identity] = mapped.get(identity, False) or perms[2:3] == b'x'
+    return mapped
 
 outcome = 'unexpected'
 try:
+    import os
     import re
+    import stat
     import sys
     from pathlib import Path
 
+    outcome = 'openldap-identity'
+    openldap = library_identity('libldap.so.2')
+    outcome = 'sasl-identity'
+    sasl = library_identity('libsasl2.so.3')
+    assert openldap != sasl
+    expected = (openldap, sasl)
     outcome = 'maps-read'
-    before = executable_libraries()
+    before = mappings(expected)
+    outcome = 'openldap-preexisting'
+    assert openldap not in before
+    outcome = 'sasl-preexisting'
+    assert sasl not in before
     outcome = 'native-import'
     import _ldap
     outcome = 'maps-read'
-    loaded = executable_libraries() - before
+    loaded = mappings(expected)
+    outcome = 'openldap-identity'
+    assert library_identity('libldap.so.2') == openldap
+    outcome = 'sasl-identity'
+    assert library_identity('libsasl2.so.3') == sasl
     outcome = 'wrapper-import'
     import ldap
 
@@ -221,9 +255,9 @@ try:
     outcome = 'sasl-capability'
     assert ldap.SASL_AVAIL
     outcome = 'openldap-mapping'
-    assert any(re.fullmatch(rb'libldap(?:-[0-9.]+)?\.so(?:\.[0-9]+)*', name) for name in loaded)
+    assert loaded.get(openldap)
     outcome = 'sasl-mapping'
-    assert any(re.fullmatch(rb'libsasl2\.so(?:\.[0-9]+)*', name) for name in loaded)
+    assert loaded.get(sasl)
 except Exception:
     print(outcome)
     raise SystemExit(1) from None
@@ -233,6 +267,7 @@ print('ok')
 LDAP_IMPORT_FAILURES = {
     f'{outcome}\n'.encode(): outcome for outcome in (
         'native-import', 'wrapper-import', 'maps-read', 'version', 'origin',
+        'openldap-identity', 'sasl-identity', 'openldap-preexisting', 'sasl-preexisting',
         'sasl-capability', 'openldap-mapping', 'sasl-mapping', 'unexpected',
     )
 }
@@ -428,6 +463,12 @@ def collected(unit):
     assert sorted(result.stdout.splitlines()) == [b'ActiveState=inactive', b'LoadState=not-found']
 
 
+def verify_ldap_abi(link):
+    needed = re.findall(rb'\(NEEDED\)[^\n\[]*\[([^\]\n]+)\]', link)
+    ldap = [name for name in needed if name.rsplit(b'/', 1)[-1].startswith(b'libldap')]
+    assert ldap == [b'libldap.so.2']
+
+
 def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
     global PHASE
     PHASE = 'LDAP launcher and wheel build'
@@ -460,7 +501,7 @@ def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
         elf = work / 'ldap-built.so'
         elf.write_bytes(binary)
         link = checked(['/usr/bin/readelf', '-d', str(elf)])
-        assert re.search(rb'\(NEEDED\)[^\n]*\[libldap[^]]*\.so[^]]*\]', link)
+        verify_ldap_abi(link)
         with wheel.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         print(f'PASS: actual isolated python-ldap 3.4.8 wheel SHA-256 {digest}', flush=True)
