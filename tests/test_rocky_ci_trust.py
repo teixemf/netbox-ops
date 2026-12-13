@@ -1,5 +1,6 @@
 """Offline tests for the CI-only Rocky trust acquisition contract."""
 
+import builtins
 import hashlib
 import io
 import json
@@ -12,7 +13,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.ci import rocky_ci_trust as trust
 from scripts.ci import test_scope
@@ -359,25 +360,91 @@ class RoutingTests(unittest.TestCase):
         extension = SimpleNamespace(__file__=str(Path(sys.prefix) / "lib/_ldap.so"))
 
         cases = (
-            ("both mapped", b"", openldap + sasl, 1, True),
-            ("older OpenLDAP basename", b"", openldap.replace(b"libldap.so.2", b"libldap-2.5.so.0") + sasl, 1, True),
-            ("missing SASL capability", b"", openldap + sasl, 0, False),
-            ("missing SASL library", b"", openldap, 1, False),
-            ("missing OpenLDAP library", b"", sasl, 1, False),
-            ("SASL mapped before import", sasl, openldap + sasl, 1, False),
-            ("SASL mapping lacks execute permission", b"", openldap + sasl.replace(b"r-xp", b"r--p"), 1, False),
-            ("SASL basename is a lookalike", b"", openldap + sasl.replace(b"libsasl2", b"other-libsasl2"), 1, False),
+            ("both mapped", b"", openldap + sasl, 1, "ok"),
+            ("older OpenLDAP basename", b"", openldap.replace(b"libldap.so.2", b"libldap-2.5.so.0") + sasl, 1, "ok"),
+            ("missing SASL capability", b"", openldap + sasl, 0, "sasl-capability"),
+            ("missing SASL library", b"", openldap, 1, "sasl-mapping"),
+            ("missing OpenLDAP library", b"", sasl, 1, "openldap-mapping"),
+            ("SASL mapped before import", sasl, openldap + sasl, 1, "sasl-mapping"),
+            ("SASL mapping lacks execute permission", b"", openldap + sasl.replace(b"r-xp", b"r--p"), 1, "sasl-mapping"),
+            ("SASL basename is a lookalike", b"", openldap + sasl.replace(b"libsasl2", b"other-libsasl2"), 1, "sasl-mapping"),
         )
-        for case, before, after, capability, valid in cases:
+        for case, before, after, capability, outcome in cases:
             ldap = SimpleNamespace(__version__="3.4.8", SASL_AVAIL=capability)
             with (self.subTest(case=case), patch.dict(sys.modules, _ldap=extension, ldap=ldap),
+                  redirect_stdout(io.StringIO()) as log,
                   patch.object(Path, "read_bytes", side_effect=[before, after]) as maps):
-                if valid:
+                if outcome == "ok":
                     exec(probe, {})
                 else:
-                    with self.assertRaises(AssertionError):
+                    with self.assertRaises(SystemExit) as failure:
                         exec(probe, {})
+                    self.assertEqual(failure.exception.code, 1)
+                self.assertEqual(log.getvalue(), outcome + "\n")
                 self.assertEqual(maps.call_count, 2)
+
+    def test_native_ldap_child_classifies_import_origin_version_and_map_exceptions(self):
+        probe = runpy.run_path(str(ROOT / "scripts/ci/rocky-native-boundaries.py"))["LDAP_IMPORT_PROBE"]
+        extension = SimpleNamespace(__file__=str(Path(sys.prefix) / "lib/_ldap.so"))
+        ldap = SimpleNamespace(__version__="3.4.8", SASL_AVAIL=1)
+        real_import = builtins.__import__
+
+        for module, outcome in (("_ldap", "native-import"), ("ldap", "wrapper-import"), ("re", "unexpected")):
+            def failing_import(name, *args, **kwargs):
+                if name == module:
+                    raise ImportError("private import error")
+                return real_import(name, *args, **kwargs)
+
+            with (self.subTest(outcome=outcome), patch.dict(sys.modules, _ldap=extension, ldap=ldap),
+                  patch.object(Path, "read_bytes", return_value=b""),
+                  patch.object(builtins, "__import__", failing_import), redirect_stdout(io.StringIO()) as log,
+                  self.assertRaises(SystemExit) as failure):
+                exec(probe, {})
+            self.assertEqual(failure.exception.code, 1)
+            self.assertEqual(log.getvalue(), outcome + "\n")
+
+        cases = (
+            ("maps-read", [OSError("private map error")], extension, ldap),
+            ("maps-read", [b"", OSError("private map error")], extension, ldap),
+            ("version", [b"", b""], extension, SimpleNamespace(__version__="private version")),
+            ("origin", [b"", b""], SimpleNamespace(__file__="/outside-venv/private.so"), ldap),
+        )
+        for outcome, maps, native_module, wrapper in cases:
+            with (self.subTest(outcome=outcome, reads=len(maps)),
+                  patch.dict(sys.modules, _ldap=native_module, ldap=wrapper),
+                  patch.object(Path, "read_bytes", side_effect=maps), redirect_stdout(io.StringIO()) as log,
+                  self.assertRaises(SystemExit) as failure):
+                exec(probe, {})
+            self.assertEqual(failure.exception.code, 1)
+            self.assertEqual(log.getvalue(), outcome + "\n")
+
+    def test_native_ldap_parent_requires_exact_success_or_a_fixed_failure_outcome(self):
+        native = runpy.run_path(str(ROOT / "scripts/ci/rocky-native-boundaries.py"))
+        verify = native["verify_ldap_import"]
+        checked = Mock(return_value=b"ok\n")
+        with patch.dict(verify.__globals__, checked=checked):
+            verify("python")
+        checked.assert_called_once_with(["python", "-I", "-c", native["LDAP_IMPORT_PROBE"]])
+
+        cases = (
+            (0, b"", "invalid-outcome"), (0, b"ok\nprivate", "invalid-outcome"),
+            (0, b"origin\n", "invalid-outcome"), (1, b"", "invalid-outcome"),
+            (1, b"private\n", "invalid-outcome"), (1, b"native-import\nprivate\n", "invalid-outcome"),
+            (1, b" " * 100, "invalid-outcome"), (1, b"ok\n", "invalid-outcome"),
+            (2, b"native-import\n", "invalid-outcome"),
+            *((1, output, outcome) for output, outcome in native["LDAP_IMPORT_FAILURES"].items()),
+        )
+        for returncode, output, outcome in cases:
+            checked = Mock(return_value=output)
+            if returncode:
+                checked.side_effect = subprocess.CalledProcessError(returncode, "private command", output=output,
+                                                                    stderr=b"private error")
+            with (self.subTest(returncode=returncode, output=output), patch.dict(verify.__globals__, checked=checked),
+                  redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit) as failure):
+                verify("python")
+            self.assertEqual(failure.exception.code, 1)
+            status = f" status={returncode}" if returncode else ""
+            self.assertEqual(log.getvalue(), f"FAIL: Rocky native boundary / guard{status} outcome={outcome}\n")
 
     def test_pre47_setup_reports_only_fixed_outcomes(self):
         path = ROOT / "scripts/ci/migration-environment-e2e.py"
@@ -389,6 +456,58 @@ class RoutingTests(unittest.TestCase):
         fixture = path.read_text().split("def exercise_pre47_admin():", 1)[1]
         stages = re.findall(r"^    PHASE = 'pre-4\.7 fixture (.+)'$", fixture, re.MULTILINE)
         self.assertEqual(stages, ["configuration", "health", "timestamps", "service runtime", "sentinels"])
+
+    def test_pre47_systemctl_classification_preserves_configuration_commands_and_timeout(self):
+        from netbox_ops import config, migration_environment
+
+        fixture = runpy.run_path(str(ROOT / "scripts/ci/migration-environment-e2e.py"))
+        configure = fixture["configure"]
+        phase = "pre-4.7 fixture configuration"
+        units = fixture["UNITS"]
+        commands = (("/usr/bin/systemctl", "stop", *reversed(units)),
+                    ("/usr/bin/systemctl", "daemon-reload"), ("/usr/bin/systemctl", "start", *units))
+        env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"}
+        source = (f"DATABASES = {{'default': {{'PASSWORD': {'a' * 48!r}}}}}\n"
+                  f"SECRET_KEY = {'b' * 48!r}\nAPI_TOKEN_PEPPERS = {{1: {'c' * 48!r}}}\n")
+        cases = ((True, None), (True, "stop"), (True, "daemon-reload"), (True, "start"), (False, "start"))
+        for pre47, failing in cases:
+            with self.subTest(pre47=pre47, failing=failing), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                configuration = root / "configuration.py"
+                configuration.write_text(source)
+                policy = root / "policy.json"
+                settings = dict(CONFIG=configuration, CI_ROOT=root / "private", POLICY=policy,
+                                SERVICE_SOURCE=root / "service", MIGRATION_SOURCE=root / "migration",
+                                CANARIES=set(), EXTERNAL_CANARIES=set(), PHASE=phase,
+                                Path=Mock(return_value=root), private_write=Mock())
+                seen = []
+
+                def run(command, **kwargs):
+                    action = command[1]
+                    seen.append(configure.__globals__["PHASE"])
+                    self.assertEqual(kwargs, dict(check=True, capture_output=True, timeout=60, env=env))
+                    if action == failing:
+                        raise subprocess.TimeoutExpired(command, 60, output=b"private")
+                    return subprocess.CompletedProcess(command, 0, stdout=b"")
+
+                with (patch.dict(configure.__globals__, settings), patch.object(config, "CONFIG_PATH", policy),
+                      patch.object(config, "load_config", return_value="configuration") as load,
+                      patch.object(migration_environment, "initialize_binding_key", return_value=True),
+                      patch.object(subprocess, "run", side_effect=run) as call):
+                    if failing is None:
+                        self.assertEqual(configure("hybrid", pre47=pre47)[0], "configuration")
+                        load.assert_called_once_with(policy)
+                    else:
+                        with self.assertRaises(subprocess.TimeoutExpired) as failure:
+                            configure("hybrid", pre47=pre47)
+                        self.assertEqual(fixture["pre47_setup_outcome"](failure.exception), " outcome=timeout")
+                        load.assert_not_called()
+                    final_phase = f"{phase} systemctl {failing}" if failing and pre47 else phase
+                    self.assertEqual(configure.__globals__["PHASE"], final_phase)
+                actions = [command[1] for command in commands]
+                expected = commands if failing is None else commands[:actions.index(failing) + 1]
+                self.assertEqual([item.args[0] for item in call.call_args_list], list(expected))
+                self.assertEqual(seen, [f"{phase} systemctl {c[1]}" if pre47 else phase for c in expected])
 
     def test_qemu_boot_error_emits_only_a_bounded_host_category(self):
         host = (ROOT / "scripts/ci/rocky-vm-host.sh").read_text()

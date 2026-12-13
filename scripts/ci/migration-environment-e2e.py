@@ -146,10 +146,19 @@ def source_bytes(values):
     return ''.join(f'{name}={value}\n' for name, value in sorted(values.items())).encode()
 
 
-def configure(mode):
+def configure(mode, *, pre47=False):
     """Move real fixture values, not the database role, to two private sources."""
     from netbox_ops.config import CONFIG_PATH, load_config
     from netbox_ops.migration_environment import initialize_binding_key
+
+    def systemctl(action, *units):
+        global PHASE
+        previous = PHASE
+        if pre47:
+            PHASE = f'pre-4.7 fixture configuration systemctl {action}'
+        run('/usr/bin/systemctl', action, *units)
+        if pre47:
+            PHASE = previous
 
     tree = ast.parse(CONFIG.read_text())
     databases = assignment(tree, 'DATABASES').value
@@ -187,7 +196,7 @@ def configure(mode):
     tree.body.insert(0, ast.Import(names=[ast.alias(name='os')]))
     rewritten = ast.unparse(ast.fix_missing_locations(tree)) + '\n'
     require(all(value not in rewritten for value in values.values()), 'removed external literals')
-    run('/usr/bin/systemctl', 'stop', *reversed(UNITS))
+    systemctl('stop', *reversed(UNITS))
     # Preserve the fixture's existing root:netbox ownership and mode.
     CONFIG.write_text(rewritten)
     for unit in UNITS:
@@ -196,8 +205,8 @@ def configure(mode):
         dropin = directory / '90-migration-ci.conf'
         require(not dropin.exists(), 'fresh unit drop-in')
         private_write(dropin, f'[Service]\nEnvironmentFile={SERVICE_SOURCE}\n'.encode())
-    run('/usr/bin/systemctl', 'daemon-reload')
-    run('/usr/bin/systemctl', 'start', *UNITS)
+    systemctl('daemon-reload')
+    systemctl('start', *UNITS)
     return load_config(POLICY), values, original
 
 
@@ -468,7 +477,7 @@ def exercise_pre47_admin():
     from netbox_ops.upgrade_stage import resolve_base_python
 
     PHASE = 'pre-4.7 fixture configuration'
-    cfg, values, original = configure('hybrid')
+    cfg, values, original = configure('hybrid', pre47=True)
     PHASE = 'pre-4.7 fixture health'
     wait_health('4.4.10')
     PHASE = 'pre-4.7 fixture timestamps'

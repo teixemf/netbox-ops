@@ -190,10 +190,6 @@ print("controlled transient native descendant passed")
 # Run inside the existing fresh venv. Snapshot around the native import alone
 # so a library mapped at startup or by the Python wrapper cannot count.
 LDAP_IMPORT_PROBE = r"""
-import re
-import sys
-from pathlib import Path
-
 def executable_libraries():
     libraries = set()
     for line in Path('/proc/self/maps').read_bytes().splitlines():
@@ -203,17 +199,43 @@ def executable_libraries():
             libraries.add(fields[5].rsplit(b'/', 1)[-1])
     return libraries
 
-before = executable_libraries()
-import _ldap
-loaded = executable_libraries() - before
-import ldap
+outcome = 'unexpected'
+try:
+    import re
+    import sys
+    from pathlib import Path
 
-assert ldap.__version__ == '3.4.8'
-assert Path(_ldap.__file__).is_relative_to(Path(sys.prefix))
-assert ldap.SASL_AVAIL
-assert any(re.fullmatch(rb'libldap(?:-[0-9.]+)?\.so(?:\.[0-9]+)*', name) for name in loaded)
-assert any(re.fullmatch(rb'libsasl2\.so(?:\.[0-9]+)*', name) for name in loaded)
+    outcome = 'maps-read'
+    before = executable_libraries()
+    outcome = 'native-import'
+    import _ldap
+    outcome = 'maps-read'
+    loaded = executable_libraries() - before
+    outcome = 'wrapper-import'
+    import ldap
+
+    outcome = 'version'
+    assert ldap.__version__ == '3.4.8'
+    outcome = 'origin'
+    assert Path(_ldap.__file__).is_relative_to(Path(sys.prefix))
+    outcome = 'sasl-capability'
+    assert ldap.SASL_AVAIL
+    outcome = 'openldap-mapping'
+    assert any(re.fullmatch(rb'libldap(?:-[0-9.]+)?\.so(?:\.[0-9]+)*', name) for name in loaded)
+    outcome = 'sasl-mapping'
+    assert any(re.fullmatch(rb'libsasl2\.so(?:\.[0-9]+)*', name) for name in loaded)
+except Exception:
+    print(outcome)
+    raise SystemExit(1) from None
+print('ok')
 """
+
+LDAP_IMPORT_FAILURES = {
+    f'{outcome}\n'.encode(): outcome for outcome in (
+        'native-import', 'wrapper-import', 'maps-read', 'version', 'origin',
+        'sasl-capability', 'openldap-mapping', 'sasl-mapping', 'unexpected',
+    )
+}
 
 
 def checked(arguments, *, timeout=60, **kwargs):
@@ -237,9 +259,26 @@ def no_canaries(data):
     assert PREFIX.encode() not in data
 
 
-def report_failure(status=None):
+def report_failure(status=None, *, outcome=None):
     detail = f' status={status}' if type(status) is int and -255 <= status <= 255 else ''
+    if outcome is not None:
+        detail += f' outcome={outcome}'
     print(f'FAIL: Rocky native boundary / {PHASE}{detail}', flush=True)
+
+
+def verify_ldap_import(python):
+    try:
+        output = checked([python, '-I', '-c', LDAP_IMPORT_PROBE])
+    except subprocess.CalledProcessError as error:
+        outcome = 'invalid-outcome'
+        output = error.stdout
+        if error.returncode == 1 and isinstance(output, bytes) and len(output) <= 32:
+            outcome = LDAP_IMPORT_FAILURES.get(output, outcome)
+        report_failure(error.returncode, outcome=outcome)
+        raise SystemExit(1) from None
+    if output != b'ok\n':
+        report_failure(outcome='invalid-outcome')
+        raise SystemExit(1)
 
 
 @contextmanager
@@ -453,7 +492,7 @@ def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
     checked([*pip, 'install', '--no-index', '--no-deps', str(wheel)])
     checked([*pip, 'check'])
     PHASE = 'LDAP fresh wheel import and runtime SASL capability and linkage'
-    checked([python, '-I', '-c', LDAP_IMPORT_PROBE])
+    verify_ldap_import(python)
     print('PASS: fresh LDAP wheel import verified runtime SASL capability and native OpenLDAP/SASL linkage')
 
 
