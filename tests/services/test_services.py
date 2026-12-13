@@ -29,6 +29,59 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(all(s.healthy for s in states))
         self.assertEqual([x.args[0][1] for x in runner.call_args_list], ['show', 'show'])
 
+    def test_isolated_service_client_never_inherits_caller_environment(self):
+        runner = MagicMock(return_value=subprocess.CompletedProcess([], 0, GOOD_SYSTEMD_RESPONSE, ''))
+        config = Configuration(DEFAULT_UNITS)
+        with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'synthetic-canary',
+                                    'DBUS_SYSTEM_BUS_ADDRESS': 'synthetic-override'}), patch(
+                'netbox_ops.migration_environment.trusted_discovery_executable',
+                return_value='/usr/bin/systemctl'):
+            manager = SystemdServices(config, runner=runner, isolated=True)
+            self.assertTrue(manager.start(['netbox'])[0].healthy)
+            self.assertEqual(len(runner.call_args_list), 2)
+            for call in runner.call_args_list:
+                self.assertEqual(call.args[0][0], '/usr/bin/systemctl')
+                self.assertEqual(set(call.kwargs['env']), {'PATH', 'HOME', 'LANG'})
+                self.assertNotIn('synthetic-canary', repr(call))
+            self.assertEqual(os.environ['NETBOX_DB_PASSWORD'], 'synthetic-canary')
+            runner.reset_mock()
+            SystemdServices(config, runner=runner).status(['netbox'])
+            self.assertNotIn('env', runner.call_args.kwargs)
+
+    def test_isolated_systemd_spawn_failure_is_bounded(self):
+        for failure in (OSError('synthetic-private-exception'),
+                        subprocess.TimeoutExpired(['synthetic-private-argument'], 1)):
+            with self.subTest(failure=type(failure).__name__), patch(
+                    'netbox_ops.migration_environment.trusted_discovery_executable',
+                    return_value='/usr/bin/systemctl'):
+                runner = MagicMock(side_effect=failure)
+                manager = SystemdServices(Configuration(DEFAULT_UNITS), runner=runner, isolated=True)
+                with self.assertRaises(ServiceError) as error:
+                    manager.status(['netbox'])
+                self.assertEqual(str(error.exception), 'Isolated systemd client unavailable or timed out')
+                self.assertTrue(error.exception.__suppress_context__)
+                runner.assert_called_once()
+
+    def test_isolated_failed_clients_never_render_stdout_or_stderr(self):
+        config = Configuration(DEFAULT_UNITS)
+        cases = (
+            (lambda manager: manager.status(['netbox']), 'netbox.service: isolated systemd command failed'),
+            (lambda manager: manager.stop(['netbox', 'redis']), 'netbox.service: isolated systemd command failed'),
+            (lambda manager: manager.logs('netbox'), 'Isolated journal client failed'),
+        )
+        with patch('netbox_ops.migration_environment.trusted_discovery_executable',
+                   side_effect=lambda command: '/usr/bin/' + command):
+            for action, expected in cases:
+                with self.subTest(expected=expected):
+                    runner = MagicMock(return_value=subprocess.CompletedProcess(
+                        [], 1, 'synthetic-private-stdout', 'synthetic-private-stderr'))
+                    manager = SystemdServices(config, runner=runner, isolated=True)
+                    with self.assertRaises(ServiceError) as error:
+                        action(manager)
+                    self.assertEqual(str(error.exception), expected)
+                    runner.assert_called_once()
+                    self.assertEqual(set(runner.call_args.kwargs['env']), {'PATH', 'HOME', 'LANG'})
+
     def test_missing_unit_is_unhealthy(self):
         response = GOOD_SYSTEMD_RESPONSE.replace('loaded', 'not-found').replace('active', 'inactive')
         runner = MagicMock(return_value=subprocess.CompletedProcess([], 0, response, ''))

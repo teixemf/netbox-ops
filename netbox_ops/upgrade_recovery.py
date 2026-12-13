@@ -142,7 +142,8 @@ def _capture_quiesced_recovery(
         # The existing restore path uses _backup under the same exclusive lock.
         # Do not call backup(), which would acquire another lock and restart writers.
         manager = BackupManager(replace(cfg, backup_directory=directory))
-        report = manager._backup('combined')
+        isolation = {'isolated': True} if cfg.migration_environment is not None else {}
+        report = manager._backup('combined', **isolation)
         archive = report.path
         if (report.kind != 'combined' or archive.parent != directory
                 or not archive.name.endswith('.combined.tar.gz')):

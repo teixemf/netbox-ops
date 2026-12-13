@@ -91,7 +91,8 @@ def validate_execution_approval(
             raise UpgradeExecutionError('Plugin inventory changed during preflight')
     else:
         raise UpgradeExecutionError('Unsupported upgrade operation')
-    live = inspector(original.root)
+    options = {'isolated': True} if getattr(plan, 'migration_environment_binding', None) is not None else {}
+    live = inspector(original.root, **options)
     if (live.root != original.root or live.commit != original.commit
             or live.version != original.version or live.python != original.python
             or live.python_version != original.python_version

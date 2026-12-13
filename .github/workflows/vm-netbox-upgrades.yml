@@ -10,6 +10,12 @@ on:
       - 'netbox_ops/__init__.py'
       - '.github/workflows/ci-scope.yml'
       - 'scripts/ci/test_scope.py'
+      - 'scripts/ci/rocky_ci_trust.py'
+      - 'scripts/ci/rocky-vm-host.sh'
+      - 'scripts/ci/rocky-vm-guest.sh'
+      - 'scripts/ci/rocky-native-boundaries.py'
+      - 'scripts/ci/migration-environment-e2e.py'
+      - 'tests/test_rocky_ci_trust.py'
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -34,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(github.workflow == 'Full regression' && '["netbox","plugins","combined","cross-minor","failure","cross-minor-fresh"]' || '["netbox","plugins","combined","cross-minor","failure"]') }}
+        scenario: ${{ fromJSON(github.workflow == 'Full regression' && '["netbox","plugins","combined","cross-minor","failure","cross-minor-fresh","migration-internal","migration-external","migration-hybrid","migration-rotate-stop","migration-rotate-backup","migration-pre47-admin"]' || '["netbox","plugins","combined","cross-minor","failure","migration-internal","migration-external","migration-hybrid","migration-rotate-stop","migration-rotate-backup","migration-pre47-admin"]') }}
     env:
       NETBOX_VM_BASELINE_VERSION: ${{ matrix.scenario == 'cross-minor' && '4.4.9' || '4.7.3' }}
       NETBOX_VM_CROSS_MINOR_SOURCE: ${{ matrix.scenario == 'cross-minor' && '4.4.9' || '4.4.10' }}
@@ -47,6 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           for script in scripts/ci/netbox-vm-{host,guest,upgrade-e2e}.sh; do bash -n "$script" || exit; done
+          python3 -m py_compile scripts/ci/migration-environment-e2e.py
           source scripts/ci/netbox-vm-baseline.env
           if [[ "$NETBOX_VM_BASELINE_VERSION" == 4.4.9 ]]; then BASELINE_TAG=$CROSS_MINOR_BASELINE_TAG; fi
           if [[ ! "$BASELINE_TAG" =~ ^netbox-ubuntu2404-netbox[0-9]+-schema-v[0-9]+$ ]]; then
@@ -82,7 +89,39 @@ jobs:
           echo "Baseline download + verification: $((SECONDS-start)) s"
           echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$BASELINE_TAG" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Acquire mandatory live cross-minor metadata on the host
+        if: matrix.scenario == 'cross-minor' || matrix.scenario == 'cross-minor-fresh'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/ci/cross_minor_metadata.py acquire "$RUNNER_TEMP/netbox-ci/cross-minor-metadata.json"
+
       - name: Execute upgrade in a disposable overlay
         env:
           NETBOX_VM_UPGRADE_SCENARIO: ${{ matrix.scenario == 'cross-minor-fresh' && 'cross-minor' || matrix.scenario }}
         run: bash scripts/ci/netbox-vm-host.sh verify
+
+  rocky:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.netbox != 'false') }}
+    name: Rocky Linux 9 / migration environment and native builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Validate Rocky fixture syntax and install QEMU tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          for script in scripts/ci/rocky-vm-{host,guest}.sh; do bash -n "$script" || exit; done
+          python3 -m py_compile scripts/ci/{rocky_ci_trust,rocky-native-boundaries,migration-environment-e2e}.py
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils acl
+      - name: Verify the signed image and run independent Rocky overlays
+        env:
+          ROCKY_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/ci/rocky-vm-host.sh

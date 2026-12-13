@@ -199,6 +199,77 @@ recovery point and pending marker; do not restart writers automatically or
 assume restoring the old requirements is sufficient after database migrations.
 
 
+### Optional migration credentials
+
+Leave `upgrade.migration_environment` absent if NetBox already loads its
+credentials internally. Existing installations then need no source or binding
+key and keep their current upgrade behavior. With this policy configured,
+**upgrades are limited to plugins**. NetBox core and combined
+upgrades are blocked. The separate [ltree review](#postgresql-ltree) still
+requires its own explicit approval for installation.
+
+1. Identify which variables the NetBox configuration reads during migrations.
+   Keep the service environment working independently. You can reuse a
+   compatible systemd EnvironmentFile or maintain a dedicated source.
+   netbox-ops does not copy service or caller variables, create the source,
+   change its permissions or configure the services.
+2. Add the following reference to the existing root-managed
+   `/etc/netbox-ops/config.json`, preserving other settings. Replace the
+   illustrative absolute path and allow only the names your installation
+   needs. Keep values out of the JSON.
+
+   ```json
+   {
+     "upgrade": {
+       "migration_environment": {
+         "file": "/etc/netbox/migration.env",
+         "allow": ["NETBOX_DB_PASSWORD"]
+       }
+     }
+   }
+   ```
+
+   The supported names are `NETBOX_DB_PASSWORD`, `NETBOX_SECRET_KEY` and
+   `NETBOX_REDIS_PASSWORD`. Each selected name must occur once with a nonempty
+   value. Other credentials may remain internal. Only selected values go to
+   the required application processes. Keep NetBox and plugin code trusted
+   because their child processes can inherit those values.
+3. As root, run `netbox-ops upgrade environment init` once after configuring
+   the policy. For a custom configuration, use the same `--config PATH`
+   before `upgrade` on every command. This creates a private 32-byte binding
+   key at `/var/lib/netbox-ops/migration-environment.key`. A valid existing key
+   is retained. An invalid key blocks setup. Read-only review never creates it.
+
+The source and key must be regular files owned by root with mode `0400` or
+`0600`. Use root-owned directories throughout, without group or other write
+access, symlinks or `..` components. The source accepts a restricted literal
+EnvironmentFile syntax.
+
+- Use UTF-8 with LF line endings, at most 65,536 bytes, 128 declarations
+  and 8,192 bytes per value. Blank lines and whole-line comments beginning
+  with `#` or `;` are allowed.
+- Use one `NAME=value` per line. Names match `[A-Za-z_][A-Za-z0-9_]{0,127}`.
+  All declarations must be valid and unique, including unselected names.
+- Unquoted values cannot contain whitespace or quotes. Enclose values with
+  spaces in matching single or double quotes without the enclosing quote
+  inside the value. No backslashes, control characters, escapes or continuations are
+  supported. There is no shell evaluation or variable expansion.
+
+Review the plugin plan again after changing the policy, selected values or
+key. Approval binds the credential revision to the reviewed configuration,
+database and interpreter. The executor rechecks them under the operation
+lock before downtime and during maintenance. For NetBox 4.7 and later,
+plugin-only execution requires usable ltree on the verified database.
+Resolve missing variables or authentication failures before drawing
+conclusions about the extension.
+
+Back up and recover the external source and binding key separately under
+root-only protection. The upgrade recovery point excludes both. Coordinate
+rotation with the services and database. If a change interrupts maintenance,
+preserve the pending marker and [inspect recovery](#execution-and-recovery)
+before restarting writers. Verify current credentials independently.
+netbox-ops does not roll them back automatically.
+
 ## Combined upgrades
 
 `execute_combined_upgrade` uses one approved plan, one operation lock, one

@@ -78,19 +78,37 @@ chown postgres:postgres "$workdir"
 mkdir "$workdir/socket"
 chown postgres:postgres "$workdir/socket"
 
+# Preserve the legacy temporary socket and expose the same disposable cluster
+# at the fixed local socket used by isolated upgrade clients. Refuse an
+# existing listener rather than replacing it, including a stale lock file.
+fixed_socket=/var/run/postgresql
+if [[ ! -d "$fixed_socket" ]]; then
+  install -d -o postgres -g postgres -m 0755 "$fixed_socket"
+fi
+[[ ! -e "$fixed_socket/.s.PGSQL.55432" && ! -L "$fixed_socket/.s.PGSQL.55432" ]]
+[[ ! -e "$fixed_socket/.s.PGSQL.55432.lock" && ! -L "$fixed_socket/.s.PGSQL.55432.lock" ]]
+pg_as_postgres test -w "$fixed_socket"
+
 # Reproduce #24 deliberately: template0 is SQL_ASCII, while the test DB is UTF8.
 # No TCP listener, no password, and no access outside this temporary container.
 pg_as_postgres "$pg_bin_dir/initdb" -D "$pg_data" \
   --encoding=SQL_ASCII --locale=C --auth-local=peer --auth-host=reject
 cat >> "$pg_data/postgresql.conf" <<CONFIG
 listen_addresses = ''
-unix_socket_directories = '$workdir/socket'
+unix_socket_directories = '$workdir/socket,$fixed_socket'
 port = 55432
 CONFIG
 
 export PGHOST="$workdir/socket"
 export PGPORT=55432
 pg_as_postgres "$pg_ctl" -D "$pg_data" -l "$workdir/server.log" -w start
+
+# The two socket paths must identify this exact server.
+identity_query="SELECT current_user, pg_postmaster_start_time(), current_setting('data_directory')"
+legacy_identity=$(pg_as_postgres psql -XAt -d postgres -c "$identity_query")
+fixed_identity=$(pg_as_postgres psql -XAt -h "$fixed_socket" -p 55432 -d postgres -c "$identity_query")
+[[ "$legacy_identity" == "$fixed_identity" && "$fixed_identity" == postgres\|* ]]
+echo 'PASS: legacy and fixed local sockets identify the same disposable PostgreSQL server.'
 
 echo "PostgreSQL: $(pg_as_postgres psql --version)"
 echo "Server binary: $pg_bin_dir"

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .upgrade_messages import UpgradeMessage
+from .migration_environment import CREDENTIAL_NAMES
 from .upgrade_execution import UpgradeExecutionError
 from .upgrade_diagnostics import run_checked
 from .upgrade_process import run_managed
@@ -38,7 +39,7 @@ def pin_release_stages(plan: UpgradePlan, *,
     refs = [f'refs/tags/v{version}' for version in versions]
     wanted = set(refs) | {ref + '^{}' for ref in refs}
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith('GIT_')}
+           if not key.startswith('GIT_') and key not in CREDENTIAL_NAMES}
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                GIT_TERMINAL_PROMPT='0')
     result = run_checked(

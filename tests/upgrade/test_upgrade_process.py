@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from netbox_ops.upgrade_process import (
-    ManagedProcessError, UpgradeInterrupted, _group_active, run_managed, upgrade_signals,
+    ManagedOutputError, ManagedProcessError, UpgradeInterrupted, _group_active, run_managed, upgrade_signals,
 )
 
 
@@ -40,10 +40,65 @@ class ManagedProcessTests(unittest.TestCase):
         return [sys.executable, '-c', code]
 
     def test_normal_exit_and_output(self):
-        result = run_managed([sys.executable, '-c', 'print("hello")'],
+        code = 'import os, stat; assert all(stat.S_ISREG(os.fstat(fd).st_mode) for fd in (1, 2)); print("hello")'
+        result = run_managed([sys.executable, '-c', code],
                              timeout=5, capture_output=True, text=True, check=True)
         self.assertEqual(result.stdout, 'hello\n')
         self.assertEqual(result.returncode, 0)
+
+    def test_pipe_capture_preserves_binary_streams_at_the_limit_and_exit_status(self):
+        stdout = bytes(range(256)) * 16384
+        stderr = stdout[::-1]
+        code = """
+import os, stat, sys
+assert all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (1, 2))
+for _ in range(64):
+    sys.stdout.buffer.write(bytes(range(256)) * 256)
+    sys.stderr.buffer.write(bytes(reversed(range(256))) * 256)
+sys.exit(7)
+"""
+        result = run_managed([sys.executable, '-c', code], timeout=10,
+                             capture_output=True, capture_pipes=True)
+        self.assertEqual(result.returncode, 7)
+        self.assertTrue(result.stdout == stdout)
+        self.assertTrue(result.stderr == stderr)
+
+    def test_pipe_capture_enforces_the_limit_on_each_stream(self):
+        for fd in (1, 2):
+            with self.subTest(fd=fd), self.assertRaises(ManagedOutputError):
+                run_managed([sys.executable, '-c', f'import os; os.write({fd}, b"x" * (4 * 1024**2 + 1))'],
+                            timeout=5, capture_output=True, capture_pipes=True)
+
+    def test_pipe_capture_returns_while_an_external_writer_descriptor_is_open(self):
+        launch = subprocess.Popen
+        writer_closed = threading.Event()
+        holder = []
+
+        def launch_with_held_descriptor(*args, **kwargs):
+            process = launch(*args, **kwargs)
+            descriptor = os.open(f'/proc/self/fd/{process.stdout.fileno()}', os.O_WRONLY | os.O_NONBLOCK)
+
+            def close_writer():
+                os.close(descriptor)
+                writer_closed.set()
+
+            timer = threading.Timer(3, close_writer)
+            holder.append((descriptor, timer))
+            timer.start()
+            return process
+
+        try:
+            with patch('netbox_ops.upgrade_process.subprocess.Popen', side_effect=launch_with_held_descriptor):
+                result = run_managed([sys.executable, '-c', 'print("hello")'],
+                                     timeout=5, capture_output=True, capture_pipes=True, check=True)
+            self.assertEqual(result.stdout, b'hello\n')
+            self.assertFalse(writer_closed.is_set())
+        finally:
+            for descriptor, timer in holder:
+                timer.cancel()
+                timer.join()
+                if not writer_closed.is_set():
+                    os.close(descriptor)
 
     def test_timeout_terminates_term_resistant_descendant(self):
         with self.assertRaises(subprocess.TimeoutExpired):
@@ -58,12 +113,20 @@ class ManagedProcessTests(unittest.TestCase):
         time.sleep(2.1)
         self.assertFalse(self.changed.exists())
 
-    def test_signal_in_main_thread_reaches_worker_and_cleans_group(self):
+    def test_pipe_capture_cleans_group_on_timeout_or_early_leader_exit(self):
+        for linger, error in ((60, subprocess.TimeoutExpired), (0, ManagedProcessError)):
+            with self.subTest(linger=linger), self.assertRaises(error):
+                run_managed(self.command(linger), timeout=1, capture_output=True, capture_pipes=True)
+            self.assertTrue(self.ready.exists())
+            self.ready.unlink()
+            self.assertFalse(self.changed.exists())
+
+    def test_signal_in_main_thread_reaches_worker_and_cleans_group_with_pipes(self):
         errors = []
 
         def worker():
             try:
-                run_managed(self.command(60), timeout=10)
+                run_managed(self.command(60), timeout=10, capture_output=True, capture_pipes=True)
             except BaseException as exc:
                 errors.append(exc)
 

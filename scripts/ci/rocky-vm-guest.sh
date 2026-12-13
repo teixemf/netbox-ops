@@ -1,0 +1,368 @@
+#!/usr/bin/env bash
+# Packages and upstream source are prepared without NetBox credentials.
+# Provisioning and all product execution occur only in independent overlays.
+set -Eeuo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8
+umask 077
+stage=guard
+mode=${1:-}
+input_digest=${2:-}
+fail() {
+  local status=${1:-}
+  printf 'FAIL: Rocky guest / %s%s\n' "$stage" "${status:+ status=$status}" >&3
+  exit 1
+}
+exec 3>&1
+trap fail ERR
+[[ "$#" == 2 && "$input_digest" =~ ^[0-9a-f]{64}$ && $EUID == 0 ]]
+case "$mode" in prepare|external|hybrid) ;; *) fail ;; esac
+. /etc/os-release
+[[ "$ID" == rocky && "$VERSION_ID" == 9.9 && $(uname -m) == x86_64 ]]
+case "$(systemd-detect-virt --vm)" in qemu|kvm) ;; *) fail ;; esac
+[[ "$(hostname -s)" == "rocky-ci-$mode" && $(getenforce) == Enforcing ]]
+[[ "${GH_TOKEN:-}${GITHUB_TOKEN:-}${SSH_AUTH_SOCK:-}" == '' ]]
+[[ ! -e /run/netbox-ops-ci-e2e && ! -e /var/tmp/rocky-ci-runtime && ! -e /opt/netbox-ops ]]
+# Only fixed assertions and validated package/service identities use fd 3.
+work=$(mktemp -d /run/rocky-ci.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+exec >"$work/detail" 2>&1
+netbox=/opt/netbox
+netbox_commit=251458b89a5eb2f5fe0d20ecd1140ba08f141a9c
+python=/usr/bin/python3.12
+configuration=$netbox/netbox/netbox/configuration.py
+package_names=(postgresql postgresql-server postgresql-contrib libpq-devel
+  python3.12 python3.12-pip python3.12-devel gcc make redhat-rpm-config
+  openldap-devel cyrus-sasl-devel openssl-devel libffi-devel libxml2-devel
+  libxslt-devel zlib-devel redis nginx git openssl policycoreutils-python-utils)
+psql_admin=(runuser -u postgres -- /usr/bin/psql -Xw -v ON_ERROR_STOP=1 -h /var/run/postgresql)
+
+if [[ "$mode" == prepare ]]; then
+  stage=repository-signature-key
+  [[ ! -e "$netbox" && ! -e /etc/netbox-ops ]]
+  printf '%s  %s\n' "$input_digest" /home/rocky/rocky-release-key.asc | sha256sum -c -
+  install -m 0644 /home/rocky/rocky-release-key.asc "$work/rocky-release-key.asc"
+  install -d -m 0700 "$work/repos" "$work/gpg"
+  for repo in BaseOS AppStream CRB; do
+    cat > "$work/repos/$repo.repo" <<REPO
+[rocky-ci-$repo]
+name=Rocky Linux 9 $repo
+baseurl=https://download.rockylinux.org/pub/rocky/9/$repo/x86_64/os/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file://$work/rocky-release-key.asc
+sslverify=1
+skip_if_unavailable=0
+REPO
+  done
+  # These job-local repos retain signed metadata even if stock defaults differ.
+  cat > "$work/dnf.conf" <<CONF
+[main]
+reposdir=$work/repos
+cachedir=$work/cache
+gpgcheck=1
+localpkg_gpgcheck=1
+plugins=0
+retries=0
+timeout=30
+install_weak_deps=False
+CONF
+  stage=effective-repository-policy
+  /usr/bin/python3 - "$work" >&3 <<'PYDNF'
+import sys
+import dnf
+
+work = sys.argv[1]
+with dnf.Base() as base:
+    base.conf.read(work + '/dnf.conf')
+    base.read_all_repos()
+    repos = {repo.id: repo for repo in base.repos.iter_enabled()}
+    expected = {f'rocky-ci-{name}': name for name in ('BaseOS', 'AppStream', 'CRB')}
+    if set(repos) != set(expected) or not base.conf.localpkg_gpgcheck or base.conf.plugins:
+        raise SystemExit('FAIL: unexpected effective DNF sources or global settings')
+    for repo_id, name in expected.items():
+        repo = repos[repo_id]
+        url = f'https://download.rockylinux.org/pub/rocky/9/{name}/x86_64/os/'
+        if (list(repo.baseurl) != [url] or repo.metalink or repo.mirrorlist
+                or list(repo.gpgkey) != ['file://' + work + '/rocky-release-key.asc']
+                or not (repo.gpgcheck and repo.repo_gpgcheck and repo.sslverify)
+                or repo.skip_if_unavailable):
+            raise SystemExit(f'FAIL: unexpected effective DNF policy for {repo_id}')
+        print(f'PASS: {repo_id} {url} gpgcheck=1 repo_gpgcheck=1 sslverify=1 '
+              'skip_if_unavailable=0 key=authenticated-Rocky-9-release-key')
+PYDNF
+  dnf_ci=(dnf -c "$work/dnf.conf" -y)
+  stage=native-rpm-key-policy
+  # Inspect native trust anchors read-only. DNF imports the approved key as
+  # needed for its own transaction, with no secondary RPM database.
+  native_keys() {
+    local armor fingerprints
+    armor=$(rpm -qa gpg-pubkey --qf '%{DESCRIPTION}\n')
+    if [[ -z "$armor" ]]; then
+      [[ "$1" == before ]] || return 1
+      printf 'Native RPM trust anchors (%s): none\n' "$1" >&3
+      return
+    fi
+    fingerprints=$(printf '%s\n' "$armor" | gpg --no-options --batch --homedir "$work/gpg" \
+      --with-colons --show-keys | awk -F: '$1=="pub" { primary=1; next } $1=="fpr" && primary { print $10; primary=0 }')
+    [[ "$fingerprints" == 21CB256AE16FC54C6E652949702D426D350D275D ]]
+    printf 'Native RPM trust anchor (%s): %s\n' "$1" "$fingerprints" >&3
+  }
+  native_keys before
+  for repo in BaseOS AppStream CRB; do
+    stage="signed-repository-$repo"
+    timeout --kill-after=10s 120 "${dnf_ci[@]}" --disablerepo='*' --enablerepo="rocky-ci-$repo" makecache
+    printf 'PASS: signed repository metadata %s\n' "$repo" >&3
+  done
+  stage=postgresql-16-module
+  timeout --kill-after=10s 180 "${dnf_ci[@]}" module enable postgresql:16
+  timeout --kill-after=10s 60 "${dnf_ci[@]}" module list --enabled postgresql |
+    grep -Eq '^postgresql[[:space:]]+16[[:space:]].*\[e\]'
+  stage=signed-rpm-install
+  if timeout --kill-after=10s 400 "${dnf_ci[@]}" install "${package_names[@]}" > "$work/dnf-install" 2>&1; then
+    printf 'PASS: signed native DNF installation transaction\n' >&3
+  else
+    rc=$?
+    printf 'FAIL: native DNF install exit=%s\n' "$rc" >&3
+    if grep -Eiq 'GPG check FAILED|GPG signature verification error|Public key .* is not installed' "$work/dnf-install"; then
+      printf 'DNF failure category: signature verification\n' >&3
+    fi
+    fail
+  fi
+  stage=native-rpm-key-policy
+  native_keys after
+  stage=installed-rpm-identities
+  for name in "${package_names[@]}"; do
+    identity=$(rpm -q --qf '%{NAME}|%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' "$name")
+    [[ "${identity%%|*}" == "$name" && "${identity#*|}" =~ ^[0-9]+:[a-zA-Z0-9_.+~^-]+-[a-zA-Z0-9_.+~^-]+\.(x86_64|noarch)$ ]]
+    printf 'Installed RPM: %s-%s\n' "$name" "${identity#*|}" >&3
+  done
+  [[ $(getenforce) == Enforcing ]]
+  printf 'PASS: SELinux Enforcing after DNF provisioning\n' >&3
+  stage=prepared-source-and-tools
+  "$python" -I -c 'import sys; assert sys.version_info[:2] == (3, 12); print(sys.version.split()[0])' >&3
+  /usr/bin/gcc -dumpfullversion | grep -Ex '[0-9]+(\.[0-9]+)+$' >&3
+  /usr/bin/psql --version | grep -Ex 'psql \(PostgreSQL\) 16\.[0-9]+.*' >&3
+  /usr/bin/pg_dump --version | grep -Ex 'pg_dump \(PostgreSQL\) 16\.[0-9]+.*' >&3
+  /usr/sbin/nginx -v 2>&1 | grep -Ex 'nginx version: nginx/[0-9]+(\.[0-9]+)+' >&3
+  /usr/bin/redis-server --version | grep -Eo '^Redis server v=[0-9]+(\.[0-9]+)+' >&3
+  useradd --system --user-group --home-dir /opt/netbox --shell /sbin/nologin netbox
+  (
+    umask 022
+    timeout --kill-after=10s 180 git clone --quiet --depth 1 --branch v4.7.2 \
+      https://github.com/netbox-community/netbox.git "$netbox"
+  )
+  [[ $(git -C "$netbox" rev-parse HEAD) == "$netbox_commit" ]]
+  [[ $(git -C "$netbox" describe --tags --exact-match) == v4.7.2 ]]
+  [[ $(git -C "$netbox" remote get-url origin) == https://github.com/netbox-community/netbox.git ]]
+  echo "PASS: verified NetBox v4.7.2 commit $netbox_commit" >&3
+  stage=prepared-netbox-dependencies
+  printf '%s\n' 'pymdown-extensions==12.1' > "$work/source-constraints.txt"
+  printf '%s\n' 'netbox-inventory==2.7.0' 'tomli-w==1.2.0' '# preserve local intent' \
+    'Django==6.1.1' > "$netbox/local_requirements.txt"
+  printf '%s\n' 'netbox-inventory==2.7.0 --hash=sha256:a49dc2f5996a07729e337be5a1def94f53ba9128b33959bbcf8625762d8dd92e' > "$work/plugin.txt"
+  timeout --kill-after=10s 60 "$python" -I -m pip --isolated download --no-input \
+    --index-url https://pypi.org/simple --require-hashes --no-deps --only-binary=:all: \
+    --no-cache-dir --retries 0 --dest "$work/wheels" -r "$work/plugin.txt"
+  (
+    umask 022
+    cd "$netbox"
+    PIP_CONSTRAINT="$work/source-constraints.txt" PIP_FIND_LINKS="$work/wheels" PYTHON="$python" \
+      timeout --kill-after=10s 620 bash ./upgrade.sh --readonly
+    timeout --kill-after=10s 60 "$netbox/venv/bin/python" -I -m pip --isolated install \
+      --no-input --no-index --no-deps --force-reinstall --require-hashes \
+      --find-links "$work/wheels" -r "$work/plugin.txt"
+  )
+  "$netbox/venv/bin/python" -I -m pip check
+  stage=prepare-sanitize
+  [[ ! -e "$configuration" && ! -e /var/lib/pgsql/data/PG_VERSION ]]
+  [[ ! -e /var/lib/netbox-ops && ! -e /etc/netbox-ops && ! -e /opt/netbox-ops ]]
+  install -D -m 0400 /dev/null /var/lib/rocky-ci/prepared
+  printf '%s\n' rocky-ci-prepared > /var/lib/rocky-ci/prepared
+  rm -f /home/rocky/rocky-vm-guest.sh /home/rocky/rocky-release-key.asc
+  cloud-init clean --logs --seed --machine-id
+  rm -rf /home/rocky/.ssh /root/.ssh
+  rm -f /etc/ssh/ssh_host_*
+  [[ ! -e /home/rocky/.ssh && -z $(find /etc/ssh -maxdepth 1 -name 'ssh_host_*' -print -quit) ]]
+  sync
+  echo 'PASS: prepared Rocky guest contains no runtime credentials, checkout or boot SSH keys' >&3
+  exit
+fi
+
+stage=overlay-isolation
+[[ $(stat -c '%u:%a' /var/lib/rocky-ci/prepared) == 0:400 ]]
+[[ $(cat /var/lib/rocky-ci/prepared) == rocky-ci-prepared ]]
+[[ ! -e "$configuration" && ! -e /var/lib/pgsql/data/PG_VERSION && ! -e /etc/netbox-ops ]]
+[[ $(git -C "$netbox" rev-parse HEAD) == "$netbox_commit" ]]
+touch /var/tmp/rocky-ci-runtime
+install -m 0400 /dev/null /run/netbox-ops-ci-e2e
+printf '%s\n' netbox-ci-e2e > /run/netbox-ops-ci-e2e
+printf '%s  %s\n' "$input_digest" /home/rocky/product.tar.gz | sha256sum -c -
+install -d -o root -g root -m 0755 /opt/netbox-ops
+tar --no-same-owner -xzf /home/rocky/product.tar.gz -C /opt/netbox-ops
+rm -f /home/rocky/product.tar.gz /home/rocky/rocky-vm-guest.sh
+[[ -z $(find /opt/netbox-ops \( ! -uid 0 -o -perm /022 -o -type l \) -print -quit) ]]
+[[ ! -e /opt/netbox-ops/.git && ! -e /opt/netbox-ops/venv ]]
+echo 'PASS: clean independent overlay, verified root-owned checkout archive' >&3
+
+if [[ "$mode" == external ]]; then
+  stage=native-boundaries
+  # Apply the same stock labels to the prepared interpreter before early use.
+  restorecon -RF "$netbox" || fail "$?"
+  timeout --kill-after=10s 900 "$python" -I -B /opt/netbox-ops/scripts/ci/rocky-native-boundaries.py >&3 || fail "$?"
+fi
+
+stage=postgresql-socket-and-label
+/usr/bin/postgresql-setup --initdb
+pgdata=/var/lib/pgsql/data
+cat >> "$pgdata/postgresql.conf" <<'POSTGRES'
+listen_addresses = '127.0.0.1'
+port = 5432
+unix_socket_directories = '/var/run/postgresql'
+password_encryption = 'scram-sha-256'
+POSTGRES
+cat > "$pgdata/pg_hba.conf" <<'HBA'
+local all postgres             peer
+host  netbox netbox 127.0.0.1/32 scram-sha-256
+HBA
+restorecon -RF "$pgdata"
+systemctl start postgresql.service
+[[ $(stat -c '%U:%G' /var/run/postgresql/.s.PGSQL.5432) == postgres:postgres ]]
+[[ $(stat -c '%C' /var/run/postgresql/.s.PGSQL.5432) == *:postgresql_var_run_t:* ]]
+[[ $(stat -c '%C' "$pgdata") == *:postgresql_db_t:* ]]
+[[ $("${psql_admin[@]}" -d postgres -Atc "SELECT current_setting('server_version_num')::int / 10000") == 16 ]]
+[[ $(systemctl show -p User --value postgresql.service) == postgres ]]
+echo 'PASS: PostgreSQL 16 unit, postgres peer role, and SELinux-labelled local socket' >&3
+
+stage=redis-nginx-selinux
+# The stock relay boolean allows the audited proxy role to reach the policy's
+# existing http_port_t destination 8008. Refuse broader network access.
+getsebool httpd_can_network_connect | grep -qx 'httpd_can_network_connect --> off'
+semanage port -l | awk '$1=="http_port_t" && $2=="tcp" {gsub(/,/, ""); for(i=3;i<=NF;i++) if($i==8008) ok=1} END{exit !ok}'
+setsebool httpd_can_network_relay on
+cat > /etc/nginx/nginx.conf <<'NGINX'
+user nginx;
+worker_processes 1;
+error_log /var/log/nginx/error.log;
+pid /run/nginx.pid;
+events {}
+http {
+    access_log off;
+    server {
+        listen 127.0.0.1:80;
+        server_name localhost;
+        location / {
+            proxy_pass http://127.0.0.1:8008;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+    }
+}
+NGINX
+chmod 0644 /etc/nginx/nginx.conf
+restorecon /etc/nginx/nginx.conf
+nginx -t
+systemctl start redis.service nginx.service
+[[ $(redis-cli -h 127.0.0.1 ping) == PONG ]]
+[[ "$(getenforce)" == Enforcing ]]
+for unit_type in postgresql:postgresql_t redis:redis_t nginx:httpd_t; do
+  unit=${unit_type%%:*}
+  domain=${unit_type#*:}
+  pid=$(systemctl show -p MainPID --value "$unit.service")
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]]
+  [[ $(ps -p "$pid" -o label=) == *":$domain:"* ]]
+  printf 'PASS: %s.service in SELinux domain %s\n' "$unit" "$domain" >&3
+done
+
+stage=overlay-credentials-and-netbox
+# Send credentials over protected stdin. Do not pass them as process arguments.
+password=$(openssl rand -hex 24)
+secret=$(openssl rand -hex 32)
+pepper=$(openssl rand -hex 32)
+printf "CREATE ROLE netbox LOGIN PASSWORD '%s';\nCREATE DATABASE netbox OWNER netbox;\n" "$password" |
+  "${psql_admin[@]}" -d postgres
+"${psql_admin[@]}" -d postgres -Atc "SELECT rolcanlogin AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls) FROM pg_roles WHERE rolname='netbox'" |
+  grep -qx t
+"${psql_admin[@]}" -d postgres -Atc "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='netbox'" |
+  grep -qx netbox
+"${psql_admin[@]}" -d netbox -c 'CREATE EXTENSION IF NOT EXISTS ltree WITH SCHEMA public'
+echo 'PASS: disposable NetBox database owned by its non-administrative login role' >&3
+cat > "$configuration" <<CONFIG
+ALLOWED_HOSTS = ['localhost', '127.0.0.1']
+DATABASES = {
+    'default': {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': 'netbox', 'USER': 'netbox', 'PASSWORD': '$password',
+        'HOST': '127.0.0.1', 'PORT': '5432', 'CONN_MAX_AGE': 300,
+    },
+}
+REDIS = {
+    'tasks': {'HOST': '127.0.0.1', 'PORT': 6379, 'USERNAME': '', 'PASSWORD': '', 'DATABASE': 0, 'SSL': False},
+    'caching': {'HOST': '127.0.0.1', 'PORT': 6379, 'USERNAME': '', 'PASSWORD': '', 'DATABASE': 1, 'SSL': False},
+}
+SECRET_KEY = '$secret'
+API_TOKEN_PEPPERS = {1: '$pepper'}
+PLUGINS = ['netbox_inventory']
+LOGIN_REQUIRED = False
+CONFIG
+unset password secret pepper
+install -d -o netbox -g netbox -m 0755 "$netbox/netbox/"{media,reports,scripts}
+chown root:netbox "$configuration"
+chmod 0640 "$configuration"
+cat > "$netbox/gunicorn.py" <<'PY'
+bind = '127.0.0.1:8008'
+workers = 2
+PY
+chmod 0644 "$netbox/gunicorn.py"
+for unit in netbox netbox-rq; do
+  install -m 0644 "$netbox/contrib/$unit.service" "/etc/systemd/system/$unit.service"
+done
+restorecon -RF /opt/netbox /etc/systemd/system
+systemctl daemon-reload
+stage=source-migrate
+(umask 022 && cd "$netbox" &&
+  timeout --kill-after=10s 300 "$netbox/venv/bin/python" netbox/manage.py migrate --noinput) || fail "$?"
+echo 'PASS: source schema migration' >&3
+stage=source-collectstatic
+(umask 022 && cd "$netbox" &&
+  timeout --kill-after=10s 180 "$netbox/venv/bin/python" netbox/manage.py collectstatic --no-input) || fail "$?"
+echo 'PASS: source static files' >&3
+stage=source-plugin-version
+"$netbox/venv/bin/python" -I -c '
+from importlib.metadata import version
+assert version("netbox-inventory") == "2.7.0"
+' || fail "$?"
+echo 'PASS: source plugin version' >&3
+stage=source-service-startup
+systemctl start netbox.service netbox-rq.service || fail "$?"
+for unit in netbox netbox-rq; do
+  username=$(systemctl show -p User --value "$unit.service") || fail "$?"
+  pid=$(systemctl show -p MainPID --value "$unit.service") || fail "$?"
+  [[ "$username" == netbox && "$pid" =~ ^[1-9][0-9]*$ && $(ps -p "$pid" -o user=) == netbox ]] || fail "$?"
+  printf 'PASS: live %s.service running as %s\n' "$unit" "$username" >&3
+done
+stage=product-install
+timeout --kill-after=10s 300 env PYTHON_BIN="$python" bash /opt/netbox-ops/install.sh
+"$python" -I -B - <<'PY'
+import sys
+sys.path.insert(0, '/opt/netbox-ops')
+from netbox_ops.config import load_config
+from netbox_ops.platform import detect_platform
+host = detect_platform()
+assert (host.distro, host.family, host.version) == ('rocky', 'rhel', '9.9')
+cfg = load_config()
+for name in ('postgresql', 'redis', 'nginx', 'netbox', 'netbox-rq'):
+    assert cfg.units[name] == f'{name}.service'
+assert cfg.migration_environment is None
+PY
+
+stage=real-migration-lifecycle
+(
+  umask 022
+  timeout --kill-after=10s 1200 "$python" -I -B \
+    /opt/netbox-ops/scripts/ci/migration-environment-e2e.py "$mode" --rocky
+) >&3
+stage=final-enforcement
+[[ $(getenforce) == Enforcing ]]
+getsebool httpd_can_network_connect | grep -qx 'httpd_can_network_connect --> off'
+printf 'PASS: Rocky %s, SELinux enforcing throughout fixture\n' "$mode" >&3

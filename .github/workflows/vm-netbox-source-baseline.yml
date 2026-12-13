@@ -10,6 +10,7 @@ on:
       - 'scripts/ci/netbox-vm-host.sh'
       - 'scripts/ci/netbox-vm-guest.sh'
       - 'scripts/ci/netbox-vm-upgrade-e2e.sh'
+      - 'scripts/ci/cross_minor_metadata.py'
       - 'scripts/ci/netbox-vm-baseline.env'
   workflow_dispatch:
 
@@ -97,6 +98,13 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/netbox-ci"
           sha256sum -c SHA256SUMS.txt
+      - name: Acquire mandatory live cross-minor metadata on the host
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/ci/cross_minor_metadata.py acquire "$RUNNER_TEMP/netbox-ci/cross-minor-metadata.json"
+
       - name: Run identical cross-minor scenario
         env:
           NETBOX_VM_UPGRADE_SCENARIO: cross-minor

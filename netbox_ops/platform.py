@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from .migration_environment import run_isolated_discovery
+
 
 class PlatformError(Exception):
     pass
@@ -45,6 +47,14 @@ def detect_platform(os_release: Path = Path('/etc/os-release')) -> LinuxPlatform
 def _run(args: list[str], timeout: int = 3) -> subprocess.CompletedProcess[str] | None:
     try:
         return subprocess.run(args, capture_output=True, text=True, check=False, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def isolated_platform_runner(args: list[str], timeout: int = 3) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return run_isolated_discovery(args, runner=subprocess.run, capture_output=True,
+                                      text=True, check=False, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -104,12 +114,13 @@ def discover_service_units(family: str, runner=_run, *, skip_postgres: bool = Fa
     return units
 
 
-@lru_cache(maxsize=1)
-def default_units() -> dict[str, str]:
-    return discover_service_units(detect_platform().family)
+@lru_cache(maxsize=2)
+def default_units(*, isolated: bool = False) -> dict[str, str]:
+    return discover_service_units(detect_platform().family,
+                                  runner=isolated_platform_runner if isolated else _run)
 
 
-def pg_binary(name: str, configured_bin_dir: Path | None = None) -> str:
+def pg_binary(name: str, configured_bin_dir: Path | None = None, *, search_path: str | None = None) -> str:
     """Find PG client tools without assuming the root PATH includes PGDG binaries.
 
     For custom PGDG installs with multiple versions, configure the binary
@@ -122,7 +133,7 @@ def pg_binary(name: str, configured_bin_dir: Path | None = None) -> str:
         if not candidate.is_file() or not os.access(candidate, os.X_OK):
             raise PlatformError(f'PostgreSQL executable missing: {candidate}')
         return str(candidate)
-    executable = shutil.which(name)
+    executable = shutil.which(name) if search_path is None else shutil.which(name, path=search_path)
     if executable:
         return executable
     candidates = sorted(Path('/usr').glob(f'pgsql-*/bin/{name}'))

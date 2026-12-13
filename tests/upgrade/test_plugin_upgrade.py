@@ -15,6 +15,7 @@ from netbox_ops.plugin_compatibility import (
     DependencyPreflight, PluginCompatibility, PluginReview,
 )
 from netbox_ops.plugin_inventory import InstalledPackage, PluginInventory
+from netbox_ops.migration_environment import MigrationEnvironmentBinding
 from netbox_ops.plugin_upgrade import (
     _apply_requirements, preflight_plugin_upgrade, prepare_plugin_upgrade,
     run_plugin_stage,
@@ -249,6 +250,22 @@ class PluginUpgradeTests(_PluginFixture):
         self.assertEqual(resolver.call_args.args[:2], (prepared.local_pins, prepared.core_pins))
         self.assertEqual(resolver.call_args.kwargs['interpreter'], self.installation.python)
 
+    def test_bound_preflight_isolates_wheel_download_and_resolver(self):
+        (self.root / 'requirements.txt').write_bytes(CORE)
+        (self.root / 'local_requirements.txt').write_bytes(LOCAL)
+        plan = replace(self.plan, migration_environment_binding=MigrationEnvironmentBinding(bytes(32)))
+        resolver = Mock(return_value=DependencyPreflight('passed', 'resolved', True))
+        download = Mock()
+        wheelhouse = self.root / 'wheels'
+        prepared = preflight_plugin_upgrade(
+            plan, self.approval, resolver=resolver, download=download, wheelhouse=wheelhouse)
+        self.assertEqual(prepared.wheelhouse, wheelhouse)
+        self.assertEqual(download.call_args.args[1:], (self.installation, wheelhouse))
+        self.assertEqual(download.call_args.kwargs, {'isolated': True})
+        self.assertEqual(resolver.call_args.kwargs, {
+            'interpreter': self.installation.python, 'wheelhouse': wheelhouse, 'isolated': True,
+        })
+
     @unittest.skipUnless(os.geteuid() == 0, 'Root ownership required for atomic pin update')
     def test_atomic_write_and_stale_source(self):
         path = self.root / 'local_requirements.txt'
@@ -280,11 +297,11 @@ class PluginStageTests(_PluginFixture):
     def respond(self, command, **kwargs):
         return SimpleNamespace(returncode=0, stdout='{"example_plugin":"1.5.0","other_plugin":"2.0.0"}')
 
-    def run_stage(self):
+    def run_stage(self, **kwargs):
         return run_plugin_stage(
             self.installation, self.plan, self.prepared, Path('/usr/bin/python3.12'),
             systemd=self.systemd, runner=self.runner, inspector=self.inspector,
-            inventory_reader=self.inventory_reader,
+            inventory_reader=self.inventory_reader, **kwargs,
         )
 
     def test_install_migrate_and_load_without_checkout(self):
@@ -301,6 +318,57 @@ class PluginStageTests(_PluginFixture):
         self.assertEqual(commands[5][-2:], ['migrate', '--check'])
         self.assertTrue(all(cmd[0] == str(self.installation.python) for cmd in commands))
         self.systemd.start.assert_not_called()
+
+    def test_bound_stage_requires_matching_migration_context(self):
+        self.plan = replace(self.plan, migration_environment_binding=MigrationEnvironmentBinding(bytes(32)))
+        with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
+            self.run_stage()
+        self.apply.assert_not_called()
+        self.runner.assert_not_called()
+        migration = Mock()
+        migration.matches_plan.return_value = False
+        with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
+            self.run_stage(migration=migration)
+        self.apply.assert_not_called()
+
+    def test_credentials_only_reach_application_commands(self):
+        self.plan = replace(self.plan, migration_environment_binding=MigrationEnvironmentBinding(bytes(32)))
+        migration = Mock()
+        migration.matches_plan.return_value = True
+        migration.application_environment.return_value = {'NETBOX_DB_PASSWORD': 'synthetic-canary'}
+        with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'synthetic-parent'}):
+            self.run_stage(migration=migration)
+        calls = self.runner.call_args_list
+        self.assertEqual(len(calls), 7)
+        for call in calls[:2]:
+            self.assertNotIn('NETBOX_DB_PASSWORD', call.kwargs['env'])
+        for call in calls[2:]:
+            self.assertEqual(call.kwargs['env']['NETBOX_DB_PASSWORD'], 'synthetic-canary')
+        self.assertEqual([item.kwargs for item in self.inspector.call_args_list],
+                         [{'isolated': True}] * 2)
+        self.assertEqual(migration.revalidate.call_count, 3)
+        self.assertEqual(migration.application_environment.call_count, 5)
+
+    def test_revalidation_failure_prevents_next_mutation(self):
+        self.plan = replace(self.plan, migration_environment_binding=MigrationEnvironmentBinding(bytes(32)))
+        migration = Mock()
+        migration.matches_plan.return_value = True
+        migration.revalidate.side_effect = UpgradeExecutionError('Migration environment changed after approval')
+        with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
+            self.run_stage(migration=migration)
+        self.apply.assert_not_called()
+        self.runner.assert_not_called()
+        migration.revalidate.side_effect = None
+        migration.application_environment.side_effect = [
+            {'NETBOX_DB_PASSWORD': 'synthetic-canary'},
+            UpgradeExecutionError('Migration environment changed after approval'),
+        ]
+        self.inventory_reader.side_effect = [self.inventory, replace(
+            self.inventory, requirements_hash=hashlib.sha256(self.prepared.requirements).hexdigest(),
+            packages=(replace(self.packages[0], version='1.5.0'), *self.packages[1:]))]
+        with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
+            self.run_stage(migration=migration)
+        self.assertEqual(self.runner.call_count, 3)  # pip twice, Django check, no migrate
 
     def test_failed_install_never_migrates(self):
         self.runner.side_effect = None

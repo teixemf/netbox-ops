@@ -9,11 +9,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Mapping, Sequence
 
 from .upgrade_messages import UpgradeMessage
+from .migration_environment import MigrationEnvironmentBinding
 from .plugin_compatibility import (
     CompatibilityError, DependencyPreflight, PluginCompatibility, PluginReview,
     review_plugin_upgrade,
@@ -147,6 +148,8 @@ class UpgradePlan:
     dependency_reviews: tuple[StageDependencyReview, ...] = ()
     # Documentary snapshot is display-only and excluded from execution identity.
     plugin_paths: tuple[PathAdvisory, ...] = ()
+    migration_environment_binding: MigrationEnvironmentBinding | None = field(default=None, repr=False)
+    migration_environment_details: tuple[str, ...] = ()
 
     @property
     def can_execute(self) -> bool:
@@ -314,6 +317,8 @@ def _fingerprint(plan: UpgradePlan) -> str:
                                  for d in r.local_diagnostics])
                                for r in plan.dependency_reviews],
     }
+    if plan.migration_environment_binding is not None:
+        payload['migration_environment'] = plan.migration_environment_binding.fingerprint_input()
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode('utf-8')).hexdigest()
 
 

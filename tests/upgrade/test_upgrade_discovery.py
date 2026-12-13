@@ -1,19 +1,77 @@
 """Use a real disposable Git checkout, never an installed NetBox instance."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from netbox_ops.i18n import Translator
+from netbox_ops.migration_environment import run_isolated_discovery, trusted_discovery_executable
 from netbox_ops.upgrade_diagnostics import discovery_error_lines
 from netbox_ops.upgrade_discovery import (
-    UpgradeDiscoveryError, _worktree_blockers, check_prerequisites,
+    UpgradeDiscoveryError, _run, _worktree_blockers, check_prerequisites,
     inspect_git_installation, inspect_git_inventory,
 )
+
+
+class DiscoveryEnvironmentTests(unittest.TestCase):
+    def test_discovery_excludes_migration_credentials(self):
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, 'ok', ''))
+        with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'synthetic-parent',
+                                     'NETBOX_REDIS_PASSWORD': 'synthetic-parent'}):
+            self.assertEqual(_run(['git', 'status'], cwd=Path('/'), runner=runner), 'ok')
+        self.assertNotIn('NETBOX_DB_PASSWORD', runner.call_args.kwargs['env'])
+        self.assertNotIn('NETBOX_REDIS_PASSWORD', runner.call_args.kwargs['env'])
+
+
+    def test_isolated_discovery_ignores_caller_and_supplied_environment(self):
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, 'ok', ''))
+        with patch.dict(os.environ, {'PATH': '/untrusted', 'NETBOX_DB_PASSWORD': 'canary',
+                                    'LD_PRELOAD': '/untrusted.so', 'GIT_EXEC_PATH': '/untrusted'}), patch(
+                'netbox_ops.migration_environment.trusted_discovery_executable',
+                return_value='/usr/bin/git') as trusted:
+            result = run_isolated_discovery(['git', 'status'], runner=runner,
+                                            env={'NETBOX_DB_PASSWORD': 'other-canary'}, cwd='/')
+        self.assertEqual(result.stdout, 'ok')
+        trusted.assert_called_once_with('git')
+        self.assertEqual(runner.call_args.args[0], ['/usr/bin/git', 'status'])
+        env = runner.call_args.kwargs['env']
+        self.assertEqual(env['PATH'], '/usr/sbin:/usr/bin:/sbin:/bin')
+        self.assertEqual(env['GIT_CONFIG_GLOBAL'], os.devnull)
+        self.assertEqual(env['GIT_ALLOW_PROTOCOL'], 'https')
+        for name in ('NETBOX_DB_PASSWORD', 'LD_PRELOAD', 'GIT_EXEC_PATH'):
+            self.assertNotIn(name, env)
+
+    def test_untrusted_or_missing_discovery_executable_is_rejected(self):
+        runner = Mock()
+        for name in ('relative-command', '/does-not-exist/netbox-ops-tool'):
+            with self.subTest(name=name), self.assertRaisesRegex(OSError, 'Cannot verify isolated'):
+                run_isolated_discovery([name], runner=runner)
+        runner.assert_not_called()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'tool'
+            path.write_text('fixture')
+            path.chmod(0o777)
+            with self.assertRaisesRegex(OSError, 'Cannot verify isolated'):
+                trusted_discovery_executable(str(path))
+
+    def test_both_discovery_modes_route_all_commands_through_isolation(self):
+        root = Path('/opt/netbox')
+        runner = Mock()
+        with patch('netbox_ops.upgrade_discovery._inspect_git') as inspect:
+            for entry, read_only in ((inspect_git_installation, False), (inspect_git_inventory, True)):
+                entry(root, runner=runner, isolated=True)
+                args, kwargs = inspect.call_args
+                self.assertEqual(args[0], root)
+                self.assertEqual(kwargs, {'read_only': read_only})
+                with patch('netbox_ops.migration_environment.trusted_discovery_executable',
+                           return_value='/usr/bin/git'):
+                    args[1](['git', 'status'], env={'NETBOX_DB_PASSWORD': 'canary'})
+                self.assertNotIn('NETBOX_DB_PASSWORD', runner.call_args.kwargs['env'])
 
 
 class GitInstallationTests(unittest.TestCase):
