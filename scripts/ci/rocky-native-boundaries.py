@@ -187,6 +187,34 @@ with tempfile.TemporaryDirectory() as temp:
 print("controlled transient native descendant passed")
 """
 
+# Run inside the existing fresh venv. Snapshot around the native import alone
+# so a library mapped at startup or by the Python wrapper cannot count.
+LDAP_IMPORT_PROBE = r"""
+import re
+import sys
+from pathlib import Path
+
+def executable_libraries():
+    libraries = set()
+    for line in Path('/proc/self/maps').read_bytes().splitlines():
+        fields = line.split(maxsplit=5)
+        if (len(fields) == 6 and fields[1][2:3] == b'x'
+                and fields[4] != b'0' and fields[5].startswith(b'/')):
+            libraries.add(fields[5].rsplit(b'/', 1)[-1])
+    return libraries
+
+before = executable_libraries()
+import _ldap
+loaded = executable_libraries() - before
+import ldap
+
+assert ldap.__version__ == '3.4.8'
+assert Path(_ldap.__file__).is_relative_to(Path(sys.prefix))
+assert ldap.SASL_AVAIL
+assert any(re.fullmatch(rb'libldap(?:-[0-9.]+)?\.so(?:\.[0-9]+)*', name) for name in loaded)
+assert any(re.fullmatch(rb'libsasl2\.so(?:\.[0-9]+)*', name) for name in loaded)
+"""
+
 
 def checked(arguments, *, timeout=60, **kwargs):
     return subprocess.run(arguments, check=True, capture_output=True, env=TOOL_ENV,
@@ -388,12 +416,12 @@ def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
         # exact unit was observed running with its restrictions and collected.
         print('PASS: actual LDAP launcher returned a validated wheel; live unit properties and collection verified',
               flush=True)
-        PHASE = 'LDAP wheel structure and link verification'
+        PHASE = 'LDAP wheel structure, ELF and direct OpenLDAP linkage'
         binary = wheel_binary(wheel, '_ldap')
         elf = work / 'ldap-built.so'
         elf.write_bytes(binary)
         link = checked(['/usr/bin/readelf', '-d', str(elf)])
-        assert re.search(rb'\[libldap[^]]*\.so[^]]*\]', link) and b'libsasl2.so' in link
+        assert re.search(rb'\(NEEDED\)[^\n]*\[libldap[^]]*\.so[^]]*\]', link)
         with wheel.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         print(f'PASS: actual isolated python-ldap 3.4.8 wheel SHA-256 {digest}', flush=True)
@@ -414,7 +442,7 @@ def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
         if observation.launch:
             stop(observation.launch[0], isolated=True)
 
-    PHASE = 'LDAP independent wheel installation and import'
+    PHASE = 'LDAP independent wheel installation'
     venv = work / 'ldap-venv'
     checked([str(PYTHON), '-I', '-m', 'venv', str(venv)])
     python = str(venv / 'bin/python')
@@ -424,11 +452,9 @@ def ldap_boundary(work, source, live, run_managed, isolated, builder, stop):
              'pyasn1==0.6.1', 'pyasn1-modules==0.4.2'])
     checked([*pip, 'install', '--no-index', '--no-deps', str(wheel)])
     checked([*pip, 'check'])
-    checked([python, '-I', '-c',
-             'import _ldap, ldap, sys; from pathlib import Path; '
-             'assert ldap.__version__ == "3.4.8"; '
-             'assert Path(_ldap.__file__).is_relative_to(Path(sys.prefix))'])
-    print('PASS: independently installed LDAP wheel imported from fresh disposable venv')
+    PHASE = 'LDAP fresh wheel import and runtime SASL capability and linkage'
+    checked([python, '-I', '-c', LDAP_IMPORT_PROBE])
+    print('PASS: fresh LDAP wheel import verified runtime SASL capability and native OpenLDAP/SASL linkage')
 
 
 def main():

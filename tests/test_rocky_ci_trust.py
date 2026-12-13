@@ -6,10 +6,12 @@ import json
 import re
 import runpy
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts.ci import rocky_ci_trust as trust
@@ -348,6 +350,34 @@ class RoutingTests(unittest.TestCase):
                 call.return_value = subprocess.CompletedProcess([], code, stdout=output)
                 with self.subTest(code=code, output=output), self.assertRaises(AssertionError):
                     collected(unit)
+
+    def test_native_ldap_import_requires_new_executable_libraries_and_sasl_capability(self):
+        native = runpy.run_path(str(ROOT / "scripts/ci/rocky-native-boundaries.py"))
+        probe = native["LDAP_IMPORT_PROBE"]
+        openldap = b"1000-2000 r-xp 00000000 08:02 1 /usr/lib64/libldap.so.2.0.200\n"
+        sasl = b"3000-4000 r-xp 00000000 08:02 2 /usr/lib64/libsasl2.so.3.0.0\n"
+        extension = SimpleNamespace(__file__=str(Path(sys.prefix) / "lib/_ldap.so"))
+
+        cases = (
+            ("both mapped", b"", openldap + sasl, 1, True),
+            ("older OpenLDAP basename", b"", openldap.replace(b"libldap.so.2", b"libldap-2.5.so.0") + sasl, 1, True),
+            ("missing SASL capability", b"", openldap + sasl, 0, False),
+            ("missing SASL library", b"", openldap, 1, False),
+            ("missing OpenLDAP library", b"", sasl, 1, False),
+            ("SASL mapped before import", sasl, openldap + sasl, 1, False),
+            ("SASL mapping lacks execute permission", b"", openldap + sasl.replace(b"r-xp", b"r--p"), 1, False),
+            ("SASL basename is a lookalike", b"", openldap + sasl.replace(b"libsasl2", b"other-libsasl2"), 1, False),
+        )
+        for case, before, after, capability, valid in cases:
+            ldap = SimpleNamespace(__version__="3.4.8", SASL_AVAIL=capability)
+            with (self.subTest(case=case), patch.dict(sys.modules, _ldap=extension, ldap=ldap),
+                  patch.object(Path, "read_bytes", side_effect=[before, after]) as maps):
+                if valid:
+                    exec(probe, {})
+                else:
+                    with self.assertRaises(AssertionError):
+                        exec(probe, {})
+                self.assertEqual(maps.call_count, 2)
 
     def test_pre47_setup_reports_only_fixed_outcomes(self):
         path = ROOT / "scripts/ci/migration-environment-e2e.py"
