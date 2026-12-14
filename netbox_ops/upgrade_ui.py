@@ -130,18 +130,26 @@ class UpgradeContext:
         # independent observations use the configured backup target and OS tools.
         return bool(self.worktree_blockers and self.cfg is not None and not self.plugin_selection_incomplete)
 
-    def diagnostic_rows(self, t: Translator, *, cli: bool = False) -> list[tuple[str, str]]:
+    def local_service_rows(self, t: Translator) -> dict[str, tuple[str, str]]:
+        rows = {}
+        if self.can_observe_local_services:
+            for key, name, value in (('prerequisite_postgres', 'backup_postgres', self.backup_postgres),
+                                     ('prerequisite_redis', 'redis_binary', self.redis_binary)):
+                label = 'upgrade_inventory_' + name
+                rows[key] = (t(label, version=value), '') if value is not None else (t(label + '_unknown'), 'warning')
+        return rows
+
+    def diagnostic_rows(self, t: Translator, *, cli: bool = False, include_local: bool = True,
+                        guidance: bool = True) -> list[tuple[str, str]]:
         reasons = self.inventory_reasons
         if self.inventory is not None and self.plugin_selection_incomplete:
             reasons += ('plugin_mapping',)
         if self.inventory_state == 'partial':
             reasons = ('partial', *reasons)
-        rows = inventory_diagnostic_rows(t, blockers=self.worktree_blockers, reasons=reasons, cli=cli)
-        if self.can_observe_local_services:
-            for name, value in (('backup_postgres', self.backup_postgres), ('redis_binary', self.redis_binary)):
-                rows.append((t('upgrade_inventory_' + name, version=value) if value is not None
-                             else t('upgrade_inventory_' + name + '_unknown'),
-                             '' if value is not None else 'warning'))
+        rows = inventory_diagnostic_rows(t, blockers=self.worktree_blockers, reasons=reasons, cli=cli,
+                                         guidance=guidance)
+        if include_local and self.can_observe_local_services:
+            rows.extend(self.local_service_rows(t).values())
             rows.append((t('upgrade_inventory_servers_worktree'), 'warning'))
         return rows
 

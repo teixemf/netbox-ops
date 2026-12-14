@@ -74,7 +74,7 @@ For PostgreSQL 16, conditional examples include Ubuntu 24.04's
 and [RHEL 9 AppStream's `postgresql-contrib`](https://docs.redhat.com/en-us/documentation/red_hat_enterprise_linux/9/html/package_manifest/repositories)
 for PostgreSQL 16. The application cannot identify the server's package
 origin from this probe. A missing file does not establish that a package is
-uninstalled. D Details retains the service and migration observations. After
+uninstalled. D Plan details retains the service and migration observations. After
 the DBA resolves the file issue, enter the dashboard and use F5 Rediscover.
 
 Target discovery lazily runs the existing read-only database/runtime probe once
@@ -316,7 +316,12 @@ Enter to review the prepared suggestions in the editable dashboard, which
 shows compatibility findings, planned changes, and overall readiness. Failed
 inventory discovery stays on the progress screen with details and retry.
 Partial results can continue with an accepted current inventory and snapshot.
-Choose exact NetBox and/or plugin targets in the dashboard.
+A full progress bar means the discovery phases finished. Check Partial and
+Review labels for limitations. Choose exact NetBox and/or plugin targets in
+the dashboard. Use D for plan details and required actions, E for technical
+evidence and the validated fingerprint when available. Enter or Esc returns
+from either report. Local backup database and Redis binary observations do
+not verify the services or database roles used by NetBox.
 
 Release discovery reports lookup failures separately from empty or unusable
 tag data. Installed versions can still be shown when inventory is trustworthy.

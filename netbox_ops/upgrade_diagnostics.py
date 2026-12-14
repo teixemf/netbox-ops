@@ -79,7 +79,8 @@ def netbox_path_lines(finding: NetBoxPathFinding, t: Translator, *, cli: bool = 
 
 
 def inventory_diagnostic_rows(t: Translator, *, blockers: tuple[GitWorktreeBlocker, ...] = (),
-                              reasons: tuple[str, ...] = (), cli: bool = False) -> list[tuple[str, str]]:
+                              reasons: tuple[str, ...] = (), cli: bool = False,
+                              guidance: bool = True) -> list[tuple[str, str]]:
     rows = []
     for blocker in blockers:
         key = 'upgrade_worktree_' + blocker.kind + ('_one' if blocker.count == 1 else '')
@@ -87,8 +88,9 @@ def inventory_diagnostic_rows(t: Translator, *, blockers: tuple[GitWorktreeBlock
         rows.extend((f'  {path}', '') for path in blocker.paths)
         if blocker.count > len(blocker.paths):
             rows.append((t('upgrade_worktree_omitted', count=blocker.count - len(blocker.paths)), 'muted'))
-        rows.append((t('upgrade_worktree_' + blocker.kind + '_action'), ''))
-    if blockers:
+        if guidance:
+            rows.append((t('upgrade_worktree_' + blocker.kind + '_action'), ''))
+    if blockers and guidance:
         rows.append((t('upgrade_worktree_refresh_cli' if cli else 'upgrade_worktree_refresh'), ''))
     rows.extend((t('upgrade_plugin_selection_warning' if reason == 'plugin_mapping'
                    else 'upgrade_inventory_' + reason), 'warning') for reason in reasons)
