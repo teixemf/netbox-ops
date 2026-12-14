@@ -13,7 +13,7 @@ from functools import partial
 from typing import Callable
 
 from .upgrade_messages import UpgradeMessage, diagnostic_prefix
-from .backups import BackupError, _isolated_pg_binary, _pg, _sql
+from .backups import LTREE_AVAILABLE_SQL, LTREE_INSTALLED_SQL, _isolated_pg_binary, _sql, observe_backup_ltree_catalogue
 from .config import (
     Configuration, DATABASE_PATTERN, migration_configuration_identity, reload_migration_configuration,
 )
@@ -226,10 +226,6 @@ def validate_upgrade_runtime(
 
 # NetBox 4.7+: catalogue availability is distinct from installation privileges.
 # Use a read-only transaction; never create extensions during plan review.
-_LTREE_INSTALLED = "EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'ltree')"
-_LTREE_AVAILABLE = ("EXISTS (SELECT 1 FROM pg_catalog.pg_available_extensions "
-                    "WHERE name = 'ltree' AND default_version IS NOT NULL)")
-
 _LTREE_SQL = f"""
 SELECT
     ({_IDENTITY_SQL}),
@@ -237,7 +233,7 @@ SELECT
     session_user::text, COALESCE(current_schema(), ''), current_setting('search_path'),
     COALESCE((SELECT n.nspname FROM pg_extension e JOIN pg_namespace n
               ON n.oid = e.extnamespace WHERE e.extname = 'ltree'), ''),
-    {_LTREE_INSTALLED},
+    {LTREE_INSTALLED_SQL},
     EXISTS (
         SELECT 1 FROM pg_extension e
         JOIN pg_type t ON t.typnamespace = e.extnamespace AND t.typname = 'ltree'
@@ -245,7 +241,7 @@ SELECT
           AND has_schema_privilege(e.extnamespace, 'USAGE')
           AND has_type_privilege(t.oid, 'USAGE')
     ),
-    {_LTREE_AVAILABLE},
+    {LTREE_AVAILABLE_SQL},
     EXISTS (
         SELECT 1 FROM pg_available_extensions a
         JOIN pg_available_extension_versions v
@@ -313,41 +309,15 @@ class LtreeEvidence:
         return f'{major}.{minor}'
 
 
-def _backup_database_observation(cfg: Configuration, fields: str) -> str | None:
-    """Read fixed public catalogue fields through the existing local backup client."""
-    if not DATABASE_PATTERN.fullmatch(cfg.database):
-        return None
-    try:
-        result = _pg('psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1', '-d', cfg.database, '-c',
-                     'BEGIN READ ONLY; SET LOCAL search_path = pg_catalog; '
-                     "SET LOCAL statement_timeout = '5s'; "
-                     f'SELECT current_database(), {fields}; ROLLBACK;',
-                     timeout=12, cfg=cfg, isolated=True)
-    except BackupError:
-        return None
-    database, _, value = result.partition('|')
-    return value if database == cfg.database else None
-
-
-def observe_backup_postgres_version(cfg: Configuration) -> str | None:
-    """Observe the running server for the configured local backup database."""
-    value = _backup_database_observation(cfg, "current_setting('server_version')")
-    if value is not None:
-        version = value.partition(' ')[0]
-        if re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}', version):
-            return version
-    return None
-
-
 def observe_backup_ltree(cfg: Configuration) -> LtreeEvidence:
     """Report local catalogue facts without checking or inferring application privileges."""
-    value = _backup_database_observation(cfg, f'{_LTREE_INSTALLED}, {_LTREE_AVAILABLE}')
-    if value in ('t|t', 't|f'):
+    status = observe_backup_ltree_catalogue(cfg)
+    if status == 'installed':
         observation = LtreeObservation('Local backup database: ltree installed.', 'backup_ltree_installed')
-    elif value == 'f|t':
+    elif status == 'available':
         observation = LtreeObservation('Local backup database: ltree available, but not installed.',
                                        'backup_ltree_available')
-    elif value == 'f|f':
+    elif status == 'missing':
         observation = LtreeObservation('Local backup database: ltree files unavailable.',
                                        'backup_ltree_missing')
     else:

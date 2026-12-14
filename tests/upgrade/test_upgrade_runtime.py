@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from netbox_ops.backups import BackupError
+from netbox_ops.backups import BackupError, observe_backup_postgres_version
 from netbox_ops.config import Configuration, migration_configuration_identity
 from netbox_ops.upgrade_execution import UpgradeExecutionError, validate_netbox_only_pins
 from netbox_ops.migration_environment import (
@@ -21,7 +21,7 @@ from netbox_ops.migration_environment import (
 )
 from netbox_ops.upgrade_runtime import (
     LtreeObservation, MigrationExecutionContext, _diagnostic_probe, _probe_failure, observe_backup_ltree,
-    observe_backup_postgres_version, probe_ltree, validate_upgrade_runtime,
+    probe_ltree, validate_upgrade_runtime,
 )
 
 
@@ -56,7 +56,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_local_backup_observations_only_use_fixed_read_only_catalogue_queries(self):
         cfg = replace(self.cfg, database='backup_target', postgres_port=55432)
-        with patch('netbox_ops.upgrade_runtime._pg', side_effect=[
+        with patch('netbox_ops.backups._pg', side_effect=[
             'backup_target|16.4 (fixture)', 'backup_target|t|t',
             'backup_target|f|t', 'backup_target|f|f', 'other_database|t|t',
             BackupError('private output\x1b[2J'), 'backup_target|16.4\nprivate',

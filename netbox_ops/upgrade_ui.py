@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Callable
 
+from .backups import observe_backup_postgres_version
 from .config import Configuration
 from .migration_environment import CREDENTIAL_NAMES, run_isolated_discovery
 from .i18n import Translator
@@ -39,7 +40,7 @@ from .upgrade_orchestration import (
 from .plugin_upgrade_paths import PluginPathReview, path_lines
 from .upgrade_plan import NetBoxPathError, UpgradePlan, _configured_packages, build_upgrade_plan
 from .upgrade_preflight import review_plan_dependencies
-from .upgrade_runtime import observe_backup_ltree, observe_backup_postgres_version
+from .upgrade_runtime import observe_backup_ltree
 
 _TAG_REF = re.compile(r'[0-9a-f]{40}\trefs/tags/(\S+)')
 _STABLE_TAG = re.compile(r'v([0-9]+)\.([0-9]+)\.([0-9]+)')

@@ -13,9 +13,10 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from netbox_ops.backups import BackupError, BackupManager, _pg, _sql
+from netbox_ops.backups import (
+    BackupError, BackupManager, _pg, _sql, observe_backup_ltree_catalogue, observe_backup_postgres_version,
+)
 from netbox_ops.config import Configuration, DEFAULT_UNITS
-from netbox_ops.upgrade_runtime import observe_backup_ltree, observe_backup_postgres_version
 
 
 def sha256(data):
@@ -78,18 +79,15 @@ class RealBackupTests(unittest.TestCase):
         self.assertEqual(observe_backup_postgres_version(self.cfg), actual)
         available = _sql("SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'ltree')",
                          database=self.database, cfg=self.cfg) == 't'
-        expected = 'backup_ltree_available' if available else 'backup_ltree_missing'
-        evidence = observe_backup_ltree(self.cfg)
-        self.assertEqual((evidence.status, evidence.details[0].key), ('unknown', expected))
+        self.assertEqual(observe_backup_ltree_catalogue(self.cfg), 'available' if available else 'missing')
         installed = "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'ltree')"
         self.assertEqual(_sql(installed, database=self.database, cfg=self.cfg), 'f')
         if available:
             _sql('CREATE EXTENSION ltree', database=self.database, cfg=self.cfg)
-            evidence = observe_backup_ltree(self.cfg)
-            self.assertEqual((evidence.status, evidence.details[0].key), ('unknown', 'backup_ltree_installed'))
+            self.assertEqual(observe_backup_ltree_catalogue(self.cfg), 'installed')
         missing = replace(self.cfg, database='nbo_missing_database')
         self.assertIsNone(observe_backup_postgres_version(missing))
-        self.assertEqual(observe_backup_ltree(missing).details[0].key, 'backup_ltree_unknown')
+        self.assertIsNone(observe_backup_ltree_catalogue(missing))
 
     def _clean_databases(self):
         _pg('dropdb', '--if-exists', '--force', self.database, cfg=self.cfg)
