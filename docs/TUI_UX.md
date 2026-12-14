@@ -152,6 +152,14 @@ from coverage. A finished partial result can show 3/3 with a warning and Partial
 task label. A failed, cancelled, pending or unrun phase gets no completion credit.
 Backups keep the counts supplied by the backup worker.
 
+Lead discovery results with the blocker and remedy. Group local observations
+under a shared scope note and keep catalogue coverage beside the release list.
+In D, pair each local observation with the corresponding NetBox requirement
+and check status. In E, retain stage, source and role context, including
+overall findings when a plugin has focus. Leave operational remedies in D.
+Show refresh keys only where they work. Read-only reports use the scroll and
+Back footer, including discovery and picker details.
+
 D expands the current discovery result or picker selection. On the dashboard,
 D shows plan readiness, the primary blocker and next action, changes, requirements
 and coverage gaps. E shows focused evidence, distinct overall findings and the

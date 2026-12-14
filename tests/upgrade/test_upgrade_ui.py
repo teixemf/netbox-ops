@@ -933,6 +933,23 @@ class UpgradeTuiTests(InterfaceFixture):
                     self.assertTrue(any(f'{count}/3' in text for text in frame))
                     self.assertEqual(menu.t('ut_finished_partial') in frame, state == 'partial')
 
+    def test_cancelled_discovery_never_counts_unfinished_work(self):
+        from concurrent.futures import Future
+
+        dashboard, menu = self._dashboard()
+        dashboard._discovery_screen = 'full'
+        dashboard._discovery_states = dict(inventory='done', releases='done',
+                                           suggestions='partial', assessment='running')
+        dashboard.future = Future()
+        dashboard.future.cancel()
+        dashboard._poll()
+        dashboard._draw()
+        frame = [text for _, _, text, _ in menu.stdscr.frames[-1]]
+        self.assertIn(('prepare', 'not_run'), dashboard._discovery_tasks())
+        self.assertTrue(any('2/3' in text for text in frame))
+        self.assertNotIn(menu.t('ut_finished_partial'), frame)
+        self.assertFalse(dashboard._discovery_can_continue())
+
     def test_local_observations_keep_unverified_scope_in_dashboard_and_reports(self):
         from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
         from netbox_ops.upgrade_targets import ReleaseAvailability
@@ -957,6 +974,13 @@ class UpgradeTuiTests(InterfaceFixture):
                 self.assertIn(menu.t('ut_binary_version', version='6.2.24'), panel)
                 self.assertFalse(dashboard._enabled('validate'))
                 self.assertFalse(dashboard._enabled('execute'))
+                discovery = dashboard._discovery_result_lines(width=114)
+                self.assertEqual(discovery[0], (menu.t('upgrade_worktree_untracked_one'), 'failure'))
+                self.assertLess(discovery.index((menu.t('ut_local_heading'), 'section')),
+                                discovery.index((menu.t('ut_coverage'), 'section')))
+                self.assertEqual(discovery.count((menu.t('ut_local_scope'), 'warning')), 1)
+                self.assertIn((menu.t('upgrade_worktree_refresh'), ''), discovery)
+                self.assertNotIn('F5', str(dashboard._discovery_result_lines(full=True)))
                 with patch.object(menu, '_show_lines') as show:
                     for view, title in ((dashboard._details, 'ut_plan_title'),
                                         (dashboard._evidence, 'ut_evidence_title')):
@@ -966,6 +990,30 @@ class UpgradeTuiTests(InterfaceFixture):
                         self.assertEqual(body.count(menu.t('upgrade_msg_backup_ltree_missing')), 1)
                         self.assertEqual(body.count('HTTP 404'), int(title == 'ut_plan_title'))
                         self.assertIn('4.7.7', body)
+                        self.assertNotIn('F5', body)
+                        self.assertNotIn('— / >=', body)
+                        self.assertNotIn('?; >=', body)
+                        self.assertEqual(body.count(menu.t('ut_local_scope')), 1)
+                        self.assertEqual(menu.t('upgrade_worktree_untracked_action') in body,
+                                         title == 'ut_plan_title')
+                        self.assertIn(self.blocker.paths[0], body)
+                        texts = [text for text, _ in show.call_args.args[1]]
+                        for value, required in (('16.16', '>= 15.0'), ('6.2.24', '>= 6.0')):
+                            index = next(i for i, line in enumerate(texts) if value in line)
+                            pair = texts[index + int(title == 'ut_evidence_title')]
+                            self.assertIn(required, pair)
+                            self.assertIn(menu.t('ut_check_unknown'), pair)
+                    dashboard._evidence(dashboard._rows()[1])
+                    plugin = str(show.call_args.args[1])
+                    self.assertIn('example-plugin', plugin)
+                    self.assertIn(menu.t('ut_overall'), plugin)
+                    self.assertIn(menu.t('upgrade_msg_prerequisite_python'), plugin)
+                    self.assertEqual(plugin.count('16.16'), 1)
+                    self.assertEqual(plugin.count('6.2.24'), 1)
+                    self.assertEqual(plugin.count(menu.t('upgrade_msg_backup_ltree_missing')), 1)
+                    self.assertNotIn('F5', plugin)
+                self.assertEqual(model.selection, snapshot.selection)
+                self.assertFalse(dashboard._enabled('execute'))
                 probe.assert_called_once()
 
     def test_discovery_availability_details_and_scroll(self):
@@ -1635,6 +1683,23 @@ class UpgradeTuiTests(InterfaceFixture):
         self.assertTrue(removed)
         self.assertFalse(model.accept(stale))
         self.assertTrue(any('1/1' in text for _, _, text, _ in menu.stdscr.writes))
+
+    def test_read_only_reports_ignore_refresh_and_return_to_the_same_selection(self):
+        for language in LANGUAGES:
+            keys = [ord('d'), curses.KEY_F5, 27, 10, ord('d'), curses.KEY_F5, 10,
+                    ord('e'), curses.KEY_F5, 27, 10, ord('d'), curses.KEY_F5, 10, 27, 27]
+            dashboard, menu = self._dashboard(keys, (16, 50), language)
+            with patch.object(menu, '_show_lines', wraps=menu._show_lines) as reports:
+                self._run_dashboard(dashboard, menu)
+            self.assertEqual(len(reports.call_args_list), 4)
+            for call in reports.call_args_list:
+                self.assertEqual(call.args[2], menu.t('ut_read_evidence_hint'))
+                self.assertNotIn('F5', str(call.args[1]))
+            self.assertEqual(dashboard.cursor, 0)
+            self.assertEqual(dashboard.model.selection.netbox, '4.4.2')
+            self.assertEqual(dict(dashboard.model.selection.plugins), {'example-plugin': '2.0.0'})
+            self.assertIsNone(dashboard.plan)
+            self.assertFalse(dashboard._enabled('execute'))
 
     def test_dashboard_picker_cancel_and_confirm_preserve_other_targets(self):
         for picker_keys, expected in (([27], '4.4.2'), ([curses.KEY_DOWN, curses.KEY_DOWN, 10], '4.4.1'), ([10], '4.4.0')):
@@ -2382,7 +2447,7 @@ class UpgradeTuiTests(InterfaceFixture):
                             self.assertIn(frame['path'], ''.join(result))
                             self.assertIn(t('upgrade_worktree_refresh'), joined)
                             self.assertIn(t('upgrade_inventory_redis_binary', version='7.2.1'), joined)
-                            self.assertIn(t('upgrade_msg_extension_worktree_unknown'), joined)
+                            self.assertIn(t('ut_local_scope'), joined)
                             if frame['scenario'] == 'worktree-unavailable':
                                 self.assertIn(t('upgrade_inventory_backup_postgres_unknown'), joined)
                                 self.assertIn(t('upgrade_msg_backup_ltree_unknown'), joined)
