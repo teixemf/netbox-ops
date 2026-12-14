@@ -71,10 +71,12 @@ class RuntimeTests(unittest.TestCase):
         for args, kwargs in sql.call_args_list:
             self.assertEqual(args[:7], ('psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1', '-d', cfg.database))
             self.assertEqual(kwargs, {'cfg': cfg, 'timeout': 12, 'isolated': True})
-            query = args[-1]
-            self.assertTrue(query.startswith('BEGIN READ ONLY; SET LOCAL search_path = pg_catalog; '))
-            self.assertTrue(query.endswith('ROLLBACK;'))
-            self.assertNotIn('CREATE EXTENSION', query)
+            self.assertEqual(args[7::2], ('-c',) * 5)
+            self.assertEqual(args[8:14:2], ('BEGIN READ ONLY', 'SET LOCAL search_path = pg_catalog',
+                                            "SET LOCAL statement_timeout = '5s'"))
+            self.assertTrue(args[14].startswith('SELECT current_database(), '))
+            self.assertEqual(args[-1], 'ROLLBACK')
+            self.assertNotIn('CREATE EXTENSION', args[14])
 
     def verify(self):
         validate_upgrade_runtime(

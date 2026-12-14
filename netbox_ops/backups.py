@@ -159,10 +159,12 @@ def _backup_database_observation(cfg: Configuration, fields: str) -> str | None:
     if not DATABASE_PATTERN.fullmatch(cfg.database):
         return None
     try:
-        result = _pg('psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1', '-d', cfg.database, '-c',
-                     'BEGIN READ ONLY; SET LOCAL search_path = pg_catalog; '
-                     "SET LOCAL statement_timeout = '5s'; "
-                     f'SELECT current_database(), {fields}; ROLLBACK;',
+        # Separate requests preserve the SELECT output rather than the result
+        # of the last command in a multi-statement -c string.
+        result = _pg('psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1', '-d', cfg.database,
+                     '-c', 'BEGIN READ ONLY', '-c', 'SET LOCAL search_path = pg_catalog',
+                     '-c', "SET LOCAL statement_timeout = '5s'",
+                     '-c', f'SELECT current_database(), {fields}', '-c', 'ROLLBACK',
                      timeout=12, cfg=cfg, isolated=True)
     except BackupError:
         return None
