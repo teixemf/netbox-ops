@@ -558,7 +558,14 @@ class UpgradeDashboard:
     def _plan_lines(self):
         t = self.t
         if not self._plan_matches():
-            return list(dict.fromkeys([*self._overview_lines(), *self._inventory_lines()]))
+            overview = self._overview_lines()
+            inventory = self._inventory_lines()
+            if inventory:
+                lines = [overview[0], (t('ut_inventory_title'), 'section'), *inventory]
+                if len(overview) > 1:
+                    lines.extend([(t('ut_overall'), 'section'), *overview[1:]])
+                return lines
+            return overview
         lines = [self._readiness()]
         plan = self.plan
         if plan.blockers or plan.warnings:
@@ -753,6 +760,7 @@ class UpgradeDashboard:
                 *([(path_heading(row.plugin_path, self.t), 'warning')] if row.plugin_path else []),
                 *(self._python_stage_line(stage) for stage in stages),
                 *actions,
+                *([(self.t('ut_prerequisites_short'), 'section')] if row.assessment.prerequisites else []),
                 *(line for item in row.assessment.evidence
                   for line in self._finding_lines(row, item, discovery=discovery, picker=picker)),
                 *self._ltree_provider_lines(row)]
@@ -777,6 +785,13 @@ class UpgradeDashboard:
                         return lines[0]
         return None
 
+    def _local_context(self, row):
+        if (row.component is None and self._inventory_valid and self.model is not None
+                and self.model.context.can_observe_local_services and self.snapshot is not None
+                and self.snapshot.selection == self.model.selection and not self._plan_matches()):
+            return self.model.context
+        return None
+
     def _compact_component_lines(self, row, width):
         t = self.t
         name = self._name(row.component)
@@ -789,9 +804,10 @@ class UpgradeDashboard:
             result.append((path_heading(row.plugin_path, t), 'warning'))
         stage_finding = self._python_stage_finding(row.assessment.python_stages)
         reason = self._primary_reason(row) if style in ('warning', 'failure') else None
+        local = self._local_context(row)
         if stage_finding and (stage_finding.status == 'conflict' or not reason or reason[1] != 'failure'):
             result.append(self._python_stage_line(stage_finding))
-        elif reason:
+        elif reason and (not local or reason[1] == 'failure'):
             result.append(reason)
         checks = row.assessment.prerequisites
         # Exact validated prerequisites replace preliminary runtime checks only
@@ -804,7 +820,11 @@ class UpgradeDashboard:
                             if review.ltree != 'not-required'}
                            if row.component is None and self._plan_matches() else {})
         if checks or validated_ltree:
-            result.extend([('', ''), (t('ut_prerequisites_short'), 'section')])
+            if not local:
+                result.append(('', ''))
+            result.append((t('ut_prerequisites_short'), 'section'))
+            if local:
+                result.append((t('ut_scope' if row.assessment.ltree else 'ut_connections'), 'warning'))
             multiple = len({stage for stage, _ in checks}) > 1
             entries = []
             for stage, item in checks:
@@ -818,6 +838,12 @@ class UpgradeDashboard:
                     name = 'ltree'
                 else:
                     name, value, check = self._message(item.name), f'{item.installed or "?"} / {self._message(item.required)}', item.status
+                    if local and item.installed is None:
+                        key = getattr(item.name, 'key', None)
+                        if key == 'prerequisite_postgres' and local.backup_postgres:
+                            value = f"{self._message(item.required)} · " + t('ut_backup_version', version=local.backup_postgres)
+                        elif key == 'prerequisite_redis' and local.redis_binary:
+                            value = f"{self._message(item.required)} · " + t('ut_binary_version', version=local.redis_binary)
                 entries.append((f'{stage}: {name}' if multiple else name, value, check))
             for stage, observed in validated_ltree.items():
                 label = f'{stage}: ltree' if multiple else 'ltree'
@@ -834,6 +860,8 @@ class UpgradeDashboard:
                 for index, part in enumerate(self.menu._backup_wrap(content, available)):
                     result.append((prefix + part, 'check_' + check) if index == 0 else
                                   (' ' * len(prefix) + part, ''))
+            if local and row.assessment.ltree:
+                result.extend((self._message(detail), '') for detail in row.assessment.ltree.details)
         if self.future is None:
             result.append((t('ut_evidence_hint'), 'muted'))
         return result
@@ -870,7 +898,10 @@ class UpgradeDashboard:
                 next_step = (t('ut_discovery_retry'), 'muted')
         elif inventory_lines := self._inventory_lines():
             reason = inventory_lines[0]
-            next_step = (t('ut_discovery_retry'), 'muted')
+            if compact and self._inventory_valid and self.model and self.model.context.worktree_blockers:
+                reason = (t('ut_git_review'), 'failure')
+            refresh = t('ut_key_refresh')
+            next_step = (f"{t('ut_details_key')} / {refresh}" if compact else refresh, 'muted')
         elif self._plan_matches():
             if advisory := self._material_plan_path():
                 path_notice = (path_heading(advisory, t, compact=compact), 'warning')
@@ -978,50 +1009,82 @@ class UpgradeDashboard:
     def _details(self, row):
         t = self.t
         rows = self._rows()
-        lines = [(t('ut_plan'), 'section'), *self._plan_lines(), (t('ut_available'), 'section')]
+        lines = [(t('ut_plan'), 'section'), *self._plan_lines()]
+        if any(component.current != component.target for component in rows):
+            lines.append((t('ut_available'), 'section'))
         for component in rows:
             if component.current != component.target:
-                lines.append((f'{self._name(component.component)}: {component.current} → {component.target} '
+                lines.append((f'• {self._name(component.component)}: {component.current} → {component.target} '
                               f'[{self._status(component.assessment)}]', _STYLES[component.assessment.status]))
         lines.extend(self._path_lines(rows))
         core = rows[0]
-        for item in core.assessment.evidence:
-            if self._evidence_kind(item) in (LTREE_PREREQUISITE, 'ltree_diagnostic', 'ltree_observation'):
-                lines.extend(line for line in self._finding_lines(core, item) if line not in lines)
+        if not self._plan_matches() and core.assessment.prerequisites:
+            lines.append((t('ut_requirements'), 'section'))
+            for stage, item in core.assessment.prerequisites:
+                observed = f'{item.installed or "—"} / '
+                lines.append((f'• {stage}: {self._message(item.name)} · {observed}{self._message(item.required)} '
+                              f'[{t("ut_check_" + item.status)}]', ''))
+        if not (self._local_context(core) and core.assessment.ltree):
+            for item in core.assessment.evidence:
+                if self._evidence_kind(item) in (LTREE_PREREQUISITE, 'ltree_diagnostic', 'ltree_observation'):
+                    lines.extend(line for line in self._finding_lines(core, item) if line not in lines)
         lines.extend(self._ltree_provider_lines(core))
-        if self.snapshot:
-            lines.extend((self._message(warning), 'warning') for warning in self.snapshot.warnings)
+        if self.snapshot and self.model and self.snapshot.selection == self.model.selection:
+            coverage = self._release_details(self.snapshot, gaps_only=True)
+            if self.snapshot.unmapped_releases:
+                coverage.append((t('ut_release_unmapped'), 'warning'))
+            warnings = [(self._message(note), 'warning') for note in self.snapshot.warnings]
+            if coverage:
+                lines = [line for line in lines if line not in coverage]
+                lines.extend([(t('ut_coverage'), 'section'), *dict.fromkeys(coverage)])
+            remaining = [line for line in warnings if line not in lines]
+            if remaining:
+                lines.extend([(t('ut_overall'), 'section'), *remaining])
         if self._discovery_incomplete():
             lines.extend([(t('ut_discovery_heading'), 'section'),
                           *self._discovery_lines(100, compact=False)])
         if self._plan_matches():
             lines.extend(self._catalogue_lines())
-        lines.append((t('ut_evidence_next'), 'muted'))
-        self.menu._show_lines(self.title, lines, t('ut_read_evidence_hint'), allow_quit=True)
+        self.menu._show_lines(t('ut_plan_title'), lines, t('ut_read_evidence_hint'), allow_quit=True)
 
     def _evidence(self, row):
         diagnostic = self._plan_diagnostic(self._rows()) or self._catalogue_lines()
-        lines = [*diagnostic, (self.t('ut_preliminary'), 'section'),
-                 *self._component_lines(row), *self._path_lines((row,)), *self._inventory_lines()]
+        t = self.t
+        inventory = self._inventory_lines()
+        focused = row.assessment
+        if self._local_context(row) and focused.ltree:
+            # The inventory already gives the catalogue observation and role scope.
+            focused = replace(focused, evidence=tuple(
+                item for item in focused.evidence if self._evidence_kind(item) not in
+                ('ltree_observation', 'ltree_diagnostic')))
+            if any(self._evidence_kind(item) == LTREE_PREREQUISITE for item in focused.evidence):
+                inventory = [line for line in inventory if line[0] != t('upgrade_msg_extension_worktree_unknown')]
+        lines = [*diagnostic, (t('ut_preliminary'), 'section'),
+                 *self._component_lines(replace(row, assessment=focused)), *self._path_lines((row,))]
+        if inventory:
+            lines.extend([(t('ut_inventory_title'), 'section'), *inventory])
         if (not self._plan_matches() and self.snapshot is not None and self.model is not None
                 and self.snapshot.selection == self.model.selection):
-            aggregate = replace(self._rows()[0], assessment=self.snapshot.overall)
-            lines.extend([(self.t('ut_plan'), 'section'),
-                          *(line for item in aggregate.assessment.evidence
-                            if item not in self._rows()[0].assessment.evidence
-                            for line in self._finding_lines(aggregate, item))])
-            stages = self.snapshot.overall.python_stages
-            lines.extend(self._python_stage_line(stage) for stage in stages)
+            core = self._rows()[0]
+            aggregate = replace(core, assessment=self.snapshot.overall)
+            overall = [line for item in aggregate.assessment.evidence
+                       if item not in core.assessment.evidence and item not in focused.evidence
+                       for line in self._finding_lines(aggregate, item)]
+            stages = [stage for stage in aggregate.assessment.python_stages
+                      if stage not in focused.python_stages]
+            overall.extend(self._python_stage_line(stage) for stage in stages)
             finding = self._python_stage_finding(stages)
             if finding:
-                lines.append(self._python_next(finding))
+                overall.append(self._python_next(finding))
+            if overall:
+                lines.extend([(t('ut_overall'), 'section'), *overall])
         if self._discovery_incomplete():
             lines.extend([(self.t('ut_discovery_heading'), 'section'),
                           *self._discovery_lines(100, compact=False)])
         if self._plan_matches():
             lines.extend([(self.t('ut_plan'), 'section'),
                           *((line, '') for line in summary_lines(self.plan, self.t, details=True, localized=True))])
-        self.menu._show_lines(self.title, lines, self.t('ut_read_evidence_hint'), allow_quit=True)
+        self.menu._show_lines(t('ut_evidence_title'), lines, t('ut_read_evidence_hint'), allow_quit=True)
 
     def _correctable_pins(self):
         if not self._plan_matches():
@@ -1304,7 +1367,7 @@ class UpgradeDashboard:
                     if (self._plan_matches() and (self.plan.blockers or self.plan.warnings)
                             and self._material_plan_path()):
                         heading += ' | ' + t('ut_path_details_key')
-                    elif gap:
+                    elif gap and not self._inventory_lines():
                         heading += ' | ' + t('ut_details_key')
                 menu._put(detail_y, 3, _clip(heading, width), 'section')
                 if not gap or self.future is not None:
@@ -1318,6 +1381,17 @@ class UpgradeDashboard:
         return (self.future is None and not self.error and self._inventory_valid
                 and self.model is not None and self.snapshot is not None
                 and self.snapshot.selection == self.model.selection)
+
+    def _release_details(self, snapshot, *, gaps_only=False):
+        lines = []
+        for item in snapshot.releases:
+            if not gaps_only or item.coverage != 'checked':
+                key = 'partial_coverage' if item.coverage == 'partial' else item.coverage
+                lines.append((self.t('ut_release_detail', component=self._name(item.component),
+                                     installed=item.installed or '?', coverage=self.t('ut_release_' + key)),
+                              'muted' if item.coverage == 'checked' else 'warning'))
+            lines.extend((self._message(note), 'warning') for note in item.diagnostics)
+        return lines
 
     def _discovery_result_lines(self, *, full=False, width=None):
         if self.future is not None:
@@ -1366,12 +1440,7 @@ class UpgradeDashboard:
                          if getattr(item.source, 'key', None) == 'local_inventory_source')
         if full:
             lines.append((t('ut_release_sources'), 'muted'))
-            for item in snapshot.releases:
-                lines.append((t('ut_release_detail', component=self._name(item.component),
-                                installed=item.installed or '?', coverage=t('ut_release_partial_coverage' if item.coverage == 'partial'
-                                                         else 'ut_release_' + item.coverage)),
-                              'muted' if item.coverage == 'checked' else 'warning'))
-                lines.extend((self._message(note), 'warning') for note in item.diagnostics)
+            lines.extend(self._release_details(snapshot))
         # Identical wrapped version rows may belong to different components.
         # Deduplicate diagnostics, never the release rows themselves.
         result = []
@@ -1393,7 +1462,7 @@ class UpgradeDashboard:
                     item.component is not None and item.coverage in ('partial', 'unavailable')
                     for item in self.snapshot.releases):
                 preparation.add('partial')
-            state = next((state for state in ('running', 'failed', 'partial', 'pending', 'not_run')
+            state = next((state for state in ('running', 'failed', 'pending', 'not_run', 'partial')
                           if state in preparation), 'done')
             key = 'assessment' if states.get('suggestions') == 'not_applicable' else 'prepare'
             tasks.append((key, state))
@@ -1419,14 +1488,17 @@ class UpgradeDashboard:
             return False
         h, w = frame
         width = w - 6
-        done = sum(state in ('done', 'review') for _, state in tasks)
+        # A settled partial result records work completed, not a successful check.
+        done = sum(state in ('done', 'review') or (state == 'partial' and not busy and not self.error)
+                   for _, state in tasks)
         count = f'{done}/{len(tasks)}' if tasks else '—'
         gap = 1 if h >= 22 else 0
         menu._paint(3, 2, w - 4, 3)
         menu._put(3, 3, t('nbo_progress_heading'), 'section')
         current = next((t('ut_discovery_' + task) for task, state in tasks if state == 'running'),
                        t('ut_checking') if busy else
-                       t('nbo_task_state_failed') if self.error else
+                       t('nbo_task_state_failed') if self.error or any(state == 'failed' for _, state in tasks) else
+                       t('ut_finished_partial') if incomplete and tasks and done == len(tasks) else
                        t('ut_discovery_partial') if incomplete else
                        t('ut_discovery_complete_review' if self._discovery_screen == 'full'
                          and self._discovery_request == 'suggest' else 'ut_discovery_finished'))

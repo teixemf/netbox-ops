@@ -909,6 +909,7 @@ class UpgradeTuiTests(InterfaceFixture):
                 ('running', 'pending', 'running'), ('done', 'pending', 'pending'),
                 ('review', 'running', 'running'), ('partial', 'review', 'partial'),
                 ('failed', 'not_run', 'failed'), ('done', 'not_run', 'not_run'),
+                ('partial', 'pending', 'pending'), ('partial', 'not_run', 'not_run'),
                 ('done', 'review', 'done'), ('review', 'review', 'done')):
             with self.subTest(suggestion=suggestion, assessment=assessment):
                 dashboard._discovery_states = dict(inventory='done', releases='done',
@@ -917,6 +918,55 @@ class UpgradeTuiTests(InterfaceFixture):
                                  [('inventory', 'done'), ('releases', 'done'), ('prepare', expected)])
         dashboard._discovery_states.update(suggestions='not_applicable', assessment='running')
         self.assertEqual(dashboard._discovery_tasks()[-1], ('assessment', 'running'))
+
+    def test_discovery_counts_settled_phases_separately_from_quality(self):
+        for language in LANGUAGES:
+            dashboard, menu = self._dashboard(language=language)
+            dashboard._discovery_screen = 'full'
+            for state, count in (('partial', 3), ('done', 3), ('running', 2),
+                                 ('failed', 2), ('not_run', 2), ('pending', 2)):
+                with self.subTest(language=language, state=state):
+                    dashboard._discovery_states = dict(inventory='review', releases='done',
+                                                       suggestions='done', assessment=state)
+                    dashboard._draw()
+                    frame = [text for _, _, text, _ in menu.stdscr.frames[-1]]
+                    self.assertTrue(any(f'{count}/3' in text for text in frame))
+                    self.assertEqual(menu.t('ut_finished_partial') in frame, state == 'partial')
+
+    def test_local_observations_keep_unverified_scope_in_dashboard_and_reports(self):
+        from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
+        from netbox_ops.upgrade_targets import ReleaseAvailability
+
+        for language in LANGUAGES:
+            dashboard, menu = self._dashboard(language=language)
+            context = replace(self.context, cfg=self.cfg, worktree_blockers=(self.blocker,),
+                              postgres=None, redis=None, backup_postgres='16.16', redis_binary='6.2.24',
+                              tags=('v4.7.7', *self.context.tags))
+            model = dashboard.model = dashboard.model.refreshed(context)
+            model.select(None, '4.7.7')
+            local = LtreeObservation('Local backup database: ltree files unavailable.', 'backup_ltree_missing')
+            with patch('netbox_ops.upgrade_targets.observe_backup_ltree',
+                       return_value=LtreeEvidence('unknown', (local,))) as probe:
+                snapshot = model.evaluate(model.request('assess'))
+                release = ReleaseAvailability('example-plugin', '1.0', None, 'unavailable', ('HTTP 404',))
+                dashboard.snapshot = replace(snapshot, warnings=('HTTP 404',), releases=(release,))
+                core = dashboard._rows()[0]
+                panel = str(dashboard._compact_component_lines(core, 70))
+                self.assertIn(menu.t('ut_scope'), panel)
+                self.assertIn(menu.t('ut_backup_version', version='16.16'), panel)
+                self.assertIn(menu.t('ut_binary_version', version='6.2.24'), panel)
+                self.assertFalse(dashboard._enabled('validate'))
+                self.assertFalse(dashboard._enabled('execute'))
+                with patch.object(menu, '_show_lines') as show:
+                    for view, title in ((dashboard._details, 'ut_plan_title'),
+                                        (dashboard._evidence, 'ut_evidence_title')):
+                        view(core)
+                        self.assertEqual(show.call_args.args[0], menu.t(title))
+                        body = str(show.call_args.args[1])
+                        self.assertEqual(body.count(menu.t('upgrade_msg_backup_ltree_missing')), 1)
+                        self.assertEqual(body.count('HTTP 404'), int(title == 'ut_plan_title'))
+                        self.assertIn('4.7.7', body)
+                probe.assert_called_once()
 
     def test_discovery_availability_details_and_scroll(self):
         from netbox_ops.upgrade_targets import ReleaseAvailability
@@ -937,7 +987,7 @@ class UpgradeTuiTests(InterfaceFixture):
                                                suggestions='done', assessment='review')
             self.assertTrue(dashboard._discovery_can_continue())
             self.assertTrue(dashboard._draw())
-            self.assertTrue(any('2/3' in text for _, _, text, _ in menu.stdscr.frames[-1]))
+            self.assertTrue(any('3/3' in text for _, _, text, _ in menu.stdscr.frames[-1]))
             lines = dashboard._discovery_result_lines()
             self.assertTrue(any('demo-plugin: 1.0.0 → 3.0.0' in line and style == ''
                                 for line, style in lines))

@@ -82,7 +82,7 @@ COMPONENT DETAILS                 UPGRADE PLAN
 example-plugin                    Plan: Not checked
 1.0.0 -> 2.0.0                   NetBox: 4.4.9 -> 4.7.6
 Warning                           Stages: ?
-Q Quit | Esc Back | Enter Open | Tab Actions | D Details | E Evidence | P Pins | F5 Rediscover
+Q Quit | Esc Back | Enter Open | Tab Actions | D Plan details | E Evidence | P Pins | F5 Rediscover
 ```
 
 The aligned table sizes columns to content and groups Core and Plugins without
@@ -90,12 +90,11 @@ selectable group headings. On short screens, the current group remains visible
 above the scroll window. Counts and operations follow the visible rows. Use the Services/Backups
 frame-background operation bar and separators, sharing separator rows with
 headings on short terminals. Enabled actions have brackets; a disabled
-focused action keeps its muted label and a distinct focus marker. Details
-remain accessible with D, including complete prerequisite reasons and stage evidence.
+focused action keeps its muted label and a distinct focus marker. D summarizes the plan. E retains prerequisite reasons and stage evidence.
 An asterisk marks a changed target, not a checkbox. The target cell uses the
 same semantic colour as its status; component names and current versions stay
 neutral. In monochrome, text and focus remain explicit. Move with arrows/j/k,
-Home/End and Page Up/Down. Enter opens the version picker, D Details opens the scrollable plan overview, E opens complete technical evidence (including the fingerprint),
+Home/End and Page Up/Down. Enter opens the version picker, D opens the scrollable plan overview, E opens complete technical evidence (including the fingerprint),
 P reviews local pins, and Tab or Shift+Tab switches between rows and actions.
 The plan overview prioritizes readiness, blockers and required actions ahead of
 warnings and stage validation. A contextual Correct plugin pins action appears only for
@@ -148,7 +147,20 @@ or a detectable change to the config or installation binding requires
 Rediscover. This does not monitor external changes; exact validation and
 locked execution-time checks remain authoritative.
 
-Upgrade NetBox opens directly into the planned changes dashboard. Operations
+Upgrade NetBox starts with read-only discovery. Count settled phases separately
+from coverage. A finished partial result can show 3/3 with a warning and Partial
+task label. A failed, cancelled, pending or unrun phase gets no completion credit.
+Backups keep the counts supplied by the backup worker.
+
+D expands the current discovery result or picker selection. On the dashboard,
+D shows plan readiness, the primary blocker and next action, changes, requirements
+and coverage gaps. E shows focused evidence, distinct overall findings and the
+exact validated summary when available. Both reports use the normal scroll and
+Back footer. Enter returns to the dashboard with focus intact. Keep local backup
+database observations and Redis binary versions explicitly scoped alongside the
+requirements. Neither establishes NetBox connectivity or role privileges.
+
+Enter on a usable discovery result opens the planned changes dashboard. Operations
 stay immediately below the scrollable target table. Reserve rows for overall
 readiness, the primary reason and the footer before expanding the table.
 Use side-by-side component and plan panels on wider screens; use a compact
