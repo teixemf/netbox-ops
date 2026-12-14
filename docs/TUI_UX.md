@@ -380,6 +380,13 @@ applicable target discovery; reuse it until inventory refresh. Available but
 not installed is a required action, not an OK status. The contextual admin
 action remains available only after matching full plan validation.
 
+When Git blocks upgrades, show the reason and count as a blocking status.
+Use neutral text for sanitized paths, manual remediation and F5 Rediscover
+guidance. Keep these lines scrollable on compact terminals. Label independent
+observations with their source, the local backup database or Redis binary,
+and show application connection and role checks as unverified. A local
+catalogue result leaves ltree usability unverified for the NetBox roles.
+
 For NetBox 4.7+ the read-only plan matches the database against the backup target and distinguishes installed/usable, available/installable, missing files, insufficient migration privileges, unusable schema, mismatched runtime and unverified connections. Detailed review shows role, server version, schema and search path without credentials. Native NetBox migrations create the extension when permitted; execution verifies usability before restarting writers. No extension is created by plan review. Unverified peer/OS-user-dependent migration authentication and unresolved prerequisites require DBA review.
 
 When the migration role cannot install ltree, the contextual Install ltree

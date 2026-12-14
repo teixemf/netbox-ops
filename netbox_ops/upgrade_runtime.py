@@ -13,7 +13,7 @@ from functools import partial
 from typing import Callable
 
 from .upgrade_messages import UpgradeMessage, diagnostic_prefix
-from .backups import _isolated_pg_binary, _sql
+from .backups import LTREE_AVAILABLE_SQL, LTREE_INSTALLED_SQL, _isolated_pg_binary, _sql, observe_backup_ltree_catalogue
 from .config import (
     Configuration, DATABASE_PATTERN, migration_configuration_identity, reload_migration_configuration,
 )
@@ -233,7 +233,7 @@ SELECT
     session_user::text, COALESCE(current_schema(), ''), current_setting('search_path'),
     COALESCE((SELECT n.nspname FROM pg_extension e JOIN pg_namespace n
               ON n.oid = e.extnamespace WHERE e.extname = 'ltree'), ''),
-    EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'ltree'),
+    {LTREE_INSTALLED_SQL},
     EXISTS (
         SELECT 1 FROM pg_extension e
         JOIN pg_type t ON t.typnamespace = e.extnamespace AND t.typname = 'ltree'
@@ -241,8 +241,7 @@ SELECT
           AND has_schema_privilege(e.extnamespace, 'USAGE')
           AND has_type_privilege(t.oid, 'USAGE')
     ),
-    EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'ltree'
-            AND default_version IS NOT NULL),
+    {LTREE_AVAILABLE_SQL},
     EXISTS (
         SELECT 1 FROM pg_available_extensions a
         JOIN pg_available_extension_versions v
@@ -308,6 +307,23 @@ class LtreeEvidence:
             middle, patch = divmod(minor, 100)
             return f'{major}.{middle}.{patch}'
         return f'{major}.{minor}'
+
+
+def observe_backup_ltree(cfg: Configuration) -> LtreeEvidence:
+    """Report local catalogue facts without checking or inferring application privileges."""
+    status = observe_backup_ltree_catalogue(cfg)
+    if status == 'installed':
+        observation = LtreeObservation('Local backup database: ltree installed.', 'backup_ltree_installed')
+    elif status == 'available':
+        observation = LtreeObservation('Local backup database: ltree available, but not installed.',
+                                       'backup_ltree_available')
+    elif status == 'missing':
+        observation = LtreeObservation('Local backup database: ltree files unavailable.',
+                                       'backup_ltree_missing')
+    else:
+        observation = UpgradeMessage('Local backup database: could not read the ltree catalogue.',
+                                     'backup_ltree_unknown')
+    return LtreeEvidence('unknown', (observation,))
 
 
 # A narrow administrative path: explicit local Unix socket, postgres peer

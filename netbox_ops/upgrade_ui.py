@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Callable
 
+from .backups import observe_backup_postgres_version
 from .config import Configuration
 from .migration_environment import CREDENTIAL_NAMES, run_isolated_discovery
 from .i18n import Translator
@@ -18,15 +19,16 @@ from .plugin_compatibility import (
     CompatibilityError, ReleaseChoice, discover_stable_releases, fetch_pypi_json,
     fetch_release_declaration, isolated_metadata_open, review_plugin_upgrade,
 )
+from .services import redis_binary_version
 from .upgrade_combined import probe_server_versions
 from .upgrade_messages import render_upgrade_evidence, render_upgrade_message
 from .upgrade_diagnostics import (
     CommandFailure, ReleaseCatalogueError, ReleaseCatalogueReason, discovery_error_lines,
-    execution_error_lines, inventory_diagnostic_lines, netbox_path_lines, release_catalogue_lines,
+    execution_error_lines, inventory_diagnostic_rows, netbox_path_lines, release_catalogue_lines,
     run_checked,
 )
 from .upgrade_discovery import (
-    GitNetBoxInstallation, GitWorktreeBlocker, UpgradeDiscoveryError,
+    LTREE_PREREQUISITE, GitNetBoxInstallation, GitWorktreeBlocker, UpgradeDiscoveryError, check_prerequisites,
     inspect_git_installation, inspect_git_inventory, require_clean_worktree,
 )
 from .upgrade_execution import ExecutionApproval, UpgradeExecutionError
@@ -38,6 +40,7 @@ from .upgrade_orchestration import (
 from .plugin_upgrade_paths import PluginPathReview, path_lines
 from .upgrade_plan import NetBoxPathError, UpgradePlan, _configured_packages, build_upgrade_plan
 from .upgrade_preflight import review_plan_dependencies
+from .upgrade_runtime import observe_backup_ltree
 
 _TAG_REF = re.compile(r'[0-9a-f]{40}\trefs/tags/(\S+)')
 _STABLE_TAG = re.compile(r'v([0-9]+)\.([0-9]+)\.([0-9]+)')
@@ -96,6 +99,8 @@ class UpgradeContext:
     worktree_blockers: tuple[GitWorktreeBlocker, ...] = ()
     inventory_reasons: tuple[str, ...] = ()
     release_failure: ReleaseCatalogueReason | None = None
+    backup_postgres: str | None = None
+    redis_binary: str | None = None
 
     @property
     def plugins(self) -> tuple[tuple[str, str | None], ...]:
@@ -119,13 +124,26 @@ class UpgradeContext:
     def can_validate(self) -> bool:
         return not self.worktree_blockers and self.inventory_state == 'done'
 
-    def diagnostic_lines(self, t: Translator) -> list[str]:
+    @property
+    def can_observe_local_services(self) -> bool:
+        # A Git blocker never authorizes imports from the checkout. These
+        # independent observations use the configured backup target and OS tools.
+        return bool(self.worktree_blockers and self.cfg is not None and not self.plugin_selection_incomplete)
+
+    def diagnostic_rows(self, t: Translator, *, cli: bool = False) -> list[tuple[str, str]]:
         reasons = self.inventory_reasons
         if self.inventory is not None and self.plugin_selection_incomplete:
             reasons += ('plugin_mapping',)
         if self.inventory_state == 'partial':
             reasons = ('partial', *reasons)
-        return inventory_diagnostic_lines(t, blockers=self.worktree_blockers, reasons=reasons)
+        rows = inventory_diagnostic_rows(t, blockers=self.worktree_blockers, reasons=reasons, cli=cli)
+        if self.can_observe_local_services:
+            for name, value in (('backup_postgres', self.backup_postgres), ('redis_binary', self.redis_binary)):
+                rows.append((t('upgrade_inventory_' + name, version=value) if value is not None
+                             else t('upgrade_inventory_' + name + '_unknown'),
+                             '' if value is not None else 'warning'))
+            rows.append((t('upgrade_inventory_servers_worktree'), 'warning'))
+        return rows
 
     @property
     def targets(self) -> tuple[str, ...]:
@@ -151,8 +169,11 @@ def discover_context(cfg: Configuration, *, releases: bool = True, read_only: bo
         inventory = None
         reasons.append('plugins')
     context = UpgradeContext(installation, inventory, (), None, None, cfg, read_only, blockers)
-    postgres = redis = None
-    if blockers or context.plugin_selection_incomplete:
+    postgres = redis = backup_postgres = redis_binary = None
+    if context.can_observe_local_services:
+        backup_postgres = observe_backup_postgres_version(cfg)
+        redis_binary = redis_binary_version(isolated=True)
+    elif context.plugin_selection_incomplete:
         reasons.append('servers_skipped')
     else:
         try:
@@ -170,8 +191,8 @@ def discover_context(cfg: Configuration, *, releases: bool = True, read_only: bo
             if not read_only:
                 raise
             release_failure = exc.reason
-    return UpgradeContext(installation, inventory, tags, postgres, redis, cfg, read_only, blockers,
-                          tuple(reasons), release_failure)
+    return replace(context, tags=tags, postgres=postgres, redis=redis, inventory_reasons=tuple(reasons),
+                   release_failure=release_failure, backup_postgres=backup_postgres, redis_binary=redis_binary)
 
 
 def require_complete_inventory(context: UpgradeContext) -> PluginInventory:
@@ -395,7 +416,7 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
             return run_ltree_cli(args, cfg, t)
         if args.action in ('inspect', 'versions'):
             context = discover_context(cfg, releases=args.action == 'inspect', read_only=True)
-            for line in context.diagnostic_lines(t):
+            for line, _ in context.diagnostic_rows(t, cli=True):
                 print(line, file=sys.stderr)
             if context.release_failure is not None:
                 for line in release_catalogue_lines(context.release_failure, t, action='cli'):
@@ -412,7 +433,15 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
             print(t('upgrade_versions', current=context.installation.version,
                     target=context.targets[0] if context.targets else '-'))
             print(f'Python: {context.installation.python_version}')
-            print(f'PostgreSQL: {context.postgres or "?"}; Redis: {context.redis or "?"}')
+            if context.can_observe_local_services:
+                # With no selected target, only check ltree if the installed release requires it.
+                if any(item.name == LTREE_PREREQUISITE for item in
+                       check_prerequisites(context.installation.version, context.installation.python_version)):
+                    for detail in observe_backup_ltree(cfg).details:
+                        print(render_upgrade_message(detail, t), file=sys.stderr)
+                    print(t('upgrade_msg_extension_worktree_unknown'), file=sys.stderr)
+            else:
+                print(f'PostgreSQL: {context.postgres or "?"}; Redis: {context.redis or "?"}')
             for name, version in context.plugins:
                 print(f'{name}: {version}')
             for target in context.targets:

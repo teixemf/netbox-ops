@@ -9,10 +9,13 @@ import tarfile
 import tempfile
 import unittest
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from netbox_ops.backups import BackupError, BackupManager, _pg, _sql
+from netbox_ops.backups import (
+    BackupError, BackupManager, _pg, _sql, observe_backup_ltree_catalogue, observe_backup_postgres_version,
+)
 from netbox_ops.config import Configuration, DEFAULT_UNITS
 
 
@@ -70,6 +73,21 @@ class RealBackupTests(unittest.TestCase):
         _pg('createdb', '--owner', self.owner, '--template', 'template0',
             '--encoding', 'UTF8', '--lc-collate', 'C', '--lc-ctype', 'C',
             name, cfg=self.cfg)
+
+    def test_independent_upgrade_observations_use_the_configured_local_database(self):
+        actual = _sql('SHOW server_version', database=self.database, cfg=self.cfg).partition(' ')[0]
+        self.assertEqual(observe_backup_postgres_version(self.cfg), actual)
+        available = _sql("SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'ltree')",
+                         database=self.database, cfg=self.cfg) == 't'
+        self.assertEqual(observe_backup_ltree_catalogue(self.cfg), 'available' if available else 'missing')
+        installed = "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'ltree')"
+        self.assertEqual(_sql(installed, database=self.database, cfg=self.cfg), 'f')
+        if available:
+            _sql('CREATE EXTENSION ltree', database=self.database, cfg=self.cfg)
+            self.assertEqual(observe_backup_ltree_catalogue(self.cfg), 'installed')
+        missing = replace(self.cfg, database='nbo_missing_database')
+        self.assertIsNone(observe_backup_postgres_version(missing))
+        self.assertIsNone(observe_backup_ltree_catalogue(missing))
 
     def _clean_databases(self):
         _pg('dropdb', '--if-exists', '--force', self.database, cfg=self.cfg)

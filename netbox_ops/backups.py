@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 from typing import Callable
 
 from .backup_progress import BackupProgress, ProgressCallback, TaskCallback, batch_tasks, create_tasks, restore_tasks
-from .config import Configuration
+from .config import Configuration, DATABASE_PATTERN
 from .migration_environment import clean_tool_environment
 from .netbox_version import read_netbox_version
 from .platform import pg_binary, PlatformError
@@ -147,6 +147,45 @@ def _sql(sql: str, database: str = 'postgres', cfg: Configuration | None = None,
     isolation = {'isolated': True} if isolated else {}
     return _pg('psql', '-X', '-v', 'ON_ERROR_STOP=1', '-A', '-t', '-d', database,
                '-c', sql, timeout=90, cfg=cfg, **isolation)
+
+
+LTREE_INSTALLED_SQL = "EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'ltree')"
+LTREE_AVAILABLE_SQL = ("EXISTS (SELECT 1 FROM pg_catalog.pg_available_extensions "
+                       "WHERE name = 'ltree' AND default_version IS NOT NULL)")
+
+
+def _backup_database_observation(cfg: Configuration, fields: str) -> str | None:
+    """Read fixed public catalogue fields through the existing local backup client."""
+    if not DATABASE_PATTERN.fullmatch(cfg.database):
+        return None
+    try:
+        # Separate requests preserve the SELECT output rather than the result
+        # of the last command in a multi-statement -c string.
+        result = _pg('psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1', '-d', cfg.database,
+                     '-c', 'BEGIN READ ONLY', '-c', 'SET LOCAL search_path = pg_catalog',
+                     '-c', "SET LOCAL statement_timeout = '5s'",
+                     '-c', f'SELECT current_database(), {fields}', '-c', 'ROLLBACK',
+                     timeout=12, cfg=cfg, isolated=True)
+    except BackupError:
+        return None
+    database, _, value = result.partition('|')
+    return value if database == cfg.database else None
+
+
+def observe_backup_postgres_version(cfg: Configuration) -> str | None:
+    """Observe the running server for the configured local backup database."""
+    value = _backup_database_observation(cfg, "current_setting('server_version')")
+    if value is not None:
+        version = value.partition(' ')[0]
+        if re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}', version):
+            return version
+    return None
+
+
+def observe_backup_ltree_catalogue(cfg: Configuration) -> str | None:
+    """Observe extension presence and availability without checking role permissions."""
+    value = _backup_database_observation(cfg, f'{LTREE_INSTALLED_SQL}, {LTREE_AVAILABLE_SQL}')
+    return {'t|t': 'installed', 't|f': 'installed', 'f|t': 'available', 'f|f': 'missing'}.get(value)
 
 
 def _safe_directory(path: Path) -> Path:

@@ -28,7 +28,7 @@ from .upgrade_plan import (
     NetBoxPathError, NetBoxPathFinding, NetBoxPathReason, UpgradePlanError, _number,
     required_netbox_path,
 )
-from .upgrade_runtime import LtreeEvidence, LtreeObservation, probe_ltree
+from .upgrade_runtime import LtreeEvidence, LtreeObservation, observe_backup_ltree, probe_ltree
 from .upgrade_ui import UpgradeContext, discover_context, official_tags
 
 # One evaluation is bounded; the caller can continue with another request.
@@ -527,23 +527,29 @@ class TargetModel:
         # model. Never reuse this preliminary observation to authorize DDL.
         if self._ltree_evidence is None:
             budget.take(0)
-            if not self.context.can_validate:
-                # The shared discovery diagnostic explains why this live check
-                # was skipped. No application or database probe is safe here.
+            if self.context.can_observe_local_services:
+                self._ltree_evidence = observe_backup_ltree(self.context.cfg)
+            elif not self.context.can_validate:
+                # The inventory diagnostic explains why probes are unavailable.
                 self._ltree_evidence = LtreeEvidence('unknown')
-                return self._ltree_evidence
-            try:
-                self._ltree_evidence = (self._ltree_probe(self.context.cfg, self.context.installation)
-                                        if self.context.cfg is not None else LtreeEvidence('unknown', (
-                                            UpgradeMessage('Database configuration unavailable', 'probe_configuration'),)))
-            except (UpgradeExecutionError, OSError, ValueError):
-                self._ltree_evidence = LtreeEvidence('unknown', (UpgradeMessage('Read-only database/runtime probe failed', 'probe_failed'),))
+            else:
+                try:
+                    self._ltree_evidence = (self._ltree_probe(self.context.cfg, self.context.installation)
+                                            if self.context.cfg is not None else LtreeEvidence('unknown', (
+                                                UpgradeMessage('Database configuration unavailable', 'probe_configuration'),)))
+                except (UpgradeExecutionError, OSError, ValueError):
+                    self._ltree_evidence = LtreeEvidence('unknown', (UpgradeMessage('Read-only database/runtime probe failed', 'probe_failed'),))
             budget.take(0)
         return self._ltree_evidence
 
     def _ltree_prerequisite(self, budget, *, native_creation):
         observed = self._observed_ltree(budget)
         status = observed.status
+        if self.context.worktree_blockers:
+            return Prerequisite(LTREE_PREREQUISITE, UpgradeMessage('installed and usable', 'extension_required'),
+                                None, 'unknown', UpgradeMessage(
+                                    'ltree usability for NetBox and migration roles was not checked because Git blocks upgrades.',
+                                    'extension_worktree_unknown'))
         detail = {
             'installed': UpgradeMessage(
                 'Extension installed and usable by the service and migration roles',

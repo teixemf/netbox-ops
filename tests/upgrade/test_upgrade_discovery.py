@@ -9,13 +9,17 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from netbox_ops.config import Configuration, DEFAULT_UNITS
 from netbox_ops.i18n import Translator
 from netbox_ops.migration_environment import run_isolated_discovery, trusted_discovery_executable
+from netbox_ops.plugin_inventory import PluginInventory
+from netbox_ops.services import redis_binary_version
 from netbox_ops.upgrade_diagnostics import discovery_error_lines
 from netbox_ops.upgrade_discovery import (
     UpgradeDiscoveryError, _run, _worktree_blockers, check_prerequisites,
     inspect_git_installation, inspect_git_inventory,
 )
+from netbox_ops.upgrade_ui import discover_context
 
 
 class DiscoveryEnvironmentTests(unittest.TestCase):
@@ -72,6 +76,20 @@ class DiscoveryEnvironmentTests(unittest.TestCase):
                            return_value='/usr/bin/git'):
                     args[1](['git', 'status'], env={'NETBOX_DB_PASSWORD': 'canary'})
                 self.assertNotIn('NETBOX_DB_PASSWORD', runner.call_args.kwargs['env'])
+
+    def test_isolated_redis_binary_probe_ignores_checkout_path_and_environment(self):
+        executable = '/usr/bin/redis-server'
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, 'Redis server v=7.2.1', ''))
+        with (patch.dict(os.environ, {'PATH': '/untrusted', 'REDISCLI_AUTH': 'sentinel'}),
+              patch('netbox_ops.migration_environment.trusted_discovery_executable',
+                    return_value=executable) as trusted):
+            self.assertEqual(redis_binary_version(runner=runner, isolated=True), '7.2.1')
+            trusted.assert_called_once_with(executable)
+            self.assertEqual(runner.call_args.args[0], [executable, '--version'])
+            self.assertEqual(runner.call_args.kwargs['cwd'], '/')
+            self.assertNotIn('REDISCLI_AUTH', runner.call_args.kwargs['env'])
+            runner.return_value.stdout = 'v=private-text\x1b[2J'
+            self.assertIsNone(redis_binary_version(runner=runner, isolated=True))
 
 
 class GitInstallationTests(unittest.TestCase):
@@ -179,6 +197,44 @@ class GitInstallationTests(unittest.TestCase):
         with self.assertRaises(UpgradeDiscoveryError) as error:
             inspect_git_inventory(self.root)
         self.assertEqual(error.exception.reason, 'release')
+
+    @unittest.skipUnless(os.geteuid() == 0, 'Requires a root-owned disposable Git checkout')
+    def test_backup_suffix_cannot_authorize_application_probes(self):
+        app = self.root / 'netbox/netbox'
+        backup = app / 'configuration.py.bak-20261214'
+        code = app / 'diagnostic_fixture.py'
+        code.write_text('# pristine fixture\n')
+        self.git('add', str(code))
+        self.git('commit', '-qm', 'Fixture source')
+        inventory = PluginInventory(self.root, 'hash', (), (), (), (), ())
+        cfg = Configuration(DEFAULT_UNITS)
+        with (patch('netbox_ops.upgrade_ui.inspect_git_inventory', side_effect=lambda: inspect_git_inventory(self.root)),
+              patch('netbox_ops.upgrade_ui.inventory_plugins', return_value=inventory),
+              patch('netbox_ops.upgrade_ui.probe_server_versions') as probe,
+              patch('netbox_ops.upgrade_ui.observe_backup_postgres_version', return_value='16.4'),
+              patch('netbox_ops.upgrade_ui.redis_binary_version', return_value='7.2.1')):
+            backup.write_text('# fixture configuration backup\n')
+            benign = discover_context(cfg, read_only=True, releases=False)
+            self.assertEqual(benign.worktree_blockers[0].paths, ('"netbox/netbox/configuration.py.bak-20261214"',))
+            backup.unlink()
+            backup.symlink_to(code)
+            ambiguous = discover_context(cfg, read_only=True, releases=False)
+            self.assertEqual(ambiguous.worktree_blockers, benign.worktree_blockers)
+            backup.unlink()
+            code.write_text('raise RuntimeError("unexpected import")\n')
+            tracked = discover_context(cfg, read_only=True, releases=False)
+            self.assertEqual(tracked.worktree_blockers[0].kind, 'tracked')
+            for context in (benign, ambiguous, tracked):
+                self.assertFalse(context.can_validate)
+                self.assertEqual((context.postgres, context.redis), (None, None))
+                self.assertEqual((context.backup_postgres, context.redis_binary), ('16.4', '7.2.1'))
+            probe.assert_not_called()
+            code.write_text('# pristine fixture\n')
+            probe.return_value = ('16.4', '7.2.1')
+            refreshed = discover_context(cfg, read_only=True, releases=False)
+            self.assertTrue(refreshed.can_validate)
+            self.assertIsNone(refreshed.backup_postgres)
+            probe.assert_called_once_with(cfg, refreshed.installation)
 
     def test_porcelain_rename_copy_counts_paths_and_escapes_hostile_names(self):
         status = ('R  renamed\n\x1b[2J\u202e\0?? old name\0C  new copy\0old copy\0'
