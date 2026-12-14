@@ -78,36 +78,49 @@ def netbox_path_lines(finding: NetBoxPathFinding, t: Translator, *, cli: bool = 
             t('upgrade_path_' + action)]
 
 
-def inventory_diagnostic_lines(t: Translator, *, blockers: tuple[GitWorktreeBlocker, ...] = (),
-                               reasons: tuple[str, ...] = ()) -> list[str]:
-    lines = []
-    if blockers:
-        lines.append(t('upgrade_worktree_blocked'))
+def inventory_diagnostic_rows(t: Translator, *, blockers: tuple[GitWorktreeBlocker, ...] = (),
+                              reasons: tuple[str, ...] = (), cli: bool = False) -> list[tuple[str, str]]:
+    rows = []
     for blocker in blockers:
-        lines.append(t('upgrade_worktree_' + blocker.kind, count=blocker.count))
-        lines.extend(f'  {path}' for path in blocker.paths)
+        key = 'upgrade_worktree_' + blocker.kind + ('_one' if blocker.count == 1 else '')
+        rows.append((t(key, count=blocker.count), 'failure'))
+        rows.extend((f'  {path}', '') for path in blocker.paths)
         if blocker.count > len(blocker.paths):
-            lines.append(t('upgrade_worktree_omitted', count=blocker.count - len(blocker.paths)))
-    lines.extend(t('upgrade_plugin_selection_warning' if reason == 'plugin_mapping'
-                   else 'upgrade_inventory_' + reason) for reason in reasons)
-    return lines
+            rows.append((t('upgrade_worktree_omitted', count=blocker.count - len(blocker.paths)), 'muted'))
+        rows.append((t('upgrade_worktree_' + blocker.kind + '_action'), ''))
+    if blockers:
+        rows.append((t('upgrade_worktree_refresh_cli' if cli else 'upgrade_worktree_refresh'), ''))
+    rows.extend((t('upgrade_plugin_selection_warning' if reason == 'plugin_mapping'
+                   else 'upgrade_inventory_' + reason), 'warning') for reason in reasons)
+    return rows
+
+
+def discovery_error_rows(error: UpgradeDiscoveryError, t: Translator, *, cli: bool = False) -> list[tuple[str, str]]:
+    rows = []
+    if error.version is not None:
+        rows.append((t('upgrade_inventory_observed_netbox', version=error.version), ''))
+        rows.append((t('upgrade_inventory_partial'), 'warning'))
+    rows.extend(inventory_diagnostic_rows(t, blockers=error.blockers, cli=cli))
+    if error.reason != 'worktree':
+        rows.append((t('upgrade_plugin_selection_warning' if error.reason == 'plugin_mapping'
+                       else 'upgrade_inventory_' + error.reason), 'failure'))
+    return rows
 
 
 def discovery_error_lines(error: UpgradeDiscoveryError, t: Translator) -> list[str]:
-    lines = []
-    if error.version is not None:
-        lines.append(t('upgrade_inventory_observed_netbox', version=error.version))
-        lines.append(t('upgrade_inventory_partial'))
-    reasons = () if error.reason == 'worktree' else (error.reason,)
-    return lines + inventory_diagnostic_lines(t, blockers=error.blockers, reasons=reasons)
+    return [line for line, _ in discovery_error_rows(error, t, cli=True)]
+
+
+def execution_error_rows(error: UpgradeExecutionError, t: Translator, *, cli: bool = False) -> list[tuple[str, str]]:
+    message = str(error) if cli else render_upgrade_message(diagnostic_error_message(error), t)
+    rows = [(t('upgrade_error', message=message), 'failure')]
+    if isinstance(error.__cause__, UpgradeDiscoveryError):
+        rows.extend(discovery_error_rows(error.__cause__, t, cli=cli))
+    return rows
 
 
 def execution_error_lines(error: UpgradeExecutionError, t: Translator, *, localized=False) -> list[str]:
-    message = render_upgrade_message(diagnostic_error_message(error), t) if localized else str(error)
-    lines = [t('upgrade_error', message=message)]
-    if isinstance(error.__cause__, UpgradeDiscoveryError):
-        lines.extend(discovery_error_lines(error.__cause__, t))
-    return lines
+    return [line for line, _ in execution_error_rows(error, t, cli=not localized)]
 
 
 class CommandFailure(UpgradeExecutionError):

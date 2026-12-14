@@ -15,11 +15,12 @@ from .config import ConfigError, load_config
 from .plugin_inventory import PluginInventoryError, configured_plugin_packages, inventory_plugins
 from .tui import move_action_focus, move_selection, safe_text, task_marker
 from .upgrade_diagnostics import (
-    ReleaseCatalogueError, discovery_error_lines, netbox_path_lines, release_catalogue_lines,
+    ReleaseCatalogueError, discovery_error_rows, netbox_path_lines, release_catalogue_lines,
 )
 from .upgrade_discovery import LTREE_PREREQUISITE, UpgradeDiscoveryError, inspect_git_installation
 from .upgrade_messages import UpgradeMessage, diagnostic_error_message, render_upgrade_evidence, render_upgrade_message
 from .upgrade_plan import NetBoxPathError, NetBoxPathReason, UpgradePlanError
+from .upgrade_runtime import LtreeObservation
 from .upgrade_targets import (
     MAX_PICKER_ASSESSMENTS, MAX_PICKER_ROWS, TargetAssessment, TargetCatalogue, TargetEvidence, TargetModel,
     TargetRow, TargetSelection, TargetSnapshot, core_ready, deferred_plugin, discover_target_context,
@@ -445,8 +446,8 @@ class UpgradeDashboard:
                 # Expose known discovery diagnostics, not arbitrary exception
                 # representations that could contain configuration values.
                 if isinstance(exc, UpgradeDiscoveryError):
-                    self._discovery_diagnostics = discovery_error_lines(exc, self.t)
-                    self._discovery_error_detail = self._discovery_diagnostics[0]
+                    self._discovery_diagnostics = discovery_error_rows(exc, self.t)
+                    self._discovery_error_detail = self._discovery_diagnostics[0][0]
                 running = [task for task, state in self._discovery_states.items() if state == 'running']
                 for task in running or ['inventory' if discovering else 'assessment']:
                     self._discovery_states[task] = ('partial' if task == 'inventory'
@@ -598,12 +599,19 @@ class UpgradeDashboard:
 
     def _inventory_lines(self):
         if self._discovery_diagnostics:
-            return [(line, 'failure') for line in self._discovery_diagnostics]
+            return self._discovery_diagnostics
         if not self._inventory_valid or self.model is None:
             return []
         context = self.model.context
-        return [(line, 'failure' if context.worktree_blockers else 'warning')
-                for line in context.diagnostic_lines(self.t)]
+        lines = context.diagnostic_rows(self.t)
+        if (context.can_observe_local_services and self.snapshot is not None
+                and self.snapshot.selection == self.model.selection and self.snapshot.rows):
+            ltree = self.snapshot.rows[0].assessment.ltree
+            if ltree is not None:
+                lines.extend((self._message(detail), '' if isinstance(detail, LtreeObservation) else 'warning')
+                             for detail in ltree.details)
+                lines.append((self.t('upgrade_msg_extension_worktree_unknown'), 'warning'))
+        return lines
 
     def _overview_lines(self):
         """Always expose overall readiness before allocating space to evidence."""
@@ -1093,12 +1101,12 @@ class UpgradeDashboard:
             applied = menu._review_plugin_pins(self.title, inventory, eligible=names or None)
         except UpgradeDiscoveryError as exc:
             self._invalidate_plan()
-            self._discovery_diagnostics = discovery_error_lines(exc, self.t)
+            self._discovery_diagnostics = discovery_error_rows(exc, self.t)
             menu._show_lines(self.title, self._inventory_lines(), allow_quit=True)
             return
         except (PluginInventoryError, OSError, UnicodeError):
             self._invalidate_plan()
-            self._discovery_diagnostics = [self.t('upgrade_inventory_plugins')]
+            self._discovery_diagnostics = [(self.t('upgrade_inventory_plugins'), 'failure')]
             menu._show_lines(self.title, self._inventory_lines(), allow_quit=True)
             return
         if applied:
@@ -1915,8 +1923,8 @@ class UpgradeDashboard:
             reason, action = release_catalogue_lines(error.reason, self.t, action='validate')
             availability = 'unknown'
         elif isinstance(error, UpgradeDiscoveryError):
-            self._discovery_diagnostics = discovery_error_lines(error, self.t)
-            reason, action = self._discovery_diagnostics[0], self.t('ut_discovery_retry')
+            self._discovery_diagnostics = discovery_error_rows(error, self.t)
+            reason, action = self._discovery_diagnostics[0][0], self.t('ut_discovery_retry')
         else:
             reason, action = self.t(generic_key), self.t('ut_validate_retry')
         self._validation_failure = _ValidationFailure(reason, action, availability)

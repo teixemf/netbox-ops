@@ -32,6 +32,7 @@ from netbox_ops.upgrade_discovery import (
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_git import OFFICIAL_REMOTE
 from netbox_ops.upgrade_plan import build_upgrade_plan
+from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
 from netbox_ops.upgrade_tui import netbox_overview
 from netbox_ops.upgrade_ui import (
     UpgradeContext, alternative_release_choices, discover_context, execute_plan, make_plan, official_tags,
@@ -219,17 +220,22 @@ class SharedInterfaceTests(InterfaceFixture):
             with self.assertRaisesRegex(UpgradeDiscoveryError, 'configured plugins'):
                 make_plan(context, 'plugins', None, {'example-plugin': None})
 
-    def test_inventory_preserves_installed_versions_and_skips_live_probes_when_blocked(self):
+    def test_inventory_preserves_scoped_observations_and_skips_application_probes_when_blocked(self):
         with (patch('netbox_ops.upgrade_ui.inspect_git_inventory', return_value=GitInstallationInventory(
                   self.installation, (self.blocker,))),
               patch('netbox_ops.upgrade_ui.inventory_plugins', return_value=self.inventory),
               patch('netbox_ops.upgrade_ui.official_tags', return_value=self.context.tags),
               patch('netbox_ops.upgrade_ui.probe_server_versions') as probe,
+              patch('netbox_ops.upgrade_ui.observe_backup_postgres_version', return_value='16.4') as database,
+              patch('netbox_ops.upgrade_ui.redis_binary_version', return_value='7.2.1') as redis,
               patch('netbox_ops.upgrade_ui.build_upgrade_plan') as build):
             context = discover_context(self.cfg, read_only=True)
             self.assertEqual(context.targets[0], '4.4.2')
             self.assertEqual(context.plugins, self.context.plugins)
             self.assertEqual(context.inventory_state, 'review')
+            self.assertEqual((context.backup_postgres, context.redis_binary), ('16.4', '7.2.1'))
+            self.assertEqual((context.postgres, context.redis), (None, None))
+            self.assertFalse(context.can_validate)
             for operation, target, plugins in (
                 ('netbox', '4.4.2', {}), ('plugins', None, {'example-plugin': '2.0.0'}),
                 ('stack', '4.4.2', {'example-plugin': '2.0.0'}),
@@ -238,6 +244,8 @@ class SharedInterfaceTests(InterfaceFixture):
                     make_plan(context, operation, target, plugins)
                 self.assertEqual(error.exception.blockers, (self.blocker,))
             probe.assert_not_called()
+            database.assert_called_once_with(self.cfg)
+            redis.assert_called_once_with(isolated=True)
             build.assert_not_called()
 
     def test_clean_preliminary_inventory_needs_fresh_strict_validation(self):
@@ -402,11 +410,8 @@ class UpgradeCliTests(InterfaceFixture):
 
     def test_blocked_inspect_succeeds_with_exact_localized_worktree_guidance(self):
         expected = {
-            'en': 'Unrecognized untracked NetBox paths (1). Review them manually. Move confirmed configuration '
-                  'backups to protected storage outside the checkout, then refresh inventory.',
-            'pt': 'Caminhos do NetBox não seguidos pelo Git e não reconhecidos (1). Reveja-os manualmente. Mova as '
-                  'cópias de segurança de configuração confirmadas para armazenamento protegido fora do checkout '
-                  'e atualize o inventário.',
+            'en': 'Upgrade blocked: 1 unexpected path in the NetBox installation.',
+            'pt': 'Atualização bloqueada: 1 caminho inesperado na instalação do NetBox.',
         }
         for language, diagnostic in expected.items():
             args = build_parser().parse_args(['upgrade', 'inspect'])
@@ -417,13 +422,22 @@ class UpgradeCliTests(InterfaceFixture):
                   patch('netbox_ops.upgrade_ui.inventory_plugins', return_value=self.inventory),
                   patch('netbox_ops.upgrade_ui.official_tags', return_value=self.context.tags),
                   patch('netbox_ops.upgrade_ui.probe_server_versions') as probe,
+                  patch('netbox_ops.upgrade_ui.observe_backup_postgres_version', return_value=None),
+                  patch('netbox_ops.upgrade_ui.redis_binary_version', return_value='7.2.1'),
+                  patch('netbox_ops.upgrade_ui.observe_backup_ltree') as ltree,
                   redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
                 self.assertEqual(dispatch(args, Translator(language)), 0)
             probe.assert_not_called()
+            ltree.assert_not_called()
             self.assertIn('example-plugin: 1.0.0', out.getvalue())
             self.assertIn('4.4.0 -> 4.4.2', out.getvalue())
-            self.assertIn('PostgreSQL: ?; Redis: ?', out.getvalue())
-            self.assertEqual(err.getvalue().splitlines()[1:3], [diagnostic, '  ' + self.blocker.paths[0]])
+            messages = err.getvalue().splitlines()
+            self.assertEqual(messages[:2], [diagnostic, '  ' + self.blocker.paths[0]])
+            t = Translator(language)
+            self.assertIn(t('upgrade_worktree_refresh_cli'), messages)
+            self.assertIn(t('upgrade_inventory_backup_postgres_unknown'), messages)
+            self.assertIn(t('upgrade_inventory_redis_binary', version='7.2.1'), messages)
+            self.assertIn(t('upgrade_inventory_servers_worktree'), messages)
 
     def test_partial_plugin_inventory_is_reported_without_probing_or_leaking_errors(self):
         args = build_parser().parse_args(['upgrade', 'inspect'])
@@ -440,6 +454,22 @@ class UpgradeCliTests(InterfaceFixture):
         self.assertIn(self.t('upgrade_inventory_partial'), err.getvalue())
         self.assertIn(self.t('upgrade_inventory_plugins'), err.getvalue())
         self.assertNotIn('private', err.getvalue())
+
+    def test_blocked_inspect_reports_only_local_ltree_observation_for_applicable_installed_release(self):
+        context = replace(self.context, cfg=self.cfg, postgres=None, redis=None,
+                          installation=replace(self.installation, version='4.7.3'),
+                          worktree_blockers=(self.blocker,))
+        evidence = LtreeEvidence('unknown', (LtreeObservation(
+            'Local backup database: ltree installed.', 'backup_ltree_installed'),))
+        with (patch('netbox_ops.cli.load_config', return_value=self.cfg),
+              patch('netbox_ops.upgrade_ui.discover_context', return_value=context),
+              patch('netbox_ops.upgrade_ui.observe_backup_ltree', return_value=evidence) as ltree,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err):
+            args = build_parser().parse_args(['upgrade', 'inspect'])
+            self.assertEqual(dispatch(args, self.t), 0)
+        ltree.assert_called_once_with(self.cfg)
+        self.assertIn(self.t('upgrade_msg_backup_ltree_installed'), err.getvalue())
+        self.assertIn(self.t('upgrade_msg_extension_worktree_unknown'), err.getvalue())
 
     def test_blocked_checkout_cannot_review_or_apply_any_cli_operation(self):
         cases = (
@@ -467,7 +497,7 @@ class UpgradeCliTests(InterfaceFixture):
                       redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
                     self.assertEqual(dispatch(args, self.t), 1)
                 self.assertFalse(out.getvalue())
-                self.assertEqual(err.getvalue().splitlines()[0], self.t('upgrade_worktree_blocked'))
+                self.assertEqual(err.getvalue().splitlines()[0], self.t('upgrade_worktree_untracked_one'))
                 self.assertNotIn('private', err.getvalue())
                 for operation in (servers, plan, execute, pin, ltree_probe, ltree_apply):
                     operation.assert_not_called()
@@ -798,8 +828,8 @@ class UpgradeTuiTests(InterfaceFixture):
                 dashboard.plan = self.build(target='4.4.1')
                 dashboard.plan_selection = dashboard.model.selection
                 self.assertTrue(dashboard._enabled('execute'))
-                blocked = replace(self.context, worktree_blockers=(self.blocker,), postgres=None, redis=None,
-                                  inventory_reasons=('servers_skipped',))
+                blocked = replace(self.context, cfg=self.cfg, worktree_blockers=(self.blocker,),
+                                  postgres=None, redis=None, backup_postgres='16.4', redis_binary='7.2.1')
                 pool = Mock()
                 pool.submit.return_value = Future()
                 dashboard._discover(pool)
@@ -814,9 +844,9 @@ class UpgradeTuiTests(InterfaceFixture):
                 dashboard.future = None
                 self.assertFalse(dashboard._enabled('validate'))
                 self.assertFalse(dashboard._enabled('ltree'))
-                self.assertIn((menu.t('upgrade_worktree_untracked', count=1), 'failure'),
+                self.assertIn((menu.t('upgrade_worktree_untracked_one'), 'failure'),
                               dashboard._plan_lines())
-                self.assertIn(('  ' + self.blocker.paths[0], 'failure'), dashboard._discovery_result_lines(full=True))
+                self.assertIn(('  ' + self.blocker.paths[0], ''), dashboard._discovery_result_lines(full=True))
                 with (patch.object(menu, '_show_lines') as show,
                       patch.object(menu, '_review_plugin_pins') as pins,
                       patch('netbox_ops.upgrade_dashboard.inspect_git_installation') as strict):
@@ -2231,6 +2261,7 @@ class UpgradeTuiTests(InterfaceFixture):
                                       (60, 240), (30, 120),
                                       (30, 120), (16, 50), (30, 120), (16, 50), (30, 120),
                                       (16, 50), (30, 120), (45, 160), (16, 50), (45, 160),
+                                      *((16, 50), (30, 120)) * 4,
                                       (30, 120), (30, 120)])
                     low, peak = frames[-2:]
                     self.assertEqual((low['scenario'], peak['scenario']), ('pulse', 'pulse'))
@@ -2291,6 +2322,26 @@ class UpgradeTuiTests(InterfaceFixture):
                                 self.assertGreater(len(frame['pages']), 1)
                             print(f"Actual release layout: {language} {frame['width']}x{frame['height']} "
                                   f"status={frame['status_attrs']} data={frame['data_attrs']}\n" + combined)
+                            continue
+                        if frame['scenario'].startswith('worktree-'):
+                            result = []
+                            for page in frame['pages']:
+                                start = next(y for y, line in enumerate(page) if t('nbo_result_heading') in line)
+                                result.extend(line.strip() for line in page[start + 1:-2])
+                            joined = ' '.join(result)
+                            self.assertIn(frame['path'], ''.join(result))
+                            self.assertIn(t('upgrade_worktree_refresh'), joined)
+                            self.assertIn(t('upgrade_inventory_redis_binary', version='7.2.1'), joined)
+                            self.assertIn(t('upgrade_msg_extension_worktree_unknown'), joined)
+                            if frame['scenario'] == 'worktree-unavailable':
+                                self.assertIn(t('upgrade_inventory_backup_postgres_unknown'), joined)
+                                self.assertIn(t('upgrade_msg_backup_ltree_unknown'), joined)
+                            else:
+                                self.assertIn(t('upgrade_inventory_backup_postgres', version='16.4'), joined)
+                                self.assertIn(t('upgrade_msg_backup_ltree_installed'), joined)
+                            if frame['width'] == 120:
+                                path, blocker = (frame['roles'][role] for role in ('path', 'blocker'))
+                                self.assertEqual(path == blocker, monochrome)
                             continue
                         if frame['scenario'] == 'discovery':
                             for key in ('nbo_progress_heading', 'nbo_task_header', 'nbo_result_heading'):

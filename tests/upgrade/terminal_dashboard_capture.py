@@ -18,7 +18,9 @@ from netbox_ops.i18n import Translator
 from netbox_ops.plugin_compatibility import CompatibilityEvidence
 from netbox_ops.tui import CursesMenu
 from netbox_ops.upgrade_dashboard import UpgradeDashboard
-from netbox_ops.upgrade_discovery import Prerequisite
+from netbox_ops.upgrade_discovery import GitWorktreeBlocker, Prerequisite
+from netbox_ops.upgrade_messages import UpgradeMessage
+from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
 from netbox_ops.upgrade_targets import ReleaseAvailability, TargetAssessment, TargetRow, TargetSnapshot, deferred_plugin
 from tests.upgrade.test_upgrade_ui import UpgradeTuiTests
 
@@ -136,6 +138,56 @@ def capture(screen, language):
                                expected_status=menu.colors.get('success_panel', menu.colors.get('success', 0)),
                                expected_data=menu.colors.get('text_panel', menu.colors.get('text', 0)),
                                offset=dashboard._discovery_result_offset))
+        clean_model, clean_snapshot = dashboard.model, dashboard.snapshot
+        backup = GitWorktreeBlocker('untracked', 1, ('"netbox/netbox/configuration.py.bak-20261214"',))
+        tracked = GitWorktreeBlocker('tracked', 1, ('"netbox/netbox/settings.py"',))
+        ambiguous = GitWorktreeBlocker('untracked', 1, ('"netbox/django.py"',))
+        local = LtreeEvidence('unknown', (LtreeObservation('Local backup database: ltree installed.',
+                                                         'backup_ltree_installed'),))
+        failed = LtreeEvidence('unknown', (UpgradeMessage('Local backup database: could not read the ltree catalogue.',
+                                                         'backup_ltree_unknown'),))
+        for scenario, blocker, postgres, redis, ltree in (
+            ('worktree-backup', backup, '16.4', '7.2.1', local),
+            ('worktree-tracked', tracked, '16.4', '7.2.1', local),
+            ('worktree-ambiguous', ambiguous, '16.4', '7.2.1', local),
+            ('worktree-unavailable', backup, None, '7.2.1', failed),
+        ):
+            context = replace(clean_model.context, cfg=fixture.cfg, worktree_blockers=(blocker,),
+                              postgres=None, redis=None, backup_postgres=postgres, redis_binary=redis,
+                              tags=('v4.7.3', *clean_model.context.tags))
+            dashboard.model = clean_model.refreshed(context)
+            dashboard.model.select(None, '4.7.3')
+            core = clean_snapshot.rows[0]
+            dashboard.snapshot = replace(
+                clean_snapshot, selection=dashboard.model.selection,
+                rows=(replace(core, target='4.7.3', assessment=replace(core.assessment, ltree=ltree)),
+                      *clean_snapshot.rows[1:]),
+                releases=(replace(clean_snapshot.releases[0], newer='4.7.3'), *clean_snapshot.releases[1:]),
+            )
+            dashboard._discovery_states['inventory'] = 'review'
+            for h, w in ((16, 50), (30, 120)):
+                curses.resizeterm(h, w)
+                dashboard._discovery_result_offset = 0
+                assert dashboard._draw()
+                assert not dashboard._enabled('validate') and not dashboard._enabled('execute')
+                pages = []
+                while True:
+                    lines = [screen.instr(y, 0).decode('utf-8', errors='replace').rstrip() for y in range(h)]
+                    pages.append(lines)
+                    if dashboard._discovery_result_offset >= dashboard._discovery_result_limit:
+                        break
+                    dashboard._discovery_key(curses.KEY_NPAGE, None)
+                    assert dashboard._draw()
+                roles = {}
+                for name, needle in (('path', blocker.paths[0]), ('blocker', menu.t(
+                        'upgrade_worktree_' + blocker.kind + '_one'))):
+                    for y, line in enumerate(lines):
+                        if needle in line:
+                            roles[name] = screen.inch(y, line.index(needle)) & curses.A_COLOR
+                result.append(dict(scenario=scenario, height=h, width=w, color=bool(menu.colors),
+                                   lines=pages[0], pages=pages, path=blocker.paths[0], roles=roles))
+        dashboard.model, dashboard.snapshot = clean_model, clean_snapshot
+        dashboard._discovery_states['inventory'] = 'done'
         dashboard.future = Future()
         dashboard._discovery_states.update(releases='running', suggestions='pending', assessment='pending')
         # Read actual curses cell attributes, not only the FakeScreen calls.

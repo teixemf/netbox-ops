@@ -822,15 +822,34 @@ class TargetModelTests(unittest.TestCase):
         self.assertTrue(checks)
         self.assertTrue(all(item.status == 'blocked' and 'plugin-only' in item.detail for item in checks))
 
-    def test_worktree_blocker_skips_preliminary_ltree_probe(self):
+    def test_worktree_blocker_only_reads_local_ltree_catalogue_when_applicable(self):
         from netbox_ops.upgrade_discovery import GitWorktreeBlocker
+        from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
 
-        self.context = replace(self.context, tags=('v4.7.3',), cfg=Mock(),
+        self.context = replace(self.context, tags=('v4.7.3', 'v4.6.2', 'v4.4.0'), cfg=Mock(),
                                worktree_blockers=(GitWorktreeBlocker('tracked', 1, ('"script.py"',)),))
         probe = Mock()
-        result = self.run_request(self.model(ltree_probe=probe))
-        self.assertEqual(result.rows[0].target, '4.7.3')
-        self.assertEqual(result.rows[0].assessment.ltree.status, 'unknown')
+        observed = LtreeEvidence('unknown', (LtreeObservation('Local backup database: ltree installed.'),))
+        with patch('netbox_ops.upgrade_targets.observe_backup_ltree', return_value=observed) as local:
+            model = self.model(ltree_probe=probe)
+            model.select(None, '4.6.2')
+            self.run_request(model)
+            local.assert_not_called()
+            model.select(None, '4.7.3')
+            result = self.run_request(model)
+            self.assertEqual(result.rows[0].assessment.ltree, observed)
+            checks = [item for _, item in result.rows[0].assessment.prerequisites if 'ltree' in item.name]
+            self.assertTrue(checks)
+            self.assertTrue(all(item.status == 'unknown' and item.installed is None for item in checks))
+            self.assertIn('ltree installed', str(result.rows[0].assessment.evidence))
+            self.run_request(model)
+            local.assert_called_once_with(self.context.cfg)
+            self.run_request(model.refreshed(self.context))
+            self.assertEqual(local.call_count, 2)
+            partial = replace(self.context, inventory=None)
+            result = self.run_request(model.refreshed(partial))
+            self.assertEqual(result.rows[0].assessment.ltree.details, ())
+            self.assertEqual(local.call_count, 2)
         probe.assert_not_called()
 
     def test_discovery_failure_keeps_installed_inventory(self):

@@ -347,13 +347,22 @@ manually. Move confirmed configuration backups such as `configuration.py.bak`
 and timestamped variants to protected storage outside the checkout. Then press
 F5 or rerun `upgrade inspect`. netbox-ops leaves local files untouched.
 
-While the worktree is blocked, target selection is preliminary. Live PostgreSQL,
-Redis and ltree checks are skipped. Validation, execution, pin review and ltree
-review require a strict local inspection. A refresh clears any prior review and
-keeps target selections that are still valid. Configuration, Python or plugin
-inventory failures have separate diagnostics. `upgrade inspect` can succeed
-with a complete local inventory and an explicit worktree blocker. Partial or
-failed inventory returns a nonzero exit status.
+While the worktree is blocked, target selection is preliminary. With a complete
+local inventory, discovery can report the running PostgreSQL version of the
+configured local backup database and the installed local Redis binary version.
+When the selected target requires ltree, the dashboard also reads the ltree
+catalogue of that database. With `upgrade inspect`, this check applies to the
+installed release. These observations leave the NetBox PostgreSQL and Redis
+connections and service and migration roles unverified. A failed independent
+check is shown as unavailable. Discovery keeps application probes disabled
+for every worktree blocker, including an unexpected configuration backup.
+
+Validation, execution, pin review and ltree review require a strict local
+inspection. A refresh clears any prior review, reads the observations again
+and keeps target selections that are still valid. Configuration, Python or
+plugin inventory failures have separate diagnostics. `upgrade inspect` can
+succeed with a complete local inventory and an explicit worktree blocker.
+Partial or failed inventory returns a nonzero exit status.
 
 Use Validate plan after edits, review the compact plan with D and technical evidence
 with E before approving. If validation cannot verify the selected tag or a

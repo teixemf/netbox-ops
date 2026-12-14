@@ -394,10 +394,11 @@ class ServiceVersionCache:
             'nginx': ['nginx', '-v'],
             'postgresql': ['runuser', '-u', 'postgres', '--', 'psql', '-X', '-A', '-t',
                            '-d', 'postgres', '-c', 'SHOW server_version'],
-            'redis': ['redis-server', '--version'],
         }
         if name == 'netbox':
             return read_netbox_version() or '—'
+        if name == 'redis':
+            return redis_binary_version(runner=self.runner) or '—'
         if name not in commands:
             return '—'
         if name == 'postgresql':
@@ -418,7 +419,24 @@ class ServiceVersionCache:
         if name == 'nginx':
             match = re.search(r'nginx/([\w.\-]+)', output)
             return match.group(1) if match else '—'
-        if name == 'redis':
-            match = re.search(r'\bv=([\w.\-]+)', output)
-            return match.group(1) if match else '—'
         return output.splitlines()[0][:50] if output else '—'
+
+
+def redis_binary_version(*, runner: Callable = subprocess.run, isolated: bool = False) -> str | None:
+    """Read the installed Redis binary version without connecting to a Redis instance."""
+    try:
+        if isolated:
+            result = run_isolated_discovery(['/usr/bin/redis-server', '--version'], runner=runner, cwd='/',
+                                            text=True, capture_output=True, timeout=12, check=False)
+        else:
+            result = runner(['redis-server', '--version'], text=True, capture_output=True,
+                            timeout=12, check=False)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode:
+        return None
+    match = re.search(r'\bv=([\w.\-]+)', result.stdout or result.stderr or '')
+    version = match[1] if match else None
+    if isolated and (version is None or not re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}', version)):
+        return None
+    return version

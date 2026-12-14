@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from netbox_ops.backups import BackupError
 from netbox_ops.config import Configuration, migration_configuration_identity
 from netbox_ops.upgrade_execution import UpgradeExecutionError, validate_netbox_only_pins
 from netbox_ops.migration_environment import (
@@ -19,7 +20,8 @@ from netbox_ops.migration_environment import (
     MigrationEnvironmentReason,
 )
 from netbox_ops.upgrade_runtime import (
-    LtreeObservation, MigrationExecutionContext, _diagnostic_probe, _probe_failure, probe_ltree, validate_upgrade_runtime,
+    LtreeObservation, MigrationExecutionContext, _diagnostic_probe, _probe_failure, observe_backup_ltree,
+    observe_backup_postgres_version, probe_ltree, validate_upgrade_runtime,
 )
 
 
@@ -51,6 +53,28 @@ class RuntimeTests(unittest.TestCase):
         self.enterContext(patch('netbox_ops.upgrade_runtime.pwd.getpwnam', return_value=
                                 SimpleNamespace(pw_uid=1001, pw_gid=1001, pw_name='netbox')))
         self.enterContext(patch('netbox_ops.upgrade_runtime.os.getgrouplist', return_value=[1001]))
+
+    def test_local_backup_observations_only_use_fixed_read_only_catalogue_queries(self):
+        cfg = replace(self.cfg, database='backup_target', postgres_port=55432)
+        with patch('netbox_ops.upgrade_runtime._pg', side_effect=[
+            'backup_target|16.4 (fixture)', 'backup_target|t|t',
+            'backup_target|f|t', 'backup_target|f|f', 'other_database|t|t',
+            BackupError('private output\x1b[2J'), 'backup_target|16.4\nprivate',
+        ]) as sql:
+            self.assertEqual(observe_backup_postgres_version(cfg), '16.4')
+            for expected in ('installed', 'available', 'missing', 'unknown', 'unknown'):
+                evidence = observe_backup_ltree(cfg)
+                self.assertEqual((evidence.details[0].key, evidence.status, evidence.identity, evidence.admin_port),
+                                 ('backup_ltree_' + expected, 'unknown', '', None))
+                self.assertNotIn('private', str(evidence))
+            self.assertIsNone(observe_backup_postgres_version(cfg))
+        for args, kwargs in sql.call_args_list:
+            self.assertEqual(args[:7], ('psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1', '-d', cfg.database))
+            self.assertEqual(kwargs, {'cfg': cfg, 'timeout': 12, 'isolated': True})
+            query = args[-1]
+            self.assertTrue(query.startswith('BEGIN READ ONLY; SET LOCAL search_path = pg_catalog; '))
+            self.assertTrue(query.endswith('ROLLBACK;'))
+            self.assertNotIn('CREATE EXTENSION', query)
 
     def verify(self):
         validate_upgrade_runtime(
