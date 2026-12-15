@@ -2396,7 +2396,9 @@ class UpgradeTuiTests(InterfaceFixture):
                                       (60, 240), (30, 120),
                                       (30, 120), (16, 50), (30, 120), (16, 50), (30, 120),
                                       (16, 50), (30, 120), (45, 160), (16, 50), (45, 160),
-                                      *((16, 50), (30, 120)) * 4,
+                                      (16, 50), (30, 120),
+                                      (16, 50), (16, 50), (45, 160), (45, 160),
+                                      *((16, 50), (30, 120)) * 3,
                                       (30, 120), (30, 120)])
                     low, peak = frames[-2:]
                     self.assertEqual((low['scenario'], peak['scenario']), ('pulse', 'pulse'))
@@ -2457,6 +2459,18 @@ class UpgradeTuiTests(InterfaceFixture):
                                 self.assertGreater(len(frame['pages']), 1)
                             print(f"Actual release layout: {language} {frame['width']}x{frame['height']} "
                                   f"status={frame['status_attrs']} data={frame['data_attrs']}\n" + combined)
+                            continue
+                        if frame['scenario'].startswith('report-'):
+                            report = [line for page in frame['pages'] for line in page[3:-3]]
+                            self.assertTrue(any(line.startswith('     • ' + t('upgrade_msg_prerequisite_postgres'))
+                                                for line in report))
+                            self.assertTrue(any(line.startswith('       ') and '16.4' in line for line in report))
+                            self.assertTrue(any('>= 15.0' in line for line in report))
+                            if frame['width'] == 50:
+                                self.assertGreater(len(frame['pages']), 1)
+                            print(f"Actual report capture: {language} {frame['width']}x{frame['height']} "
+                                  f"{frame['scenario']} color={frame['color']}\n"
+                                  + '\n'.join(line for page in frame['pages'] for line in page))
                             continue
                         if frame['scenario'].startswith('worktree-'):
                             result = []
