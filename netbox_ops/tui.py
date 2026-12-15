@@ -458,20 +458,22 @@ class CursesMenu:
                     index = move_selection(index, key, len(entries))
 
     @staticmethod
-    def _wrap_report_lines(lines: Sequence[tuple[str, str]], width: int) -> list[tuple[str, str]]:
+    def _wrap_report_lines(lines: Sequence[tuple[str, str]], width: int, *, compact=False) -> list[tuple[str, str]]:
         """Space report sections and preserve the hierarchy of wrapped child lines."""
         wrapped = []
+        margin = 0 if compact else 2
         for line, style in lines:
             content = safe_text(line)
             if style == 'section':
-                if wrapped and wrapped[-1][0]:
+                if not compact and wrapped and wrapped[-1][0]:
                     wrapped.append(('', ''))
                 indent = continuation = ''
+                margin = 2
             elif content.strip():
                 body = content.lstrip(' ')
-                indent = ' ' * (2 + min(len(content) - len(body), width // 4))
+                indent = ' ' * (margin + min(len(content) - len(body), width // 4))
                 content = body
-                continuation = indent + ('  ' if content.startswith('• ') else '')
+                continuation = indent + ('  ' if content.startswith('• ') or style.startswith('status_') else '')
             else:
                 wrapped.append(('', style))
                 continue
@@ -479,8 +481,20 @@ class CursesMenu:
                                   subsequent_indent=continuation, replace_whitespace=False,
                                   drop_whitespace=False, break_long_words=True,
                                   break_on_hyphens=False) or ['']
-            wrapped.extend((part, style) for part in parts)
+            for part in parts:
+                wrapped.append((part, style))
+                if style.startswith('status_'):
+                    style = ''  # Only the first line contains the status label.
         return wrapped
+
+    def _put_report_line(self, y, x, line, style):
+        if style.startswith('status_'):
+            # Only explicitly formatted [status] prefixes carry colour.
+            label, _, _ = line.partition(']')
+            self._put(y, x, line)
+            self._put(y, x, label + ']', style.removeprefix('status_'))
+        else:
+            self._put(y, x, line, 'title_bold' if style == 'section' else style)
 
     def _show_lines(self, title: str, lines: Sequence[tuple[str, str]],
                     hint: str | None = None, *, allow_quit: bool = False,
@@ -509,7 +523,10 @@ class CursesMenu:
                 rows_visible = h - 6
                 offset = max(0, min(offset, max(0, len(wrapped) - rows_visible)))
                 for y, (line, style) in enumerate(wrapped[offset:offset + rows_visible], 3):
-                    self._put(y, 3, line, style)
+                    if grouped:
+                        self._put_report_line(y, 3, line, style)
+                    else:
+                        self._put(y, 3, line, style)
                 if len(wrapped) > rows_visible:
                     self._put(h - 3, 3, f'{offset + 1}-{min(offset + rows_visible, len(wrapped))}/{len(wrapped)}', 'muted')
                 self.stdscr.refresh()

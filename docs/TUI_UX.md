@@ -170,7 +170,18 @@ requirements. Neither establishes NetBox connectivity or role privileges.
 Separate report sections with whitespace, indent their contents, and keep each
 local observation and its stage requirements beneath the corresponding
 component label. Preserve child indentation on wrapping at narrow widths.
-Apply this report layout to D and E, not to unrelated acknowledgement views.
+Use bold headings in the result and read-only reports, including expanded
+discovery. On small screens prioritise the D and Enter labels over extra
+scroll hints. Show incomplete coverage before newer releases. Keep each
+catalogue diagnostic with the affected component, even when errors match.
+
+In D, lead with readiness and required actions. In E, show the blocking
+inventory before the focused checks. Colour the bracketed status separately
+from versions and requirements. A status on a NetBox stage describes that
+application check. The backup database and local Redis binary cannot establish
+the application's database identity or live Tasks and Cache endpoints.
+Keep the exact plan summary and fingerprint intact. Unrelated acknowledgement
+views retain their existing layout.
 
 Enter on a usable discovery result opens the planned changes dashboard. Operations
 stay immediately below the scrollable target table. Reserve rows for overall

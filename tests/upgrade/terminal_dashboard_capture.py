@@ -208,8 +208,16 @@ def capture(screen, language):
                             view(core)
                             pages.append([screen.instr(y, 0).decode('utf-8', errors='replace').rstrip()
                                           for y in range(h)])
-                        result.append(dict(scenario=name, height=h, width=w, color=bool(menu.colors),
-                                           lines=pages[0], pages=pages))
+                        frame = dict(scenario=name, height=h, width=w, color=bool(menu.colors),
+                                     lines=pages[0], pages=pages)
+                        if w == 160:
+                            heading = menu.t('ut_technical_checks' if name == 'report-evidence' else 'ut_local_requirements')
+                            y = next(i for i, line in enumerate(pages[-1]) if heading in line)
+                            frame['bold_heading'] = bool(screen.inch(y, 3) & curses.A_BOLD)
+                            y, line = next((i, line) for i, line in enumerate(pages[-1]) if '>= 15.0' in line)
+                            frame['status_color'] = screen.inch(y, line.index('[')) & curses.A_COLOR
+                            frame['value_color'] = screen.inch(y, line.index('>=')) & curses.A_COLOR
+                        result.append(frame)
         dashboard.model, dashboard.snapshot = clean_model, clean_snapshot
         dashboard._discovery_states['inventory'] = 'done'
         dashboard.future = Future()
