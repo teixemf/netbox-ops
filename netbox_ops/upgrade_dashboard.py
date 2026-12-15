@@ -642,19 +642,18 @@ class UpgradeDashboard:
         lines = [(t('ut_technical_checks' if technical else 'ut_local_heading'), 'section'),
                  (t('ut_local_scope' if core.assessment.ltree else 'upgrade_inventory_servers_worktree'), 'warning')]
         for key, facts in observations.items():
-            requirements = []
-            for stage, item in core.assessment.prerequisites:
-                if getattr(item.name, 'key', None) == key:
-                    requirement = t('ut_service_requirement', required=self._message(item.required),
-                                    status=t('ut_check_' + item.status))
-                    label = f'{stage} · {self._message(item.name)}' if technical else stage
-                    requirements.append(f'{label} · {requirement}')
-            if not technical and len(facts) == len(requirements) == 1:
-                text, style = facts[0]
-                lines.append((f'• {text}  {requirements[0]}', style))
-            else:
+            checks = [(stage, item) for stage, item in core.assessment.prerequisites
+                      if getattr(item.name, 'key', None) == key]
+            lines.append(('', ''))
+            if not checks:
                 lines.extend((f'• {text}', style) for text, style in facts)
-                lines.extend((f'  {text}', '') for text in requirements)
+                continue
+            lines.append((f'• {self._message(checks[0][1].name)}', ''))
+            lines.extend((f'  {text}', style) for text, style in facts)
+            for stage, item in checks:
+                requirement = t('ut_service_requirement', required=self._message(item.required),
+                                status=t('ut_check_' + item.status))
+                lines.append((f'  {stage} · {requirement}', ''))
         return lines
 
     def _overview_lines(self):
@@ -1089,7 +1088,8 @@ class UpgradeDashboard:
                           *self._discovery_lines(100, compact=False)])
         if self._plan_matches():
             lines.extend(self._catalogue_lines())
-        self.menu._show_lines(t('ut_plan_title'), lines, t('ut_read_evidence_hint'), allow_quit=True)
+        self.menu._show_lines(t('ut_plan_title'), lines, t('ut_read_evidence_hint'),
+                              allow_quit=True, grouped=True)
 
     def _evidence(self, row):
         rows = self._rows()
@@ -1131,7 +1131,8 @@ class UpgradeDashboard:
         if self._plan_matches():
             lines.extend([(self.t('ut_plan'), 'section'),
                           *((line, '') for line in summary_lines(self.plan, self.t, details=True, localized=True))])
-        self.menu._show_lines(t('ut_evidence_title'), lines, t('ut_read_evidence_hint'), allow_quit=True)
+        self.menu._show_lines(t('ut_evidence_title'), lines, t('ut_read_evidence_hint'),
+                              allow_quit=True, grouped=True)
 
     def _correctable_pins(self):
         if not self._plan_matches():

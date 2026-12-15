@@ -167,6 +167,10 @@ exact validated summary when available. Both reports use the normal scroll and
 Back footer. Enter returns to the dashboard with focus intact. Keep local backup
 database observations and Redis binary versions explicitly scoped alongside the
 requirements. Neither establishes NetBox connectivity or role privileges.
+Separate report sections with whitespace, indent their contents, and keep each
+local observation and its stage requirements beneath the corresponding
+component label. Preserve child indentation on wrapping at narrow widths.
+Apply this report layout to D and E, not to unrelated acknowledgement views.
 
 Enter on a usable discovery result opens the planned changes dashboard. Operations
 stay immediately below the scrollable target table. Reserve rows for overall

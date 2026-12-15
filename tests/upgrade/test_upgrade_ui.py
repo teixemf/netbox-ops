@@ -950,6 +950,22 @@ class UpgradeTuiTests(InterfaceFixture):
         self.assertNotIn(menu.t('ut_finished_partial'), frame)
         self.assertFalse(dashboard._discovery_can_continue())
 
+    def test_grouped_reports_keep_sections_and_wrapped_children_distinct(self):
+        for language in LANGUAGES:
+            _, menu = self._dashboard(language=language)
+            title = menu.t('ut_required_actions')
+            detail = '  "netbox/netbox/configuration.py.bak-pre-docflow-long-example"'
+            lines = [(menu.t('ut_plan'), 'section'), ('Plan: Blocked', 'failure'),
+                     (title, 'section'), ('• PostgreSQL', ''), (detail, 'warning')]
+            for width in (42, 112):
+                wrapped = menu._wrap_report_lines(lines, width)
+                self.assertEqual(wrapped[:5], [(lines[0][0], 'section'), ('  Plan: Blocked', 'failure'),
+                                              ('', ''), (title, 'section'), ('  • PostgreSQL', '')])
+                self.assertTrue(all(len(line) <= width for line, _ in wrapped))
+                self.assertTrue(all(line.startswith('    ') and style == 'warning'
+                                    for line, style in wrapped[5:]))
+                self.assertEqual(''.join(line.strip() for line, _ in wrapped[5:]), detail.strip())
+
     def test_local_observations_keep_unverified_scope_in_dashboard_and_reports(self):
         from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
         from netbox_ops.upgrade_targets import ReleaseAvailability
@@ -1000,9 +1016,13 @@ class UpgradeTuiTests(InterfaceFixture):
                         texts = [text for text, _ in show.call_args.args[1]]
                         for value, required in (('16.16', '>= 15.0'), ('6.2.24', '>= 6.0')):
                             index = next(i for i, line in enumerate(texts) if value in line)
-                            pair = texts[index + int(title == 'ut_evidence_title')]
+                            pair = texts[index + 1]
+                            self.assertTrue(texts[index - 1].startswith('• '))
+                            self.assertTrue(texts[index].startswith('  '))
+                            self.assertTrue(pair.startswith('  '))
                             self.assertIn(required, pair)
                             self.assertIn(menu.t('ut_check_unknown'), pair)
+                        self.assertTrue(show.call_args.kwargs['grouped'])
                     dashboard._evidence(dashboard._rows()[1])
                     plugin = str(show.call_args.args[1])
                     self.assertIn('example-plugin', plugin)

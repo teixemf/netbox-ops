@@ -457,8 +457,34 @@ class CursesMenu:
                 else:
                     index = move_selection(index, key, len(entries))
 
+    @staticmethod
+    def _wrap_report_lines(lines: Sequence[tuple[str, str]], width: int) -> list[tuple[str, str]]:
+        """Space report sections and preserve the hierarchy of wrapped child lines."""
+        wrapped = []
+        for line, style in lines:
+            content = safe_text(line)
+            if style == 'section':
+                if wrapped and wrapped[-1][0]:
+                    wrapped.append(('', ''))
+                indent = continuation = ''
+            elif content.strip():
+                body = content.lstrip(' ')
+                indent = ' ' * (2 + min(len(content) - len(body), width // 4))
+                content = body
+                continuation = indent + ('  ' if content.startswith('• ') else '')
+            else:
+                wrapped.append(('', style))
+                continue
+            parts = textwrap.wrap(content, width=width, initial_indent=indent,
+                                  subsequent_indent=continuation, replace_whitespace=False,
+                                  drop_whitespace=False, break_long_words=True,
+                                  break_on_hyphens=False) or ['']
+            wrapped.extend((part, style) for part in parts)
+        return wrapped
+
     def _show_lines(self, title: str, lines: Sequence[tuple[str, str]],
-                    hint: str | None = None, *, allow_quit: bool = False) -> bool:
+                    hint: str | None = None, *, allow_quit: bool = False,
+                    grouped: bool = False) -> bool:
         """Return True on Enter, False on cancellation; read-only views may quit."""
         hint = hint or self.t('tui_ack_hint')
         if allow_quit:
@@ -472,11 +498,14 @@ class CursesMenu:
                 h, w = frame
                 width = max(10, w - 8)
                 wrapped: list[tuple[str, str]] = []
-                for line, style in lines:
-                    parts = textwrap.wrap(safe_text(line), width=width,
-                                          replace_whitespace=False, drop_whitespace=False,
-                                          break_long_words=True) or ['']
-                    wrapped.extend((part, style) for part in parts)
+                if grouped:
+                    wrapped = self._wrap_report_lines(lines, width)
+                else:
+                    for line, style in lines:
+                        parts = textwrap.wrap(safe_text(line), width=width,
+                                              replace_whitespace=False, drop_whitespace=False,
+                                              break_long_words=True) or ['']
+                        wrapped.extend((part, style) for part in parts)
                 rows_visible = h - 6
                 offset = max(0, min(offset, max(0, len(wrapped) - rows_visible)))
                 for y, (line, style) in enumerate(wrapped[offset:offset + rows_visible], 3):
