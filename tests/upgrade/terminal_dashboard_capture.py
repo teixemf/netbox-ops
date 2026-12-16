@@ -18,7 +18,7 @@ from netbox_ops.i18n import Translator
 from netbox_ops.plugin_compatibility import CompatibilityEvidence
 from netbox_ops.tui import CursesMenu
 from netbox_ops.upgrade_dashboard import UpgradeDashboard
-from netbox_ops.upgrade_discovery import GitWorktreeBlocker, Prerequisite
+from netbox_ops.upgrade_discovery import GitWorktreeBlocker, Prerequisite, check_prerequisites
 from netbox_ops.upgrade_messages import UpgradeMessage
 from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
 from netbox_ops.upgrade_targets import ReleaseAvailability, TargetAssessment, TargetRow, TargetSnapshot, deferred_plugin
@@ -186,6 +186,38 @@ def capture(screen, language):
                             roles[name] = screen.inch(y, line.index(needle)) & curses.A_COLOR
                 result.append(dict(scenario=scenario, height=h, width=w, color=bool(menu.colors),
                                    lines=pages[0], pages=pages, path=blocker.paths[0], roles=roles))
+            if scenario == 'worktree-backup':
+                core = dashboard.snapshot.rows[0]
+                checks = tuple(('4.7.3', item) for item in check_prerequisites(
+                    '4.7.3', context.installation.python_version))
+                core = replace(core, assessment=replace(core.assessment, prerequisites=checks))
+                dashboard.snapshot = replace(dashboard.snapshot, rows=(core, *dashboard.snapshot.rows[1:]))
+                for h, w in ((16, 50), (45, 160)):
+                    curses.resizeterm(h, w)
+                    for name, view in (('report-plan', dashboard._details), ('report-evidence', dashboard._evidence)):
+                        with patch.object(menu, '_show_lines') as show:
+                            view(core)
+                        wrapped = menu._wrap_report_lines(show.call_args.args[1], max(10, w - 8))
+                        step = h - 7
+                        last_page = (max(0, len(wrapped) - (h - 6)) + step - 1) // step
+                        pages = []
+                        for page in range(last_page + 1):
+                            curses.ungetch(27)
+                            for _ in range(page):
+                                curses.ungetch(curses.KEY_NPAGE)
+                            view(core)
+                            pages.append([screen.instr(y, 0).decode('utf-8', errors='replace').rstrip()
+                                          for y in range(h)])
+                        frame = dict(scenario=name, height=h, width=w, color=bool(menu.colors),
+                                     lines=pages[0], pages=pages)
+                        if w == 160:
+                            heading = menu.t('ut_technical_checks' if name == 'report-evidence' else 'ut_local_requirements')
+                            y = next(i for i, line in enumerate(pages[-1]) if heading in line)
+                            frame['bold_heading'] = bool(screen.inch(y, 3) & curses.A_BOLD)
+                            y, line = next((i, line) for i, line in enumerate(pages[-1]) if '>= 15.0' in line)
+                            frame['status_color'] = screen.inch(y, line.index('[')) & curses.A_COLOR
+                            frame['value_color'] = screen.inch(y, line.index('>=')) & curses.A_COLOR
+                        result.append(frame)
         dashboard.model, dashboard.snapshot = clean_model, clean_snapshot
         dashboard._discovery_states['inventory'] = 'done'
         dashboard.future = Future()

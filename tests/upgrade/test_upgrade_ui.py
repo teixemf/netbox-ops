@@ -950,6 +950,22 @@ class UpgradeTuiTests(InterfaceFixture):
         self.assertNotIn(menu.t('ut_finished_partial'), frame)
         self.assertFalse(dashboard._discovery_can_continue())
 
+    def test_grouped_reports_keep_sections_and_wrapped_children_distinct(self):
+        for language in LANGUAGES:
+            _, menu = self._dashboard(language=language)
+            title = menu.t('ut_required_actions')
+            detail = '  "netbox/netbox/configuration.py.bak-pre-docflow-long-example"'
+            lines = [(menu.t('ut_plan'), 'section'), ('Plan: Blocked', 'failure'),
+                     (title, 'section'), ('• PostgreSQL', ''), (detail, 'warning')]
+            for width in (42, 112):
+                wrapped = menu._wrap_report_lines(lines, width)
+                self.assertEqual(wrapped[:5], [(lines[0][0], 'section'), ('  Plan: Blocked', 'failure'),
+                                              ('', ''), (title, 'section'), ('  • PostgreSQL', '')])
+                self.assertTrue(all(len(line) <= width for line, _ in wrapped))
+                self.assertTrue(all(line.startswith('    ') and style == 'warning'
+                                    for line, style in wrapped[5:]))
+                self.assertEqual(''.join(line.strip() for line, _ in wrapped[5:]), detail.strip())
+
     def test_local_observations_keep_unverified_scope_in_dashboard_and_reports(self):
         from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
         from netbox_ops.upgrade_targets import ReleaseAvailability
@@ -1000,9 +1016,19 @@ class UpgradeTuiTests(InterfaceFixture):
                         texts = [text for text, _ in show.call_args.args[1]]
                         for value, required in (('16.16', '>= 15.0'), ('6.2.24', '>= 6.0')):
                             index = next(i for i, line in enumerate(texts) if value in line)
-                            pair = texts[index + int(title == 'ut_evidence_title')]
+                            pair = texts[index + 1]
+                            self.assertTrue(texts[index - 1].startswith('• '))
+                            self.assertTrue(texts[index].startswith('  '))
+                            self.assertTrue(pair.startswith('  '))
                             self.assertIn(required, pair)
                             self.assertIn(menu.t('ut_check_unknown'), pair)
+                        self.assertTrue(show.call_args.kwargs['grouped'])
+                        self.assertEqual(menu.t('ut_source_limits') in texts, title == 'ut_evidence_title')
+                        if title == 'ut_plan_title':
+                            self.assertLess(texts.index(menu.t('ut_required_actions')), texts.index(menu.t('ut_available')))
+                            self.assertLess(texts.index(menu.t('ut_local_requirements')), texts.index(menu.t('ut_requirements')))
+                        else:
+                            self.assertLess(texts.index(menu.t('ut_technical_git')), texts.index(menu.t('ut_preliminary')))
                     dashboard._evidence(dashboard._rows()[1])
                     plugin = str(show.call_args.args[1])
                     self.assertIn('example-plugin', plugin)
@@ -1015,6 +1041,23 @@ class UpgradeTuiTests(InterfaceFixture):
                 self.assertEqual(model.selection, snapshot.selection)
                 self.assertFalse(dashboard._enabled('execute'))
                 probe.assert_called_once()
+
+    def test_report_keeps_catalogue_errors_with_each_affected_component(self):
+        from netbox_ops.upgrade_targets import ReleaseAvailability
+
+        for language in LANGUAGES:
+            dashboard, menu = self._dashboard(language=language)
+            snapshot = dashboard.model.evaluate(dashboard.model.request('assess'))
+            releases = tuple(ReleaseAvailability(name, '1.0', None, 'unavailable', ('HTTP 404',))
+                             for name in ('one-plugin', 'two-plugin'))
+            dashboard.snapshot = replace(snapshot, warnings=('HTTP 404',), releases=releases)
+            with patch.object(menu, '_show_lines') as show:
+                dashboard._details(dashboard._rows()[0])
+            for lines in (show.call_args.args[1], dashboard._discovery_result_lines(full=True)):
+                parents = [lines[i - 1][0] for i, (text, _) in enumerate(lines) if text.strip() == 'HTTP 404']
+                self.assertEqual(len(parents), 2)
+                for parent, release in zip(parents, releases):
+                    self.assertIn(release.component, parent)
 
     def test_discovery_availability_details_and_scroll(self):
         from netbox_ops.upgrade_targets import ReleaseAvailability
@@ -1040,7 +1083,8 @@ class UpgradeTuiTests(InterfaceFixture):
             self.assertTrue(any('demo-plugin: 1.0.0 → 3.0.0' in line and style == ''
                                 for line, style in lines))
             self.assertIn((menu.t('ut_release_count_observed', count=2), ''), lines)
-            self.assertIn((menu.t('ut_release_partial'), 'warning'), lines)
+            self.assertLess(lines.index((menu.t('ut_release_partial'), 'warning')),
+                            lines.index((menu.t('ut_release_count_observed', count=2), '')))
             self.assertGreater(dashboard._discovery_result_limit, 0)
             dashboard._discovery_key(curses.KEY_END, Mock())
             self.assertGreater(dashboard._discovery_result_offset, 0)
@@ -2147,7 +2191,10 @@ class UpgradeTuiTests(InterfaceFixture):
                     self.assertIn(('Incompatible plugin', 'failure'), overview)
                     self.assertNotIn(dashboard.plan.fingerprint, str(overview))
                     dashboard._evidence(dashboard._rows()[0])
-                    self.assertIn(dashboard.plan.fingerprint, str(show.call_args.args[1]))
+                    evidence = [text for text, _ in show.call_args.args[1]]
+                    exact = list(summary_lines(dashboard.plan, menu.t, details=True, localized=True))
+                    self.assertEqual(evidence[-len(exact):], exact)
+                    self.assertIn(dashboard.plan.fingerprint, str(evidence))
                 dashboard.model.reset()
                 self.assertFalse(dashboard._enabled('execute'))
                 self.assertNotIn(('Incompatible plugin', 'failure'), dashboard._plan_lines())
@@ -2376,7 +2423,9 @@ class UpgradeTuiTests(InterfaceFixture):
                                       (60, 240), (30, 120),
                                       (30, 120), (16, 50), (30, 120), (16, 50), (30, 120),
                                       (16, 50), (30, 120), (45, 160), (16, 50), (45, 160),
-                                      *((16, 50), (30, 120)) * 4,
+                                      (16, 50), (30, 120),
+                                      (16, 50), (16, 50), (45, 160), (45, 160),
+                                      *((16, 50), (30, 120)) * 3,
                                       (30, 120), (30, 120)])
                     low, peak = frames[-2:]
                     self.assertEqual((low['scenario'], peak['scenario']), ('pulse', 'pulse'))
@@ -2438,7 +2487,25 @@ class UpgradeTuiTests(InterfaceFixture):
                             print(f"Actual release layout: {language} {frame['width']}x{frame['height']} "
                                   f"status={frame['status_attrs']} data={frame['data_attrs']}\n" + combined)
                             continue
+                        if frame['scenario'].startswith('report-'):
+                            report = [line for page in frame['pages'] for line in page[3:-3]]
+                            self.assertTrue(any(line.startswith('     • ' + t('upgrade_msg_prerequisite_postgres'))
+                                                for line in report))
+                            self.assertTrue(any(line.startswith('       ') and '16.4' in line for line in report))
+                            self.assertTrue(any('>= 15.0' in line for line in report))
+                            if frame['width'] == 50:
+                                self.assertGreater(len(frame['pages']), 1)
+                            else:
+                                self.assertTrue(frame['bold_heading'])
+                                self.assertEqual(frame['status_color'] == frame['value_color'], monochrome)
+                            print(f"Actual report capture: {language} {frame['width']}x{frame['height']} "
+                                  f"{frame['scenario']} color={frame['color']}\n"
+                                  + '\n'.join(line for page in frame['pages'] for line in page))
+                            continue
                         if frame['scenario'].startswith('worktree-'):
+                            if frame['width'] == 50:
+                                self.assertIn(t('ut_key_details'), lines[-1])
+                                self.assertIn(t('ut_key_review_releases'), lines[-1])
                             result = []
                             for page in frame['pages']:
                                 start = next(y for y, line in enumerate(page) if t('nbo_result_heading') in line)
