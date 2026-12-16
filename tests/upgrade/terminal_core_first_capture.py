@@ -68,9 +68,11 @@ def capture(screen, language):
                             actual_attr=screen.inch(y, status_x) & curses.A_COLOR, expected_attr=attr,
                         ))
                 if rows[1].assessment.deferred:
-                    # Actual read-only D/E evidence page, dismissed by Escape.
+                    # Actual read-only expanded component evidence, dismissed by Escape.
                     curses.ungetch(27)
-                    dashboard._evidence(rows[1])
+                    curses.ungetch(10)
+                    curses.ungetch(curses.KEY_END)
+                    dashboard._details(rows[1])
                     frames.append(dict(scenario='details', height=34, width=140,
                                        color=bool(menu.colors), lines=lines(34)))
         return frames

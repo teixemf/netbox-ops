@@ -643,7 +643,9 @@ class UpgradeTuiTests(InterfaceFixture):
                     dashboard.snapshot = replace(result, plan_assessment=overall, status=status)
                     message = menu.t('ut_python_stage_' + finding, stage=core.target, installed='3.12.3',
                                      witness=witness)
-                    self.assertIn((message, style), dashboard._summary_lines(dashboard._rows()))
+                    if finding != 'installed':
+                        self.assertIn(dashboard._python_stage_line(stage, compact=True),
+                                      dashboard._summary_lines(dashboard._rows()))
                     if finding != 'installed':
                         self.assertNotIn((message, style), dashboard._component_lines(core))
                     self.assertEqual(core.assessment.status, 'supported')
@@ -651,13 +653,12 @@ class UpgradeTuiTests(InterfaceFixture):
                     if finding != 'installed':
                         next_action = menu.t('ut_python_next_' + finding)
                         self.assertIn((next_action, 'muted'), dashboard._overview_lines())
-                        self.assertIn((next_action, 'muted'), dashboard._summary_lines(dashboard._rows()))
-                    with patch.object(menu, '_show_lines') as show:
-                        dashboard._evidence(plugin)
-                        self.assertIn((message, style), show.call_args.args[1])
-                        model.reset()
-                        dashboard._evidence(dashboard._rows()[1])
-                        self.assertNotIn((message, style), show.call_args.args[1])
+                    lines, folds, _ = dashboard._report(plugin)
+                    self.assertIn(message, str((lines, folds)))
+                    if finding != 'installed':
+                        self.assertIn((next_action, 'muted'), lines)
+                    model.reset()
+                    self.assertNotIn(message, str(dashboard._report(dashboard._rows()[1])))
                     self.assertIsNone(dashboard.plan)
                     self.assertFalse(dashboard._enabled('execute'))
 
@@ -931,7 +932,8 @@ class UpgradeTuiTests(InterfaceFixture):
                     dashboard._draw()
                     frame = [text for _, _, text, _ in menu.stdscr.frames[-1]]
                     self.assertTrue(any(f'{count}/3' in text for text in frame))
-                    self.assertEqual(menu.t('ut_finished_partial') in frame, state == 'partial')
+                    # The inventory still needs review even when preparation finishes cleanly.
+                    self.assertEqual(menu.t('ut_finished_partial') in frame, count == 3)
 
     def test_cancelled_discovery_never_counts_unfinished_work(self):
         from concurrent.futures import Future
@@ -985,9 +987,12 @@ class UpgradeTuiTests(InterfaceFixture):
                 dashboard.snapshot = replace(snapshot, warnings=('HTTP 404',), releases=(release,))
                 core = dashboard._rows()[0]
                 panel = str(dashboard._compact_component_lines(core, 70))
-                self.assertIn(menu.t('ut_scope'), panel)
-                self.assertIn(menu.t('ut_backup_version', version='16.16'), panel)
-                self.assertIn(menu.t('ut_binary_version', version='6.2.24'), panel)
+                self.assertEqual(panel.count(menu.t('ut_col_status')), 2)
+                self.assertIn(menu.t('ut_connection_warning'), panel)
+                self.assertIn(menu.t('ut_binary'), panel)
+                self.assertNotIn('backup', panel.lower())
+                self.assertFalse(dashboard._enabled('review'))
+                self.assertEqual(dashboard._readiness(), (menu.t('upgrade_status_blocked'), 'failure'))
                 self.assertFalse(dashboard._enabled('validate'))
                 self.assertFalse(dashboard._enabled('execute'))
                 discovery = dashboard._discovery_result_lines(width=114)
@@ -997,51 +1002,30 @@ class UpgradeTuiTests(InterfaceFixture):
                 self.assertEqual(discovery.count((menu.t('ut_local_scope'), 'warning')), 1)
                 self.assertIn((menu.t('upgrade_worktree_refresh'), ''), discovery)
                 self.assertNotIn('F5', str(dashboard._discovery_result_lines(full=True)))
-                with patch.object(menu, '_show_lines') as show:
-                    for view, title in ((dashboard._details, 'ut_plan_title'),
-                                        (dashboard._evidence, 'ut_evidence_title')):
-                        view(core)
-                        self.assertEqual(show.call_args.args[0], menu.t(title))
-                        body = str(show.call_args.args[1])
-                        self.assertEqual(body.count(menu.t('upgrade_msg_backup_ltree_missing')), 1)
-                        self.assertEqual(body.count('HTTP 404'), int(title == 'ut_plan_title'))
-                        self.assertIn('4.7.7', body)
-                        self.assertNotIn('F5', body)
-                        self.assertNotIn('— / >=', body)
-                        self.assertNotIn('?; >=', body)
-                        self.assertEqual(body.count(menu.t('ut_local_scope')), 1)
-                        self.assertEqual(menu.t('upgrade_worktree_untracked_action') in body,
-                                         title == 'ut_plan_title')
-                        self.assertIn(self.blocker.paths[0], body)
-                        texts = [text for text, _ in show.call_args.args[1]]
-                        for value, required in (('16.16', '>= 15.0'), ('6.2.24', '>= 6.0')):
-                            index = next(i for i, line in enumerate(texts) if value in line)
-                            pair = texts[index + 1]
-                            self.assertTrue(texts[index - 1].startswith('• '))
-                            self.assertTrue(texts[index].startswith('  '))
-                            self.assertTrue(pair.startswith('  '))
-                            self.assertIn(required, pair)
-                            self.assertIn(menu.t('ut_check_unknown'), pair)
-                            if value == '16.16':
-                                scoped = f'    [{menu.t("ut_backup_version_ok")}] {menu.t("ut_backup_version_scope")}'
-                                self.assertEqual(texts[index + 2], scoped)
-                                self.assertEqual(texts.count(scoped), 1)
-                        self.assertTrue(show.call_args.kwargs['grouped'])
-                        self.assertEqual(menu.t('ut_source_limits') in texts, title == 'ut_evidence_title')
-                        if title == 'ut_plan_title':
-                            self.assertLess(texts.index(menu.t('ut_required_actions')), texts.index(menu.t('ut_available')))
-                            self.assertLess(texts.index(menu.t('ut_local_requirements')), texts.index(menu.t('ut_requirements')))
-                        else:
-                            self.assertLess(texts.index(menu.t('ut_technical_git')), texts.index(menu.t('ut_preliminary')))
-                    dashboard._evidence(dashboard._rows()[1])
-                    plugin = str(show.call_args.args[1])
-                    self.assertIn('example-plugin', plugin)
-                    self.assertIn(menu.t('ut_overall'), plugin)
-                    self.assertIn(menu.t('upgrade_msg_prerequisite_python'), plugin)
-                    self.assertEqual(plugin.count('16.16'), 1)
-                    self.assertEqual(plugin.count('6.2.24'), 1)
-                    self.assertEqual(plugin.count(menu.t('upgrade_msg_backup_ltree_missing')), 1)
-                    self.assertNotIn('F5', plugin)
+                for row in dashboard._rows():
+                    lines, folds, focus = dashboard._report(row)
+                    texts = [text for text, _ in lines]
+                    self.assertLess(texts.index(menu.t('ut_available')), texts.index(menu.t('ut_issues')))
+                    self.assertIn(menu.t('upgrade_worktree_untracked_action'), texts)
+                    self.assertIn(self.blocker.paths[0], str(lines))
+                    self.assertIn(menu.t('ut_technical_git'), str(folds[focus]))
+                    self.assertIn(menu.t('ut_local_missing'), texts)
+                    self.assertNotIn('F5', str(lines))
+                    self.assertNotIn('HTTP 404', texts)
+                    self.assertIn('HTTP 404', str(folds))
+                    technical = folds[texts.index('NetBox')]
+                    self.assertIn(menu.t('ut_source_limits'), str(technical))
+                    self.assertIn(menu.t('ut_local_scope'), str(technical))
+                    self.assertEqual(str(technical).count(menu.t('upgrade_msg_backup_ltree_missing')), 1)
+                    self.assertNotIn('backup', str(technical).lower())
+                    for value, required in (('16.16', '>= 15.0'), ('6.2.24', '>= 6.0')):
+                        for group in (technical, dashboard._compact_component_lines(core, 70)):
+                            matches = [text for text, style in group if value in text and style == 'check_ok']
+                            self.assertEqual(len(matches), 1)
+                            self.assertIn(required, matches[0])
+                            self.assertIn('● OK', matches[0])
+                    self.assertIn(menu.t('ut_match_blocked'), str(technical))
+                    self.assertNotIn('?; >=', str(technical))
                 self.assertEqual(model.selection, snapshot.selection)
                 self.assertFalse(dashboard._enabled('execute'))
                 probe.assert_called_once()
@@ -1055,9 +1039,9 @@ class UpgradeTuiTests(InterfaceFixture):
             releases = tuple(ReleaseAvailability(name, '1.0', None, 'unavailable', ('HTTP 404',))
                              for name in ('one-plugin', 'two-plugin'))
             dashboard.snapshot = replace(snapshot, warnings=('HTTP 404',), releases=releases)
-            with patch.object(menu, '_show_lines') as show:
-                dashboard._details(dashboard._rows()[0])
-            for lines in (show.call_args.args[1], dashboard._discovery_result_lines(full=True)):
+            report, folds, focus = dashboard._report(dashboard._rows()[0])
+            self.assertIn((menu.t('ut_discovery_incomplete_retry'), 'warning'), report)
+            for lines in (folds[focus], dashboard._discovery_result_lines(full=True)):
                 parents = [lines[i - 1][0] for i, (text, _) in enumerate(lines) if text.strip() == 'HTTP 404']
                 self.assertEqual(len(parents), 2)
                 for parent, release in zip(parents, releases):
@@ -1089,18 +1073,17 @@ class UpgradeTuiTests(InterfaceFixture):
             self.assertIn((menu.t('ut_release_count_observed', count=2), ''), lines)
             self.assertLess(lines.index((menu.t('ut_release_partial'), 'warning')),
                             lines.index((menu.t('ut_release_count_observed', count=2), '')))
-            self.assertGreater(dashboard._discovery_result_limit, 0)
-            dashboard._discovery_key(curses.KEY_END, Mock())
-            self.assertGreater(dashboard._discovery_result_offset, 0)
-            menu.stdscr.dimensions = (40, 120)
-            self.assertTrue(dashboard._draw())
-            self.assertEqual(dashboard._discovery_result_offset, 0)
+            self.assertEqual(dashboard._discovery_result_limit, 0)
+            footer = ' '.join(text for y, _, text, _ in menu.stdscr.frames[-1] if y == 15)
+            self.assertEqual(footer, menu.t('ut_key_continue'))
             with patch.object(menu, '_show_lines') as show:
                 dashboard._discovery_key(ord('d'), Mock())
-                details = str(show.call_args.args[1])
-                self.assertIn('demo-plugin', details)
-                self.assertIn(menu.t('ut_release_uncomparable'), details)
-                self.assertIn(menu.t('ut_release_sources'), details)
+                show.assert_not_called()
+            dashboard._discovery_key(10, Mock())
+            details = str(dashboard._report(dashboard._rows()[0])[1])
+            self.assertIn('demo-plugin', details)
+            self.assertIn(menu.t('ut_release_uncomparable'), details)
+            self.assertIn(menu.t('ut_release_sources'), details)
             dashboard._discovery_key(10, Mock())
             self.assertIs(dashboard.snapshot, result)
             self.assertIsNone(dashboard._discovery_screen)
@@ -1139,7 +1122,8 @@ class UpgradeTuiTests(InterfaceFixture):
             frame = menu.stdscr.frames[-1]
             self.assertEqual(sum(menu.t('nbo_task_state_done') in text and attr == 60
                                  for _, _, text, attr in frame), 3)
-            self.assertTrue(any(long_name in text and attr == 40 for _, _, text, attr in frame))
+            self.assertFalse(any(long_name in text for _, _, text, _ in frame))
+            self.assertIn(long_name, str(dashboard._report(dashboard._rows()[0])[1]))
             dashboard.snapshot = replace(result, releases=result.releases[:1])
             self.assertIn((menu.t('ut_release_count_one', count=1), ''),
                           dashboard._discovery_result_lines())
@@ -1195,13 +1179,14 @@ class UpgradeTuiTests(InterfaceFixture):
                         return ' '.join(text for y, _, text, _ in frame if y == dimensions[0] - 1).split()
 
                     dashboard._draw()
-                    self.assertTrue({'D', 'E', 'P', 'F5', 'Enter', 'Home/End', 'Pg↑↓'} <= set(footer()))
+                    self.assertTrue({'D', 'P', 'F5', 'Enter'} <= set(footer()))
+                    self.assertNotIn('E', footer())
                     dashboard.future = Future()
                     dashboard._draw()
                     self.assertFalse({'D', 'E', 'P', 'F5', 'Enter'} & set(footer()))
                     dashboard.future = None
                     dashboard.actions_focused = True
-                    dashboard.action = dashboard._actions().index('validate')
+                    dashboard.action = dashboard._actions().index('review')
                     dashboard.model.reset()
                     dashboard._draw()
                     self.assertNotIn('Enter', footer())
@@ -1734,16 +1719,15 @@ class UpgradeTuiTests(InterfaceFixture):
 
     def test_read_only_reports_ignore_refresh_and_return_to_the_same_selection(self):
         for language in LANGUAGES:
-            keys = [ord('d'), curses.KEY_F5, 27, 10, ord('d'), curses.KEY_F5, 10,
-                    ord('e'), curses.KEY_F5, 27, 10, ord('d'), curses.KEY_F5, 10, 27, 27]
+            keys = [ord('d'), 10, curses.KEY_DOWN, ord('e'), ord('d'), curses.KEY_F5, 10,
+                    curses.KEY_NPAGE, curses.KEY_PPAGE, curses.KEY_RESIZE, 27, 27]
             dashboard, menu = self._dashboard(keys, (16, 50), language)
-            with patch.object(menu, '_show_lines', wraps=menu._show_lines) as reports:
+            with patch.object(dashboard, '_show_details', wraps=dashboard._show_details) as reports:
                 self._run_dashboard(dashboard, menu)
-            self.assertEqual(len(reports.call_args_list), 4)
-            for call in reports.call_args_list:
-                self.assertEqual(call.args[2], menu.t('ut_read_evidence_hint'))
-                self.assertNotIn('F5', str(call.args[1]))
-            self.assertEqual(dashboard.cursor, 0)
+            reports.assert_called_once()
+            self.assertIn('[-]', str(menu.stdscr.frames))
+            self.assertNotIn('F5', str(reports.call_args.args[0]))
+            self.assertEqual(dashboard.cursor, 1)
             self.assertEqual(dashboard.model.selection.netbox, '4.4.2')
             self.assertEqual(dict(dashboard.model.selection.plugins), {'example-plugin': '2.0.0'})
             self.assertIsNone(dashboard.plan)
@@ -1793,7 +1777,7 @@ class UpgradeTuiTests(InterfaceFixture):
                     self.assertEqual(dashboard._row_status(row), (menu.t('ut_unchanged'), 'muted'))
                     self.assertEqual(row.assessment.status, 'supported')
                     details = dashboard._compact_component_lines(row, 55)
-                    self.assertIn((menu.t('ut_evidence_hint'), 'muted'), details)
+                    self.assertNotIn('E ', str(details))
                     self.assertEqual(details[0], (f'{dashboard._name(row.component)}  {row.current}', ''))
                     self.assertFalse(any(line.startswith('NetBox: ') for line, _ in details))
             conflict = replace(warning, status='conflict', evidence=(
@@ -1837,6 +1821,113 @@ class UpgradeTuiTests(InterfaceFixture):
         self.assertEqual(dashboard._discovery_states['assessment'], 'not_run')
         self.assertTrue(dashboard.error)
         self.assertFalse(dashboard._enabled('execute'))
+
+    def test_review_action_validates_once_and_requires_explicit_review(self):
+        plan = self.build('stack', '4.4.2', {'example-plugin': '2.0.0'})
+        self.assertTrue(plan.can_execute)
+        for result, opens_review in ((plan, True), (replace(plan, blockers=('Blocked',)), False),
+                                     (self.build(), False), (None, False)):
+            with self.subTest(opens_review=opens_review, result=result and result.status):
+                dashboard, menu = self._dashboard([10, 9, curses.KEY_END, 10, 27, 27])
+                self.assertNotIn('validate', dashboard._actions())
+                self.assertEqual(dashboard._actions()[-1], 'review')
+                with (patch('netbox_ops.upgrade_dashboard.make_plan', return_value=result) as validate,
+                      patch.object(menu, '_show_lines', return_value=False) as review,
+                      patch.object(menu, '_upgrade_input') as url,
+                      patch('netbox_ops.upgrade_ui.execute_plan') as execute):
+                    self._run_dashboard(dashboard, menu)
+                validate.assert_called_once_with(self.context, 'stack', '4.4.2', {'example-plugin': '2.0.0'})
+                if opens_review:
+                    review.assert_called_once()
+                    self.assertIn(plan.fingerprint, str(review.call_args.args[1]))
+                else:
+                    review.assert_not_called()
+                url.assert_not_called()
+                execute.assert_not_called()
+
+    def test_cancel_or_invalidate_pending_review_never_opens_approval(self):
+        from concurrent.futures import Future
+
+        for action in ('cancel', 'epoch', 'target'):
+            with self.subTest(action=action):
+                dashboard, menu = self._dashboard()
+                future = Future()
+                plan = self.build()
+
+                def keys():
+                    yield 9
+                    yield curses.KEY_END
+                    yield 10
+                    self.assertIs(dashboard.future, future)
+                    if action == 'cancel':
+                        yield 27
+                    elif action == 'epoch':
+                        menu._upgrade_epoch += 1
+                    else:
+                        dashboard.model.reset()
+                    future.set_result(plan)
+                    yield -1
+                    yield 27
+                    yield 27
+
+                menu.stdscr.keys = keys()
+                pool = Mock()
+                pool.submit.return_value = future
+                with (patch.object(dashboard, '_discover'),
+                      patch('netbox_ops.upgrade_dashboard.ThreadPoolExecutor', return_value=pool),
+                      patch.object(menu, '_show_lines') as error,
+                      patch.object(menu, '_execute_reviewed_upgrade') as execute):
+                    dashboard.run()
+                pool.submit.assert_called_once()
+                error.assert_not_called()
+                execute.assert_not_called()
+
+    def test_binary_digits_are_scoped_to_the_reviewed_release(self):
+        from netbox_ops.upgrade_discovery import check_prerequisites, redis_binary_match
+
+        for value, expected in (('6.0', 'ok'), ('6.2.24', 'ok'), ('5.9.9', 'blocked'),
+                                (None, 'unknown'), ('unknown', 'unknown')):
+            self.assertEqual(redis_binary_match('4.7.7', value), expected)
+        self.assertEqual(redis_binary_match('99.9.9', '7.0.0'), 'unknown')
+        server = next(item for item in check_prerequisites('4.7.7', '3.12.3')
+                      if item.name.key == 'prerequisite_redis')
+        self.assertEqual(server.status, 'unknown')
+        self.assertIsNone(server.installed)
+
+    def test_unchanged_conflict_visible_outside_fold_and_focus_survives_resize(self):
+        from netbox_ops.plugin_compatibility import CompatibilityEvidence
+
+        for language in LANGUAGES:
+            dashboard, menu = self._dashboard(language=language)
+            snapshot = dashboard.model.evaluate(dashboard.model.request('assess'))
+            core, plugin = snapshot.rows
+            conflict = CompatibilityEvidence('PluginConfig', 'Target not supported', 'blocks')
+            plugin = replace(plugin, assessment=replace(plugin.assessment, status='conflict', evidence=(conflict,)))
+            dashboard.snapshot = replace(snapshot, status='conflict', rows=(core, plugin))
+            self.assertEqual(dashboard._readiness(), (menu.t('upgrade_status_blocked'), 'failure'))
+            lines, folds, focus = dashboard._report(plugin)
+            group = lines.index((menu.t('ut_unchanged_count', count=1), 'muted'))
+            self.assertLess(group, focus)
+            self.assertIn('Target not supported', lines[focus][0])
+            self.assertIn(plugin.component, str(folds[group]))
+            self.assertNotIn(dashboard._report_target(plugin), lines)
+
+            def keys():
+                yield 10
+                menu.stdscr.dimensions = (16, 50)
+                yield curses.KEY_RESIZE
+                yield 10
+                yield curses.KEY_HOME
+                yield 10
+                yield 27
+
+            menu.stdscr.keys = keys()
+            dashboard._details(plugin)
+            markers = [next(text for _, _, text, _ in frame if text.startswith('▸'))
+                       for frame in menu.stdscr.frames]
+            self.assertEqual(markers, ['▸ [+]', '▸ [-]', '▸ [-]', '▸ [+]', '▸ [+]', '▸ [-]'])
+            self.assertIn(plugin.component, str(menu.stdscr.frames[-1]))
+            self.assertEqual(dashboard.model.selection, snapshot.selection)
 
     def test_dashboard_validates_exact_modes_and_disables_stale_or_blocked_plan(self):
         from netbox_ops.upgrade_targets import TargetSelection
@@ -1999,7 +2090,7 @@ class UpgradeTuiTests(InterfaceFixture):
         plan = replace(self.build(), blockers=('incompatible dependency',))
         with (patch('netbox_ops.upgrade_dashboard.make_plan', return_value=plan),
               patch.object(menu, '_upgrade_job', side_effect=lambda title, worker: worker(Mock())),
-              patch.object(menu, '_show_lines') as show,
+              patch.object(dashboard, '_show_details') as show,
               patch('netbox_ops.upgrade_ui.execute_plan') as execute):
             dashboard._validate()
             self.assertFalse(dashboard._enabled('execute'))
@@ -2083,7 +2174,7 @@ class UpgradeTuiTests(InterfaceFixture):
                                        DependencyPreflight('not-run', 'Blocked'), (), 'not-required',
                                        local_diagnostics=(diagnostic,))
         for language in LANGUAGES:
-            for keys, expected_reviews in (([ord('d'), 10, 27], 0),
+            for keys, expected_reviews in (([ord('d'), 10, 27, 27], 0),
                                            ([ord('p'), 27], 1),
                                            ([9, curses.KEY_END, curses.KEY_LEFT, 10, 27, 27], 1)):
                 with self.subTest(language=language, keys=keys):
@@ -2096,15 +2187,15 @@ class UpgradeTuiTests(InterfaceFixture):
                     with (patch.object(dashboard, '_discover'),
                           patch('netbox_ops.upgrade_dashboard.ThreadPoolExecutor', return_value=Mock()),
                           patch.object(dashboard, '_review_plan_pins') as review,
-                          patch.object(menu, '_show_lines', wraps=menu._show_lines) as show,
+                          patch.object(dashboard, '_show_details', wraps=dashboard._show_details) as show,
                           patch.object(menu, '_execute_reviewed_upgrade') as execute):
                         dashboard.run()
                     self.assertEqual(review.call_count, expected_reviews)
                     execute.assert_not_called()
                     if keys[0] == ord('d'):
                         show.assert_called_once()
-                        self.assertEqual(show.call_args.args[2], menu.t('ut_read_evidence_hint'))
-                        self.assertIn(('Review requirements', 'failure'), show.call_args.args[1])
+                        self.assertIn(('Review requirements', 'failure'), show.call_args.args[0])
+                        self.assertIn('[-]', str(menu.stdscr.frames))
                     else:
                         show.assert_not_called()
 
@@ -2189,16 +2280,14 @@ class UpgradeTuiTests(InterfaceFixture):
                                       if menu.t('ut_counts', count=2, changed=1) in text)
                     self.assertEqual(count_line, menu.t('ut_counts', count=2, changed=1))
                     self.assertNotIn(menu.t('ut_preliminary_short'), count_line)
-                with patch.object(menu, '_show_lines', return_value=False) as show:
-                    dashboard._details(dashboard._rows()[0])
-                    overview = show.call_args.args[1]
-                    self.assertIn(('Incompatible plugin', 'failure'), overview)
-                    self.assertNotIn(dashboard.plan.fingerprint, str(overview))
-                    dashboard._evidence(dashboard._rows()[0])
-                    evidence = [text for text, _ in show.call_args.args[1]]
-                    exact = list(summary_lines(dashboard.plan, menu.t, details=True, localized=True))
-                    self.assertEqual(evidence[-len(exact):], exact)
-                    self.assertIn(dashboard.plan.fingerprint, str(evidence))
+                overview, folds, _ = dashboard._report(dashboard._rows()[0])
+                self.assertIn(('Incompatible plugin', 'failure'), overview)
+                self.assertNotIn(dashboard.plan.fingerprint, str(overview))
+                index = overview.index((menu.t('ut_validation'), 'title'))
+                evidence = [text for text, _ in folds[index]]
+                exact = list(summary_lines(dashboard.plan, menu.t, details=True, localized=True))
+                self.assertEqual(evidence[-len(exact):], exact)
+                self.assertIn(dashboard.plan.fingerprint, str(evidence))
                 dashboard.model.reset()
                 self.assertFalse(dashboard._enabled('execute'))
                 self.assertNotIn(('Incompatible plugin', 'failure'), dashboard._plan_lines())
@@ -2248,7 +2337,7 @@ class UpgradeTuiTests(InterfaceFixture):
             self.assertTrue(dashboard._draw())
             frame = ' '.join(text for _, _, text, _ in menu.stdscr.frames[-1])
             self.assertIn(menu.t('migration_headline_gap'), frame)
-            self.assertIn(menu.t('ut_review_next'), frame)
+            self.assertIn(menu.t('ut_action_review_short'), frame)
             self.assertNotIn(menu.t('ut_path_details_key'), frame)
             self.assertTrue(dashboard._enabled('execute'))
 
@@ -2261,8 +2350,8 @@ class UpgradeTuiTests(InterfaceFixture):
                 frame = ' '.join(text for _, _, text, _ in menu.stdscr.frames[-1])
                 self.assertIn(warning, frame)
                 self.assertIn(menu.t('upgrade_status_needs_confirmation'), frame)
-                self.assertIn(menu.t('ut_review_next'), frame)
-                self.assertEqual(menu.t('ut_path_details_key') in frame, bool(paths))
+                self.assertIn(menu.t('ut_action_review_short'), frame)
+                self.assertIn(menu.t('ut_key_details'), frame)
                 self.assertTrue(dashboard._enabled('execute'))
                 self.assertTrue(dashboard.plan.requires_strong_confirmation)
                 self.assertEqual(dashboard.plan.fingerprint, fingerprint)
@@ -2280,18 +2369,15 @@ class UpgradeTuiTests(InterfaceFixture):
             self.assertTrue(dashboard._draw())
             frame = ' '.join(text for _, _, text, _ in menu.stdscr.frames[-1])
             self.assertIn('Exact compatibility blocker', frame)
-            self.assertIn(menu.t('ut_path_details_key'), frame)
+            self.assertIn(menu.t('ut_key_details'), frame)
             self.assertIn(f"[{menu.t('ut_action_pins_short')}]", frame)
             self.assertTrue(dashboard._enabled('pins'))
             self.assertFalse(dashboard._enabled('execute'))
-            with patch.object(menu, '_show_lines') as show:
-                dashboard._details(dashboard._rows()[0])
-            details = [line for line, _ in show.call_args.args[1]]
-            self.assertEqual(details[:4], [menu.t('ut_plan'), dashboard._readiness()[0],
-                                           menu.t('ut_required_actions'), 'Exact compatibility blocker'])
-            self.assertEqual(details[4], menu.t('ut_pin_review_from_plan'))
-            self.assertEqual(show.call_args.args[2], menu.t('ut_read_evidence_hint'))
-            self.assertIn(menu.t('upgrade_local_action_review_pin'), details[5])
+            overview, folds, focus = dashboard._report(dashboard._rows()[0])
+            details = [line for line, _ in overview]
+            self.assertEqual(details[focus], 'Exact compatibility blocker')
+            self.assertEqual(details[focus + 1], menu.t('ut_pin_review_from_plan'))
+            self.assertIn(menu.t('upgrade_local_action_review_pin'), str(folds[focus]))
             self.assertIn(warning, details)
             self.assertTrue(any(menu.t('migration_headline_gap') in line for line in details))
             dashboard.model.reset()
@@ -2324,10 +2410,10 @@ class UpgradeTuiTests(InterfaceFixture):
             menu.colors.update(success=10, failure=20, warning=30, text=40, muted=50)
             self.assertTrue(dashboard._draw())
             frame = menu.stdscr.frames[-1]
-            panel_y = next(y for y, _, text, _ in frame if text == menu.t('ut_plan'))
-            plan_x = next(x for _, x, text, _ in frame if text == menu.t('ut_plan'))
+            panel_y = next(y for y, _, text, _ in frame if text == dashboard._plan_heading())
+            plan_x = next(x for _, x, text, _ in frame if text == dashboard._plan_heading())
             summary = [(y, x, text, attr) for y, x, text, attr in frame
-                       if y > panel_y and x == plan_x]
+                       if y == panel_y + 1 and x == plan_x]
             self.assertTrue(any('Cannot determine version' in text for _, _, text, _ in summary))
             for row, expected in ((core, 30), (plugin, 50)):
                 row_y = next(y for y, _, text, _ in frame
@@ -2338,12 +2424,12 @@ class UpgradeTuiTests(InterfaceFixture):
             self.assertTrue(any('PostgreSQL' in text and '?' in text and attr == 40
                                 for _, _, text, attr in frame))
             self.assertTrue(any('additional requirement' in text for _, _, text, _ in frame))
-            self.assertTrue(any(text == '● ' + menu.t('ut_check_unknown') and attr == 30
+            self.assertTrue(any(text == '● ' + menu.t('ut_match_unknown') and attr == 30
                                 for _, _, text, attr in frame))
             dashboard.cursor = 1
             self.assertTrue(dashboard._draw())
             self.assertEqual(summary, [(y, x, text, attr) for y, x, text, attr in menu.stdscr.frames[-1]
-                                       if y > panel_y and x == plan_x])
+                                       if y == panel_y + 1 and x == plan_x])
             self.assertFalse(dashboard._enabled('execute'))
 
     def test_upgrade_operations_use_frame_background_and_distinct_disabled_focus(self):
@@ -2352,14 +2438,14 @@ class UpgradeTuiTests(InterfaceFixture):
                 dashboard, menu = self._dashboard(dimensions=dimensions, language=language)
                 dashboard.model.reset()
                 dashboard.actions_focused = True
-                dashboard.action = dashboard._actions().index('validate')
+                dashboard.action = dashboard._actions().index('review')
                 self.assertTrue(dashboard._draw())
                 frame = menu.stdscr.frames[-1]
                 ops_y = next(y for y, _, text, _ in frame if text == menu.t('ut_operations'))
                 self.assertFalse(any(y0 <= ops_y < y1 for _, y0, _, y1 in menu._panels))
                 self.assertTrue(any(text == '›' and y > ops_y for y, _, text, _ in frame))
                 self.assertFalse(dashboard._enabled('validate'))
-                label = menu.t('ut_action_validate' + ('_short' if dimensions[1] < 76 else ''))
+                label = menu.t('ut_action_review' + ('_short' if dimensions[1] < 76 else ''))
                 self.assertTrue(any(text == f' {label} ' and attr != curses.A_REVERSE
                                     for _, _, text, attr in frame))
                 self.assertTrue(any('─' in text and y in (ops_y - 1, ops_y)
@@ -2458,16 +2544,17 @@ class UpgradeTuiTests(InterfaceFixture):
                         self.assertEqual(frame['color'], not monochrome)
                         lines = frame['lines']
                         if frame['scenario'] == 'prerequisites':
-                            self.assertTrue(any(t('ut_prerequisites_short') in line for line in lines))
+                            self.assertTrue(any(t('ut_services') in line for line in lines))
                             self.assertTrue(any('PostgreSQL' in line and '?' in line for line in lines))
                             self.assertFalse(any('Incompatible plugin:' in line for line in lines))
-                            self.assertTrue(any(t('ut_affected_summary', count=1) in line for line in lines))
+                            self.assertTrue(any('Cannot determine version' in line for line in lines))
                             print(f"Actual prerequisite capture: {language} {frame['width']}x{frame['height']}\\n"
                                   + '\\n'.join(lines))
                             continue
                         if frame['scenario'] == 'findings':
                             self.assertTrue(any('3/3' in line for line in lines))
-                            self.assertTrue(any('4.4.0 → 4.4.2' in line for line in lines))
+                            self.assertIn(t('ut_key_continue'), lines[-1])
+                            self.assertFalse(any('4.4.0 → 4.4.2' in line for line in lines))
                             self.assertFalse(any('PyPI' in line for line in lines))
                             self.assertFalse(any(t('ut_operations') in line for line in lines))
                             print(f"Actual discovery findings: {language} {frame['width']}x{frame['height']}\\n"
@@ -2476,54 +2563,45 @@ class UpgradeTuiTests(InterfaceFixture):
                         if frame['scenario'] == 'release-layout':
                             names = ('netboxlabs-netbox-custom-objects', 'another-long-plugin-name-for-layout')
                             combined = '\n'.join(line for page in frame['pages'] for line in page)
-                            self.assertIn('4.4.0 → 4.4.2', combined)
-                            self.assertTrue(all(name in combined for name in names))
-                            self.assertGreaterEqual(combined.count('0.7.0 → 1.0.1'), 2)
+                            self.assertTrue(all(name not in combined for name in names))
+                            self.assertIn(t('ut_key_continue'), lines[-1])
                             self.assertEqual(frame['status_attrs'], [frame['expected_status']] * 3)
-                            if frame['width'] == 160:
-                                self.assertEqual(frame['data_attrs'], [frame['expected_data']] * 2)
-                                self.assertEqual(frame['offset'], 0)
-                                self.assertEqual(len(frame['pages']), 1)
-                                if not monochrome:
-                                    self.assertNotEqual(frame['expected_status'], frame['expected_data'])
-                            else:
-                                self.assertGreater(len(frame['pages']), 1)
+                            self.assertEqual(frame['offset'], 0)
+                            self.assertEqual(len(frame['pages']), 1)
                             print(f"Actual release layout: {language} {frame['width']}x{frame['height']} "
                                   f"status={frame['status_attrs']} data={frame['data_attrs']}\n" + combined)
                             continue
                         if frame['scenario'].startswith('report-'):
                             report = [line for page in frame['pages'] for line in page[3:-3]]
-                            self.assertTrue(any(line.startswith('     • ' + t('upgrade_msg_prerequisite_postgres'))
-                                                for line in report))
-                            self.assertTrue(any(line.startswith('       ') and '16.4' in line for line in report))
-                            self.assertTrue(any('>= 15.0' in line for line in report))
+                            self.assertIn(t('ut_issues'), ' '.join(report))
+                            self.assertIn('configuration.py.bak', ''.join(line.strip() for line in report))
+                            if frame['scenario'] == 'report-evidence':
+                                self.assertIn('16.4', ' '.join(report))
+                                self.assertIn('>= 15.0', ' '.join(report))
+                                self.assertIn('7.2.1', ' '.join(report))
+                                if frame['width'] == 160:
+                                    self.assertTrue(frame['bold_heading'])
+                                    self.assertEqual(frame['status_color'] == frame['value_color'], monochrome)
                             if frame['width'] == 50:
                                 self.assertGreater(len(frame['pages']), 1)
-                            else:
-                                self.assertTrue(frame['bold_heading'])
-                                self.assertEqual(frame['status_color'] == frame['value_color'], monochrome)
                             print(f"Actual report capture: {language} {frame['width']}x{frame['height']} "
                                   f"{frame['scenario']} color={frame['color']}\n"
                                   + '\n'.join(line for page in frame['pages'] for line in page))
                             continue
                         if frame['scenario'].startswith('worktree-'):
-                            if frame['width'] == 50:
-                                self.assertIn(t('ut_key_details'), lines[-1])
-                                self.assertIn(t('ut_key_review_releases'), lines[-1])
-                            result = []
-                            for page in frame['pages']:
-                                start = next(y for y, line in enumerate(page) if t('nbo_result_heading') in line)
-                                result.extend(line.strip() for line in page[start + 1:-2])
-                            joined = ' '.join(result)
-                            self.assertIn(frame['path'], ''.join(result))
-                            self.assertIn(t('upgrade_worktree_refresh'), joined)
+                            self.assertIn(t('ut_key_continue'), lines[-1])
+                            self.assertNotIn(t('ut_key_details'), lines[-1])
+                            self.assertNotIn(frame['path'], ' '.join(lines))
+                            joined = ' '.join(frame['details'])
+                            self.assertIn(frame['path'], joined)
+                            self.assertIn(t('ut_refresh_after'), joined)
                             self.assertIn(t('upgrade_inventory_redis_binary', version='7.2.1'), joined)
                             self.assertIn(t('ut_local_scope'), joined)
                             if frame['scenario'] == 'worktree-unavailable':
-                                self.assertIn(t('upgrade_inventory_backup_postgres_unknown'), joined)
+                                self.assertIn(t('ut_local_pg_unknown'), joined)
                                 self.assertIn(t('upgrade_msg_backup_ltree_unknown'), joined)
                             else:
-                                self.assertIn(t('upgrade_inventory_backup_postgres', version='16.4'), joined)
+                                self.assertIn(t('ut_backup_version', version='16.4'), joined)
                                 self.assertIn(t('upgrade_msg_backup_ltree_installed'), joined)
                             if frame['width'] == 120:
                                 path, blocker = (frame['roles'][role] for role in ('path', 'blocker'))
@@ -2672,27 +2750,19 @@ class UpgradeTuiTests(InterfaceFixture):
                             self.assertEqual(model.selection, wanted)
                             self.assertEqual(dashboard._rows()[0].assessment.availability, availability)
                             reason, action = menu.t(reason_key, **tokens), menu.t(action_key)
-                            self.assertEqual(dashboard._readiness()[0], menu.t(
-                                'upgrade_plan_status', status=menu.t('upgrade_status_blocked')))
+                            self.assertEqual(dashboard._readiness()[0], menu.t('upgrade_status_blocked'))
                             self.assertTrue(dashboard._draw())
                             lines = '\n'.join(text for _, _, text, _ in menu.stdscr.frames[-1])
                             self.assertIn(reason, lines)
-                            self.assertIn(action, lines)
                             self.assertNotIn('secret', lines)
-                            for details in (dashboard._details, dashboard._evidence):
-                                with patch.object(menu, '_show_lines') as show:
-                                    details(dashboard._rows()[0])
-                                detail_lines = [text for text, _ in show.call_args.args[1]]
-                                self.assertIn(reason, detail_lines)
-                                self.assertIn(action, detail_lines)
-                                self.assertNotIn('secret', '\n'.join(detail_lines))
-                                if details == dashboard._details:
-                                    self.assertEqual(detail_lines[:4], [menu.t('ut_plan'),
-                                                                        dashboard._readiness()[0], reason, action])
-                                    if availability == 'verified':
-                                        self.assertTrue(any('example_plugin' in line for line in detail_lines[4:]))
-                                    else:
-                                        self.assertEqual(dashboard._row_status(dashboard._rows()[1]), ('-', 'muted'))
+                            report, folds, focus = dashboard._report(dashboard._rows()[0])
+                            detail_lines = [text for text, _ in report]
+                            self.assertEqual(detail_lines[focus:focus + 2], [reason, action])
+                            self.assertNotIn('secret', str((report, folds)))
+                            if availability == 'verified':
+                                self.assertIn('example_plugin', str((report, folds)))
+                            else:
+                                self.assertEqual(dashboard._row_status(dashboard._rows()[1]), ('-', 'muted'))
 
                             dashboard._validate(pool)
                             dashboard.future.result()

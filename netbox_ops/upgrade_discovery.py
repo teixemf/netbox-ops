@@ -373,6 +373,17 @@ def reviewed_python_range(netbox_version: str) -> tuple[tuple[int, int], tuple[i
     return requirements[:2] if requirements is not None else None
 
 
+def redis_binary_match(target: str, version: str | None) -> str:
+    """Compare local digits for display only. This is never a server prerequisite."""
+    release = _RELEASE.fullmatch(target)
+    observed = _parse_version(version)
+    if release and observed:
+        requirements = _OFFICIAL_REQUIREMENTS.get((int(release[1]), int(release[2])))
+        if requirements:
+            return 'ok' if (observed + (0,))[:2] >= requirements[3] else 'blocked'
+    return 'unknown'
+
+
 POSTGRES_PREREQUISITE = UpgradeMessage('PostgreSQL server', 'prerequisite_postgres')
 LTREE_PREREQUISITE = UpgradeMessage('PostgreSQL ltree/CREATE privilege', 'prerequisite_ltree')
 

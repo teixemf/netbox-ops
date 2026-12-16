@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import curses
 import json
+import re
 import sys
 from concurrent.futures import Future
 from dataclasses import replace
@@ -41,6 +42,30 @@ def capture(screen, language):
                             TargetAssessment('warning', 'verified')) for i in range(1, 25)))
         dashboard.cursor = 24
         result = []
+        def report_pages(*, expand=None):
+            pages = []
+
+            class Window:
+                def __getattr__(self, name):
+                    return getattr(screen, name)
+
+                def getch(self):
+                    lines = [screen.instr(y, 0).decode().rstrip() for y in range(screen.getmaxyx()[0])]
+                    pages.append(lines)
+                    assert len(pages) < 60
+                    if expand and len(pages) == 1:
+                        return curses.KEY_DOWN
+                    if expand and len(pages) == 2:
+                        return 10
+                    if expand and len(pages) == 3:
+                        return curses.KEY_HOME
+                    match = re.fullmatch(r'\s*\d+-(\d+)/(\d+)', lines[-3])
+                    return curses.KEY_NPAGE if match and match[1] != match[2] else 27
+
+            with patch.object(menu, 'stdscr', Window()):
+                dashboard._details(dashboard._rows()[0])
+            return pages
+
         with patch.object(dashboard, '_rows', return_value=rows):
             for h, w in ((60, 240), (45, 160), (30, 120), (24, 80), (16, 50), (45, 160)):
                 curses.resizeterm(h, w)
@@ -178,44 +203,35 @@ def capture(screen, language):
                         break
                     dashboard._discovery_key(curses.KEY_NPAGE, None)
                     assert dashboard._draw()
+                details = report_pages()[0]
                 roles = {}
                 for name, needle in (('path', blocker.paths[0]), ('blocker', menu.t(
                         'upgrade_worktree_' + blocker.kind + '_one'))):
-                    for y, line in enumerate(lines):
+                    for y, line in enumerate(details):
                         if needle in line:
                             roles[name] = screen.inch(y, line.index(needle)) & curses.A_COLOR
                 result.append(dict(scenario=scenario, height=h, width=w, color=bool(menu.colors),
-                                   lines=pages[0], pages=pages, path=blocker.paths[0], roles=roles))
+                                   lines=pages[0], pages=pages, path=blocker.paths[0], roles=roles,
+                                   details=[line for line, _ in dashboard._discovery_result_lines(full=True)]))
             if scenario == 'worktree-backup':
                 core = dashboard.snapshot.rows[0]
                 checks = tuple(('4.7.3', item) for item in check_prerequisites(
                     '4.7.3', context.installation.python_version))
-                core = replace(core, assessment=replace(core.assessment, prerequisites=checks))
+                core = replace(core, assessment=replace(core.assessment, prerequisites=checks,
+                                                        backup_postgres_checks=(('4.7.3', 'ok'),)))
                 dashboard.snapshot = replace(dashboard.snapshot, rows=(core, *dashboard.snapshot.rows[1:]))
                 for h, w in ((16, 50), (45, 160)):
                     curses.resizeterm(h, w)
-                    for name, view in (('report-plan', dashboard._details), ('report-evidence', dashboard._evidence)):
-                        with patch.object(menu, '_show_lines') as show:
-                            view(core)
-                        wrapped = menu._wrap_report_lines(show.call_args.args[1], max(10, w - 8))
-                        step = h - 7
-                        last_page = (max(0, len(wrapped) - (h - 6)) + step - 1) // step
-                        pages = []
-                        for page in range(last_page + 1):
-                            curses.ungetch(27)
-                            for _ in range(page):
-                                curses.ungetch(curses.KEY_NPAGE)
-                            view(core)
-                            pages.append([screen.instr(y, 0).decode('utf-8', errors='replace').rstrip()
-                                          for y in range(h)])
+                    for name in ('report-plan', 'report-evidence'):
+                        pages = report_pages(expand=name == 'report-evidence')
                         frame = dict(scenario=name, height=h, width=w, color=bool(menu.colors),
                                      lines=pages[0], pages=pages)
-                        if w == 160:
-                            heading = menu.t('ut_technical_checks' if name == 'report-evidence' else 'ut_local_requirements')
-                            y = next(i for i, line in enumerate(pages[-1]) if heading in line)
-                            frame['bold_heading'] = bool(screen.inch(y, 3) & curses.A_BOLD)
+                        if w == 160 and name == 'report-evidence':
+                            heading = menu.t('ut_technical_checks')
+                            y, line = next((i, line) for i, line in enumerate(pages[-1]) if heading in line)
+                            frame['bold_heading'] = bool(screen.inch(y, line.index(heading)) & curses.A_BOLD)
                             y, line = next((i, line) for i, line in enumerate(pages[-1]) if '>= 15.0' in line)
-                            frame['status_color'] = screen.inch(y, line.index('[')) & curses.A_COLOR
+                            frame['status_color'] = screen.inch(y, line.index('●') + 2) & curses.A_COLOR
                             frame['value_color'] = screen.inch(y, line.index('>=')) & curses.A_COLOR
                         result.append(frame)
         dashboard.model, dashboard.snapshot = clean_model, clean_snapshot

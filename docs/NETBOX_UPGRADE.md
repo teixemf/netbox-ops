@@ -74,7 +74,7 @@ For PostgreSQL 16, conditional examples include Ubuntu 24.04's
 and [RHEL 9 AppStream's `postgresql-contrib`](https://docs.redhat.com/en-us/documentation/red_hat_enterprise_linux/9/html/package_manifest/repositories)
 for PostgreSQL 16. The application cannot identify the server's package
 origin from this probe. A missing file does not establish that a package is
-uninstalled. D Plan details retains the service and migration observations. After
+uninstalled. D Details retains the service and migration observations. After
 the DBA resolves the file issue, enter the dashboard and use F5 Rediscover.
 
 Target discovery lazily runs the existing read-only database/runtime probe once
@@ -310,18 +310,17 @@ applied migrations; there is no automatic full rollback.
 
 ## CLI and terminal interface
 
-Upgrade NetBox first shows read-only discovery progress and a summary of newer
-stable releases for NetBox and installed plugins, with any coverage gaps. Press
-Enter to review the prepared suggestions in the editable dashboard, which
-shows compatibility findings, planned changes, and overall readiness. Failed
-inventory discovery stays on the progress screen with details and retry.
-Partial results can continue with an accepted current inventory and snapshot.
-A full progress bar means the discovery phases finished. Check Partial and
-Review labels for limitations. Choose exact NetBox and/or plugin targets in
-the dashboard. Use D for plan details and required actions, E for technical
-evidence and the validated fingerprint when available. Enter or Esc returns
-from either report. Local backup database and Redis binary observations do
-not verify the services or database roles used by NetBox.
+Upgrade NetBox starts with read-only discovery. A full bar means all phases
+finished. Review and Partial identify limitations. Press Enter to open the
+editable targets. Failed inventory discovery keeps the reason and retry
+controls on screen. The dashboard automatically reassesses each change and
+shows the global plan verdict above the selected component.
+
+Press D to inspect the plan. Changed targets appear before issues, even when
+the issue affects an unchanged component. Use the arrows and Enter to expand
+unchanged rows or technical evidence. Page Up/Down scrolls the report. Esc
+returns to the selected component. Check release coverage here for newer
+versions, incomplete catalogues and per-component diagnostics.
 
 Release discovery reports lookup failures separately from empty or unusable
 tag data. Installed versions can still be shown when inventory is trustworthy.
@@ -341,7 +340,7 @@ If an alternative Python is needed, its assessment also includes unchanged
 configured plugins. A plugin's individual OK covers that release alone.
 
 The alternative version is an example that satisfies the reviewed version
-ranges. Use D for stage findings and next actions. Validate plan checks the selected
+ranges. Use D for stage findings and next actions. Review and execute checks the selected
 targets with the installed interpreter and reviews their dependencies.
 
 A Git worktree blocker can coexist with a verified installed inventory. The
@@ -353,12 +352,11 @@ and timestamped variants to protected storage outside the checkout. Then press
 F5 or rerun `upgrade inspect`. netbox-ops leaves local files untouched.
 
 While the worktree is blocked, target selection is preliminary. With a complete
-local inventory, discovery can report the running PostgreSQL version of the
-configured local backup database and the installed local Redis binary version.
-Plan details (D) and technical evidence (E) compare the backup database
-server version with the reviewed PostgreSQL minimum for each selected NetBox
-stage. The comparison applies only to the backup database. Redis remains a
-binary-only observation when the running service endpoint cannot be verified.
+local inventory, the dashboard compares the PostgreSQL version from the
+configured local database and the installed Redis binary version with each
+stage's numeric requirements. OK or Not OK describes only the displayed
+comparison. Unknown means the comparison could not be made. The binary
+cannot identify the running Redis Tasks or Cache servers.
 When the selected target requires ltree, the dashboard also reads the ltree
 catalogue of that database. With `upgrade inspect`, this check applies to the
 installed release. These observations leave the NetBox PostgreSQL and Redis
@@ -373,12 +371,12 @@ plugin inventory failures have separate diagnostics. `upgrade inspect` can
 succeed with a complete local inventory and an explicit worktree blocker.
 Partial or failed inventory returns a nonzero exit status.
 
-Use Validate plan after edits, review the compact plan with D and technical evidence
-with E before approving. If validation cannot verify the selected tag or a
-required intermediate release, the dashboard retains your target and clears
-the previous plan. Use D or E to see the reason and next action. Review the
-target or upgrade guide for confirmed path blockers. For a failed catalogue
-lookup, refresh or retry Validate plan. A fresh exact plan is required before review
+Choose Review and execute to validate the current selection. If validation
+cannot verify the selected tag or a required intermediate release, the
+dashboard retains your target and clears the previous plan. Use D to see
+the reason and next action. Review the target or upgrade guide for confirmed
+path blockers. For a failed catalogue lookup, refresh or retry Review and
+execute. A fresh exact plan is required before review
 and execution. Unchanged rows are neutral when no changes are
 planned and no real conflict is known; this does not verify compatibility. An edited
 selection invalidates the previous plan. Execution requires the literal
@@ -481,7 +479,7 @@ Target compatibility and upgrade-path evidence answer different questions.
 A compatible target can still have a documented sequencing requirement or a
 known transition problem. The Upgrade NetBox dashboard shows the path status
 in the component details. **D** shows the paths for all affected plugins and
-**E** exposes full evidence. Validation review and the CLI preview display the
+**Enter** expands the evidence. Validation review and the CLI preview display the
 same findings for the exact versions under review. Use CLI `--details` for the
 observed Python, configured plugin modules and the list of notes inspected.
 Dashboard **F5 Rediscover** repeats both the observations and the documentary review.
@@ -529,7 +527,7 @@ does not verify that locally installed code matches the published wheel.
 Compatibility, plan readiness and existing approval remain independent.
 In compact validated views, a material finding appears with readiness and
 the next action. When there is a blocker, the summary retains the blocker
-and points to **D** for the paths. **E** and the pre-approval view retain
+and points to **D** for the paths. Expanded details and the pre-approval view retain
 the exact findings and provenance. The CLI shows the results with the
 existing preview and fingerprint.
 

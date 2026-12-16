@@ -35,7 +35,7 @@ other views should adopt these conventions incrementally, not via a rewrite.
   Self-upgrade submission is not installation success; show the recorded
   outcome and recovery state on reopening.
 
-Discovery results use a neutral count of observed newer releases and compact
+Release coverage in Details uses a neutral count of observed newer releases and compact
 installed-to-newer rows, aligned when space allows and wrapped on narrow
 terminals. Qualify incomplete catalogue coverage; availability is not
 compatibility. Equivalent successfully completed progress tasks use OK in
@@ -76,13 +76,15 @@ Plugins
   example-plugin     1.0.0      *2.0.0     Warning
 Components: 2 | Changes: 2
 UPGRADE OPERATIONS
-[Suggest targets] [Reset targets] [Validate plan] [Rediscover]
- Review and execute
-COMPONENT DETAILS                 UPGRADE PLAN
-example-plugin                    Plan: Not checked
-1.0.0 -> 2.0.0                   NetBox: 4.4.9 -> 4.7.6
-Warning                           Stages: ?
-Q Quit | Esc Back | Enter Open | Tab Actions | D Plan details | E Evidence | P Pins | F5 Rediscover
+[Suggest targets] [Reset targets] [Rediscover] [Review and execute]
+UPGRADE PLAN · Preliminary  Warning
+example-plugin: Release metadata unavailable
+COMPONENT DETAILS
+example-plugin  1.0.0 → 2.0.0
+Warning
+Release metadata unavailable
+
+Q Quit | Esc Back | Enter Open | Tab Actions | D Details | P Pins | F5 Rediscover
 ```
 
 The aligned table sizes columns to content and groups Core and Plugins without
@@ -90,17 +92,14 @@ selectable group headings. On short screens, the current group remains visible
 above the scroll window. Counts and operations follow the visible rows. Use the Services/Backups
 frame-background operation bar and separators, sharing separator rows with
 headings on short terminals. Enabled actions have brackets; a disabled
-focused action keeps its muted label and a distinct focus marker. D summarizes the plan. E retains prerequisite reasons and stage evidence.
+focused action keeps its muted label and a distinct focus marker.
 An asterisk marks a changed target, not a checkbox. The target cell uses the
 same semantic colour as its status; component names and current versions stay
 neutral. In monochrome, text and focus remain explicit. Move with arrows/j/k,
-Home/End and Page Up/Down. Enter opens the version picker, D opens the scrollable plan overview, E opens complete technical evidence (including the fingerprint),
+Home/End and Page Up/Down. Enter opens the version picker. D opens Details,
 P reviews local pins, and Tab or Shift+Tab switches between rows and actions.
-The plan overview prioritizes readiness, blockers and required actions ahead of
-warnings and stage validation. A contextual Correct plugin pins action appears only for
-correctable diagnostics. Unrun checks never appear as passed. On compact
-screens the readiness is retained in the overview and D provides scrollable
-untruncated reasons; the full execution review and approval are unchanged.
+Correct plugin pins appears only for correctable diagnostics. Unrun checks
+never appear as passed.
 
 The version picker opens with Keep installed version first, followed by all
 eligible discovered releases in descending order. It uses the available screen
@@ -152,89 +151,53 @@ from coverage. A finished partial result can show 3/3 with a warning and Partial
 task label. A failed, cancelled, pending or unrun phase gets no completion credit.
 Backups keep the counts supplied by the backup worker.
 
-Lead discovery results with the blocker and remedy. Group local observations
-under a shared scope note and keep catalogue coverage beside the release list.
-In D, pair each local observation with the corresponding NetBox requirement
-and check status. In E, retain stage, source and role context, including
-overall findings when a plugin has focus. Leave operational remedies in D.
-Show refresh keys only where they work. Read-only reports use the scroll and
-Back footer, including discovery and picker details.
+A usable result shows progress and the three task states on first entry.
+The only footer prompt is Enter Continue. Esc still returns to the menu.
+If no usable selection exists, keep the reason, scrolling and retry controls
+available. A failed refresh hides stale rows. F5 on the dashboard refreshes
+inventory and retains valid selections. Local edits keep the dashboard open.
 
-D expands the current discovery result or picker selection. On the dashboard,
-D shows plan readiness, the primary blocker and next action, changes, requirements
-and coverage gaps. E shows focused evidence, distinct overall findings and the
-exact validated summary when available. Both reports use the normal scroll and
-Back footer. Enter returns to the dashboard with focus intact. Keep local backup
-database observations and Redis binary versions explicitly scoped alongside the
-requirements. Neither establishes NetBox connectivity or role privileges.
-Separate report sections with whitespace, indent their contents, and keep each
-local observation and its stage requirements beneath the corresponding
-component label. Preserve child indentation on wrapping at narrow widths.
-Use bold headings in the result and read-only reports, including expanded
-discovery. On small screens prioritise the D and Enter labels over extra
-scroll hints. Show incomplete coverage before newer releases. Keep each
-catalogue diagnostic with the affected component, even when errors match.
+Keep operations below the editable table. A single panel follows at every
+width. Show the global plan verdict and one short reason above the focused
+component. Reassess suggestions and edits automatically. Distinguish the
+preliminary verdict from exact validation. Changing row focus only changes
+component details. Preserve the verdict, reason and D shortcut on short screens.
 
-In D, lead with readiness and required actions. In E, show the blocking
-inventory before the focused checks. Colour the bracketed status separately
-from versions and requirements. A status on a NetBox stage describes that
-application check. The backup database and local Redis binary cannot establish
-the application's database identity or live Tasks and Cache endpoints.
-Keep the exact plan summary and fingerprint intact. Unrelated acknowledgement
-views retain their existing layout.
+In Details, show the verdict, changed targets and a collapsed count of
+unchanged components before issues. Keep issues involving unchanged components
+visible. Show blocking paths and remedies before the operator expands the
+evidence. Use arrows to select, Enter to expand or collapse, Page Up/Down
+to scroll and Esc to return. Retain the dashboard selection. Keep the release
+coverage and diagnostics for each component together. The validation section
+contains the exact reviewed summary and fingerprint. Picker D still opens
+evidence about the candidate version.
 
-Enter on a usable discovery result opens the planned changes dashboard. Operations
-stay immediately below the scrollable target table. Reserve rows for overall
-readiness, the primary reason and the footer before expanding the table.
-Use side-by-side component and plan panels on wider screens; use a compact
-plan summary on narrow or short screens. D/E expose complete evidence. Exact
-validation runs in the existing read-only worker while retaining the dashboard;
-execution stays disabled until the matching plan has been accepted. For an
-actual offline curses capture (synthetic plan, no live installation), run
+Review and execute runs exact validation in the read-only worker. A matching
+executable plan opens the full review. The operator must still confirm the
+execution. D never initiates an operation.
+
+For an offline curses capture (synthetic plan, no live installation), run
 `python -m tests.upgrade.terminal_dashboard_capture /tmp/dashboard.json en`
 in a terminal from the repository root; use `pt` and `NO_COLOR=1` as needed.
 The regression suite captures 50x16, 80x24, 120x30, 160x45 and 240x60, including resize.
-On wide terminals, use roughly 60/40 aligned component and plan panels, with
-content-sized prerequisite names and neutral installed/required values. Colour
-only prerequisite status markers and text. Show the focused component/version in neutral text and the primary reason.
-Avoid repeating the global NetBox version in the plugin summary. Reserve the
-global readiness, change counts and
-most relevant blocker or next action independently of focus. Keep counters
-separate from hints; D/E retain full plan and evidence, including on compact
-terminals. Wrap long reasons and requirements within the visible detail area.
-Dynamic
-pin actions retain focus by identity, never implicitly move focus to execution.
+Use neutral installed and required values, colouring the status marker and
+label. Wrap long reasons and paths in Details. Dynamic pin actions retain focus by identity, never implicitly move focus to execution.
 With no changed targets, use neutral Unchanged labels unless there is a real
 compatibility, runtime or inventory problem; this is not verification. Raw
-evidence stays available on E. Application-owned upgrade diagnostics render
+evidence stays available in Details. Application-owned upgrade diagnostics render
 in EN or PT-PT. Versions, package names, source URLs, configuration paths,
 fingerprints, technical fields such as `Requires-Dist` and `search_path`, and
 literal confirmation tokens retain their original values. Evidence supplied
 without a local diagnostic category is shown as technical data in PT-PT.
 The CLI and plan fingerprints retain their existing English text representation.
-First entry, explicit rediscovery and suggestions use a separate discovery
-progress view with PROGRESS, TASKS / STATUS and RESULT. First entry shows
-installed inventory, official releases, and preparation of upgrade suggestions.
-Preparation covers suggestion lookup and preliminary assessment. Rediscovery
-that retains selected targets shows assessment without suggesting new targets.
-Failed or incomplete checks remain visible with F5 where a retry is available.
-
-The initial result lists verified newer stable releases from the official NetBox
-tags and PyPI catalogues checked for installed plugins. It identifies incomplete
-coverage and marks newer releases verified in a partial catalogue as observed.
-Use the arrow keys or Page Up/Page Down to scroll and D for inventory and release
-details. Press Enter to review options once the inventory and assessment are
-accepted. The dashboard starts with the prepared selection and shows any
-target-specific compatibility findings, with full evidence on D and E. Esc
-returns to the menu. Local target edits and reset retain the dashboard.
-A failed inventory refresh invalidates the previous review and hides stale rows.
-When safe local inventory is available with Git worktree blockers, the result
-shows the blockers and manual actions and allows read-only target selection.
-Keep the blocked readiness and the full diagnostic available through D and E.
+Discovery covers installed inventory, official releases, and preparation of
+upgrade suggestions. Rediscovery with retained targets assesses the selection.
+Release coverage in Details lists verified newer stable releases from the
+official NetBox tags and PyPI catalogues. Mark incomplete coverage explicitly.
+A Git blocker can permit read-only selection with a safe local inventory.
 Validation, execution, pin review and ltree review require fresh strict
 inspection. F5 clears the prior review and retains valid target selections.
-The worker uses the
-existing bounded requests and cooperative cancellation on exit, not forced
+The worker uses the existing bounded requests and cooperative cancellation on exit, not forced
 termination of a running external command.
 Initial suggestions and reassessment run in a single bounded read-only worker;
 while it runs, changes and execution are disabled. Suggest continues a partial
@@ -245,7 +208,7 @@ A failed local requirements check names the affected package, declaration,
 installed version, stage, reason and next action in both CLI and TUI.
 Use the contextual Correct plugin pins dashboard action for correctable exact
 pins, or the existing P shortcut for manual pin review. D remains a read-only
-plan overview; Enter activates only the focused dashboard action. Corrections
+report. Enter there toggles evidence. Corrections
 are restricted to reliably mapped configured plugins. Non-plugin local
 declarations (including bare names, exact pins, extras and comments) remain
 unchanged. Resolve supported declarations together with exact core and plugin
@@ -263,8 +226,7 @@ permissions/hash are retained in a protected pin-recovery directory outside
 the NetBox checkout before replacement. A successful correction invalidates
 the prior plan, refreshes inventory and rebuilds validation; no package
 installation or service action is authorized by pin review.
-Only an executable plan matching the current selection enables review and
-execution. The existing exact fingerprint, confirmation, revalidation, health
+Only an executable plan matching the current selection can reach approval. The existing exact fingerprint, confirmation, revalidation, health
 and recovery gates remain unchanged. On narrow terminals use D for full
 untruncated details. Q/Esc leave read-only navigation without executing.
 
@@ -417,12 +379,11 @@ action remains available only after matching full plan validation.
 
 When Git blocks upgrades, show the reason and count as a blocking status.
 Use neutral text for sanitized paths, manual remediation and F5 Rediscover
-guidance. Keep these lines scrollable on compact terminals. Label independent
-observations with their source, the local backup database or Redis binary,
-and show application connection and role checks as unverified. In D and E,
-keep each stage's numeric backup database compatibility beside its
-application PostgreSQL check and label its backup database scope. A local
-catalogue result leaves ltree usability unverified for the NetBox roles.
+guidance. Keep these lines scrollable on compact terminals. Compare local PostgreSQL and Redis binary
+versions against each stage's reviewed numeric requirements. OK and Not OK
+apply only to the displayed values. Keep missing data distinct. Show local
+ltree file availability separately and warn that application connections and
+role privileges remain unverified.
 
 For NetBox 4.7+ the read-only plan matches the database against the backup target and distinguishes installed/usable, available/installable, missing files, insufficient migration privileges, unusable schema, mismatched runtime and unverified connections. Detailed review shows role, server version, schema and search path without credentials. Native NetBox migrations create the extension when permitted; execution verifies usability before restarting writers. No extension is created by plan review. Unverified peer/OS-user-dependent migration authentication and unresolved prerequisites require DBA review.
 
