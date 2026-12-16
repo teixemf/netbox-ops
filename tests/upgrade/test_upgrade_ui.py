@@ -987,6 +987,7 @@ class UpgradeTuiTests(InterfaceFixture):
                 dashboard.snapshot = replace(snapshot, warnings=('HTTP 404',), releases=(release,))
                 core = dashboard._rows()[0]
                 panel = str(dashboard._compact_component_lines(core, 70))
+                self.assertEqual(panel.count(menu.t('ut_col_status')), 2)
                 self.assertIn(menu.t('ut_connection_warning'), panel)
                 self.assertIn(menu.t('ut_binary'), panel)
                 self.assertNotIn('backup', panel.lower())

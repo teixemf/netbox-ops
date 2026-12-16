@@ -960,7 +960,7 @@ class UpgradeDashboard:
         for name, value, required, status in rows:
             cells = f'{name:<{widths[0]}}  {value:<{widths[1]}}  {required:<{widths[2]}}  '
             if status is None:
-                lines.append((cells + t('ut_match'), 'section'))
+                lines.append((cells + t('ut_col_status'), 'section'))
             else:
                 key = 'ut_match_' if status in ('blocked', 'unknown') else 'ut_check_'
                 lines.append((cells + '● ' + t(key + status), 'check_' + status))

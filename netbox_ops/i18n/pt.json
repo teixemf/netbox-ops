@@ -522,7 +522,6 @@
   "ut_extensions": "EXTENSÕES",
   "ut_detected": "DETETADA",
   "ut_required": "EXIGIDA",
-  "ut_match": "ESTADO",
   "ut_binary": "Binário Redis",
   "ut_files": "Ficheiros ltree (locais)",
   "ut_absent": "Em falta",

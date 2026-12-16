@@ -522,7 +522,6 @@
   "ut_extensions": "EXTENSIONS",
   "ut_detected": "DETECTED",
   "ut_required": "REQUIRED",
-  "ut_match": "MATCH",
   "ut_binary": "Redis binary",
   "ut_files": "ltree files (local)",
   "ut_absent": "Missing",
