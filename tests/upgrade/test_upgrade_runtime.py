@@ -60,6 +60,7 @@ class RuntimeTests(unittest.TestCase):
             'backup_target|16.4 (fixture)', 'backup_target|t|t',
             'backup_target|f|t', 'backup_target|f|f', 'other_database|t|t',
             BackupError('private output\x1b[2J'), 'backup_target|16.4\nprivate',
+            'other_database|16.4', BackupError('authentication unavailable'),
         ]) as sql:
             self.assertEqual(observe_backup_postgres_version(cfg), '16.4')
             for expected in ('installed', 'available', 'missing', 'unknown', 'unknown'):
@@ -67,7 +68,8 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual((evidence.details[0].key, evidence.status, evidence.identity, evidence.admin_port),
                                  ('backup_ltree_' + expected, 'unknown', '', None))
                 self.assertNotIn('private', str(evidence))
-            self.assertIsNone(observe_backup_postgres_version(cfg))
+            for _ in range(3):
+                self.assertIsNone(observe_backup_postgres_version(cfg))
         for args, kwargs in sql.call_args_list:
             self.assertEqual(args[:7], ('psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1', '-d', cfg.database))
             self.assertEqual(kwargs, {'cfg': cfg, 'timeout': 12, 'isolated': True})

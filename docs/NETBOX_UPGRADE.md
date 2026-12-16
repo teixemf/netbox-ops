@@ -355,6 +355,10 @@ F5 or rerun `upgrade inspect`. netbox-ops leaves local files untouched.
 While the worktree is blocked, target selection is preliminary. With a complete
 local inventory, discovery can report the running PostgreSQL version of the
 configured local backup database and the installed local Redis binary version.
+Plan details (D) and technical evidence (E) compare the backup database
+server version with the reviewed PostgreSQL minimum for each selected NetBox
+stage. The comparison applies only to the backup database. Redis remains a
+binary-only observation when the running service endpoint cannot be verified.
 When the selected target requires ltree, the dashboard also reads the ltree
 catalogue of that database. With `upgrade inspect`, this check applies to the
 installed release. These observations leave the NetBox PostgreSQL and Redis

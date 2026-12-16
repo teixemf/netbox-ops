@@ -17,6 +17,7 @@ from netbox_ops.backups import (
     BackupError, BackupManager, _pg, _sql, observe_backup_ltree_catalogue, observe_backup_postgres_version,
 )
 from netbox_ops.config import Configuration, DEFAULT_UNITS
+from netbox_ops.upgrade_discovery import POSTGRES_PREREQUISITE, check_prerequisites
 
 
 def sha256(data):
@@ -76,7 +77,13 @@ class RealBackupTests(unittest.TestCase):
 
     def test_independent_upgrade_observations_use_the_configured_local_database(self):
         actual = _sql('SHOW server_version', database=self.database, cfg=self.cfg).partition(' ')[0]
-        self.assertEqual(observe_backup_postgres_version(self.cfg), actual)
+        observed = observe_backup_postgres_version(self.cfg)
+        self.assertEqual(observed, actual)
+        major = int(actual.split('.')[0])
+        for stage, minimum in (('4.0.0', 12), ('4.7.0', 15)):
+            check = next(item for item in check_prerequisites(stage, None, postgres_version=observed)
+                         if item.name == POSTGRES_PREREQUISITE)
+            self.assertEqual(check.status, 'ok' if major >= minimum else 'blocked')
         available = _sql("SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'ltree')",
                          database=self.database, cfg=self.cfg) == 't'
         self.assertEqual(observe_backup_ltree_catalogue(self.cfg), 'available' if available else 'missing')

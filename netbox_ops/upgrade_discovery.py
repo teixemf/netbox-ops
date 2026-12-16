@@ -373,6 +373,7 @@ def reviewed_python_range(netbox_version: str) -> tuple[tuple[int, int], tuple[i
     return requirements[:2] if requirements is not None else None
 
 
+POSTGRES_PREREQUISITE = UpgradeMessage('PostgreSQL server', 'prerequisite_postgres')
 LTREE_PREREQUISITE = UpgradeMessage('PostgreSQL ltree/CREATE privilege', 'prerequisite_ltree')
 
 
@@ -401,7 +402,7 @@ def check_prerequisites(target_version: str, python_version: str | None,
     results = []
     for name, observed, minimum, maximum in (
         (UpgradeMessage('Python (NetBox venv)', 'prerequisite_python'), python_version, py_min, py_max),
-        (UpgradeMessage('PostgreSQL server', 'prerequisite_postgres'), postgres_version, pg_min, None),
+        (POSTGRES_PREREQUISITE, postgres_version, pg_min, None),
         (UpgradeMessage('Redis server', 'prerequisite_redis'), redis_version, redis_min, None),
     ):
         required = f'{fmt(minimum)}–{fmt(maximum)}' if maximum is not None else f'>= {fmt(minimum)}'
