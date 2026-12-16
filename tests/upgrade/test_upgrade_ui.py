@@ -1022,6 +1022,10 @@ class UpgradeTuiTests(InterfaceFixture):
                             self.assertTrue(pair.startswith('  '))
                             self.assertIn(required, pair)
                             self.assertIn(menu.t('ut_check_unknown'), pair)
+                            if value == '16.16':
+                                scoped = f'    [{menu.t("ut_backup_version_ok")}] {menu.t("ut_backup_version_scope")}'
+                                self.assertEqual(texts[index + 2], scoped)
+                                self.assertEqual(texts.count(scoped), 1)
                         self.assertTrue(show.call_args.kwargs['grouped'])
                         self.assertEqual(menu.t('ut_source_limits') in texts, title == 'ut_evidence_title')
                         if title == 'ut_plan_title':

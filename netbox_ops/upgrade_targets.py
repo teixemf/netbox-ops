@@ -22,7 +22,7 @@ from .plugin_compatibility import (
 )
 from .plugin_upgrade_paths import PathAdvisory, PluginPathReview
 from .upgrade_diagnostics import ReleaseCatalogueError
-from .upgrade_discovery import LTREE_PREREQUISITE, Prerequisite, check_prerequisites
+from .upgrade_discovery import LTREE_PREREQUISITE, POSTGRES_PREREQUISITE, Prerequisite, check_prerequisites
 from .upgrade_execution import UpgradeExecutionError
 from .upgrade_plan import (
     NetBoxPathError, NetBoxPathFinding, NetBoxPathReason, UpgradePlanError, _number,
@@ -117,6 +117,7 @@ class TargetAssessment:
     python_stages: tuple[StagePythonAssessment, ...] = ()
     path_finding: NetBoxPathFinding | None = None
     deferred: bool = False
+    backup_postgres_checks: tuple[tuple[str, str], ...] = ()  # stage, numeric status
 
 
 @dataclass(frozen=True)
@@ -596,6 +597,7 @@ class TargetModel:
         evidence = []
         statuses = []
         prerequisites = []
+        backup_postgres_checks = []
         python_stages = []
         ltree = None
         path_finding = None
@@ -618,6 +620,13 @@ class TargetModel:
                 statuses.append('conflict')
         for stage in path:
             budget.take(0)
+            if self.context.can_observe_local_services:
+                # The backup server is independent of the application connection.
+                # Its numeric result never contributes to readiness or plan validation.
+                local_checks = check_prerequisites(stage, None, postgres_version=self.context.backup_postgres)
+                backup_status = next((item.status for item in local_checks if item.name == POSTGRES_PREREQUISITE),
+                                     'unknown')
+                backup_postgres_checks.append((stage, backup_status))
             for item in check_prerequisites(
                 stage, self.context.installation.python_version,
                 postgres_version=self.context.postgres, redis_version=self.context.redis,
@@ -645,7 +654,8 @@ class TargetModel:
             evidence.append(_evidence(UpgradeMessage('Local inventory', 'local_inventory_source'), finding, 'warns'))
         return TargetAssessment(_status(statuses), availability, tuple(evidence),
                                 prerequisites=tuple(prerequisites), ltree=ltree,
-                                python_stages=tuple(python_stages), path_finding=path_finding)
+                                python_stages=tuple(python_stages), path_finding=path_finding,
+                                backup_postgres_checks=tuple(backup_postgres_checks))
 
     def _plan_assessment(self, selection, core, plugin_rows, budget) -> TargetAssessment:
         """Keep staged and shared findings independent of component status."""

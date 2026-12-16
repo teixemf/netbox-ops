@@ -13,7 +13,7 @@ from netbox_ops.plugin_compatibility import (
 )
 from netbox_ops.plugin_inventory import InstalledPackage, PluginInventory
 from netbox_ops.upgrade_diagnostics import ReleaseCatalogueError, ReleaseCatalogueReason
-from netbox_ops.upgrade_discovery import GitNetBoxInstallation
+from netbox_ops.upgrade_discovery import POSTGRES_PREREQUISITE, GitNetBoxInstallation, GitWorktreeBlocker
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_plan import NetBoxPathReason, UpgradePlanError
 from netbox_ops.upgrade_targets import (
@@ -758,6 +758,39 @@ class TargetModelTests(unittest.TestCase):
                 model.select(component, version)
         with self.assertRaises(UpgradePlanError):
             TargetSelection('4.4.0', (('demo-plugin', '0.9.0'),)).plan_arguments(model.installed)
+
+    def test_backup_postgres_compatibility_is_scoped_per_stage_and_refreshed(self):
+        from netbox_ops.upgrade_runtime import LtreeEvidence
+
+        stages = ('4.6.2', '4.7.3', '4.8.0')
+        self.context = replace(
+            self.context, tags=tuple(f'v{stage}' for stage in reversed(stages)),
+            cfg=Configuration(DEFAULT_UNITS), postgres=None, redis=None,
+            worktree_blockers=(GitWorktreeBlocker('untracked', 1, ('"configuration.py.bak"',)),),
+            backup_postgres='14.20', redis_binary='7.2.1',
+        )
+        with (patch('netbox_ops.upgrade_targets.required_netbox_path', return_value=stages),
+              patch('netbox_ops.upgrade_targets.observe_backup_ltree', return_value=LtreeEvidence('unknown'))):
+            model = self.model()
+            model.select(None, stages[-1])
+            core = self.run_request(model).rows[0].assessment
+            self.assertEqual(core.backup_postgres_checks, tuple(zip(stages, ('ok', 'blocked', 'unknown'))))
+            self.assertEqual(core.status, 'warning')
+            application_checks = [(stage, item.status, item.installed) for stage, item in core.prerequisites
+                                  if item.name == POSTGRES_PREREQUISITE]
+            self.assertEqual(application_checks, [(stage, 'unknown', None) for stage in stages[:2]])
+            self.assertFalse(any(item.installed == '7.2.1' for _, item in core.prerequisites))
+            self.assertEqual(self.run_request(model).rows[0].assessment.backup_postgres_checks,
+                             core.backup_postgres_checks)
+
+            refreshed = model.refreshed(replace(self.context, backup_postgres=None))
+            self.assertEqual(refreshed.selection, model.selection)
+            self.assertEqual(self.run_request(refreshed).rows[0].assessment.backup_postgres_checks,
+                             tuple((stage, 'unknown') for stage in stages))
+
+            clean = model.refreshed(replace(self.context, worktree_blockers=(), backup_postgres=None,
+                                            postgres='16.4', redis='7.2.1'))
+            self.assertEqual(self.run_request(clean).rows[0].assessment.backup_postgres_checks, ())
 
     def test_ltree_probe_is_lazy_reused_and_invalidated_on_refresh(self):
         from netbox_ops.upgrade_runtime import LtreeEvidence

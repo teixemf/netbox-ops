@@ -650,19 +650,30 @@ class UpgradeDashboard:
         if technical:
             lines.append((t('ut_source_limits'), 'muted'))
         context = self.model.context
+        backup_checks = dict(core.assessment.backup_postgres_checks)
         for key, facts in observations.items():
-            checks = [(stage, item) for stage, item in core.assessment.prerequisites
-                      if getattr(item.name, 'key', None) == key]
+            checks = {stage: item for stage, item in core.assessment.prerequisites
+                      if getattr(item.name, 'key', None) == key}
+            scoped_checks = backup_checks if key == 'prerequisite_postgres' else {}
             if not checks:
                 lines.extend((f'• {text}', style) for text, style in facts)
-                continue
-            lines.append((f'• {self._message(checks[0][1].name)}', ''))
-            if key == 'prerequisite_postgres' and context.backup_postgres:
-                facts = [(t('ut_backup_version', version=context.backup_postgres), '')]
-            elif key == 'prerequisite_redis' and context.redis_binary:
-                facts = [(t('ut_binary_version', version=context.redis_binary), '')]
-            lines.extend((f'  {text}', style) for text, style in facts)
-            lines.extend(self._report_check(stage, item, local=True) for stage, item in checks)
+            else:
+                lines.append((f'• {self._message(next(iter(checks.values())).name)}', ''))
+                if key == 'prerequisite_postgres' and context.backup_postgres:
+                    facts = [(t('ut_backup_version', version=context.backup_postgres), '')]
+                elif key == 'prerequisite_redis' and context.redis_binary:
+                    facts = [(t('ut_binary_version', version=context.redis_binary), '')]
+                lines.extend((f'  {text}', style) for text, style in facts)
+            for stage in dict.fromkeys((*scoped_checks, *checks)):
+                if item := checks.get(stage):
+                    lines.append(self._report_check(stage, item, local=True))
+                if status := scoped_checks.get(stage):
+                    label = t('ut_backup_version_' + status)
+                    style = {'ok': 'success', 'blocked': 'warning', 'unknown': 'muted'}[status]
+                    scope = t('ut_backup_version_scope')
+                    if item is None:
+                        scope += f' · NetBox {stage}'
+                    lines.append((f'    [{label}] {scope}', 'status_' + style))
         return lines
 
     def _overview_lines(self, *, inventory=()):
