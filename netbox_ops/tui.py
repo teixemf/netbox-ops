@@ -1316,6 +1316,9 @@ class CursesMenu:
                     elif data == ('services', 'manage'):
                         self.stdscr.timeout(-1)
                         self._manage()
+                    elif data == ('tls', 'update'):
+                        self.stdscr.timeout(-1)
+                        self._tls_update()
                     elif data == ('self-upgrade', ''):
                         self.stdscr.timeout(-1)
                         result = self._self_upgrade()
@@ -1340,6 +1343,72 @@ class CursesMenu:
 
     def _invalidate_upgrade_session(self):
         self._upgrade_epoch += 1
+
+    def _tls_update(self):
+        from . import nginx_tls as tls
+        from .tls_inputs import TLSError, describe, pairs
+        from .services import ServiceError
+
+        t = self.t
+        title = t('tls_title')
+        backup = None
+        try:
+            reviewed = tls.inspect(self.config_path)
+            target, originals, root = reviewed
+            inputs = tls.inbox()
+            choices = pairs({p: f.data for p, f in inputs.items()}, target.host,
+                            lambda name: self._upgrade_input(title, t('tls_password', name=name), secret=True))
+            descriptions = [describe(pair.chain[0]) for pair in choices]
+            index = 0
+            if len(choices) > 1:
+                index = self._choose(title, [(f'{i+1}  {d.split("Fingerprint=")[-1]}', 'action')
+                                             for i, d in enumerate(descriptions)],
+                                     t('tui_selector_short_hint'),
+                                     details=[[(s, '') for s in d.splitlines()] for d in descriptions],
+                                     detail_heading=t('tls_new'))
+                if index is None:
+                    return
+            pair = choices[index]
+            cleanup = True
+            if pair.consumed:
+                answer = self._upgrade_input(title, t('tls_delete'))
+                if answer is None:
+                    return
+                if answer not in ('', 'KEEP'):
+                    raise TLSError('tls_cancel')
+                cleanup = not answer
+            backup = tls.backup_path(root)
+            lines = [
+                (f'{target.host}:{target.port} ({target.address})', ''),
+                (str(target.cert), ''), (str(target.key), ''),
+                (t('tls_current'), 'section'),
+                *[(s, '') for s in describe(originals[target.cert].data).splitlines()],
+                (t('tls_new'), 'section'),
+                *[(s, '') for s in descriptions[index].splitlines()],
+                (t('tls_verified', count=len(pair.chain)), 'success'),
+                (t('tls_key'), 'warning'), (t('tls_backup_path', path=backup), ''),
+                (t('tls_cleanup'), 'section'),
+                *[(str(p), 'warning') for p in pair.consumed if cleanup],
+            ]
+            if not cleanup or not pair.consumed:
+                lines.append((t('tls_keep'), ''))
+            if not self._show_lines(title, lines, t('upgrade_review_hint'), allow_quit=True):
+                return
+            if not self._confirm_token(title, t('tls_confirm'), 'TLS',
+                                       summary=[(t('tls_confirm'), 'warning'), *lines]):
+                return
+            result = tls.activate(self.config_path, reviewed, inputs, pair, backup, cleanup)
+        except TLSError as exc:
+            result = str(exc)
+        except ServiceError:
+            result = 'tls_locked'
+        except Exception:
+            result = 'tls_error'
+        style = {'tls_done': 'success', 'tls_cleanup_error': 'warning', 'tls_cancel': 'muted'}
+        report = [(t(result), style.get(result, 'failure')), (str(tls.INBOX), '')]
+        if backup:
+            report.append((t('tls_backup_path', path=backup), ''))
+        self._show_lines(title, report)
 
     def _upgrade_menu(self) -> None:
         """Open the unified version-target management screen."""

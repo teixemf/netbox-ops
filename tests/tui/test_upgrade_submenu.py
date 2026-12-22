@@ -17,7 +17,7 @@ class UpgradeDashboardRoutingTests(unittest.TestCase):
             ('7', 'self-upgrade', ''),
         ])
         self.assertEqual(TUI_MENU_ACTIONS[2][:3], ('3', 'upgrade', 'menu'))
-        self.assertEqual(TUI_MENU_ACTIONS[-1][:3], ('4', 'self-upgrade', ''))
+        self.assertEqual(TUI_MENU_ACTIONS[3][:3], ('4', 'self-upgrade', ''))
 
     def test_upgrade_entry_opens_dashboard_directly(self):
         for language in LANGUAGES:

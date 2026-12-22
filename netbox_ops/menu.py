@@ -22,5 +22,5 @@ MENU_ACTIONS = tuple(
 TUI_MENU_ACTIONS = tuple(
     (str(index), *entry) for index, entry in enumerate(
         (*_COMMON_ACTIONS[:2], ('upgrade', 'menu', 'tui_main_upgrade'),
-         ('self-upgrade', '', 'tui_main_self_upgrade')), 1)
+         ('self-upgrade', '', 'tui_main_self_upgrade'), ('tls', 'update', 'tls_menu')), 1)
 )

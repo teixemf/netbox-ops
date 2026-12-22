@@ -192,7 +192,7 @@ class DashboardLayoutTests(unittest.TestCase):
             self.assertFalse(any(y >= storage[1] and menu.t('nbo_live_note') == text
                                  for y, _, text, _ in screen.writes))
             menu_rows = [y for y, x, text, _ in screen.writes if x == 4 and text.strip()]
-            self.assertEqual(menu_rows, [4, 5, 6, 8, 9, 10])
+            self.assertEqual(menu_rows, [4, 5, 6, 8, 9, 10, 11])
 
     def test_latest_backup_beside_chart_and_aligned_with_legend(self):
         from netbox_ops.tui import make_main_items
