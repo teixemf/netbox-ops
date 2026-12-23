@@ -306,6 +306,28 @@ class ImportTests(unittest.TestCase):
                 self.assertTrue(case.source.read_bytes() == data)
                 self.assertFalse(case.issuer.exists())
 
+    def test_empty_inbox_guidance(self):
+        from netbox_ops.tui import CursesMenu
+        from netbox_ops.i18n import Translator
+        from tests.helpers.fake_screen import FakeScreen
+
+        for lang in ('en', 'pt'):
+            menu = CursesMenu(FakeScreen(), Translator(lang))
+            with (
+                patch.object(tls, 'require_platform'),
+                patch.object(tls, 'inbox', side_effect=TLSError('tls_empty')),
+                patch.object(tls, 'inspect') as inspect,
+                patch.object(menu, '_show_lines', return_value=False) as show,
+            ):
+                menu._tls_update()
+            inspect.assert_not_called()
+            rows = show.call_args.args[1]
+            self.assertEqual(rows[0], (menu.t('tls_empty'), 'warning'))
+            self.assertEqual(rows[3], (str(tls.INBOX) + '/', 'title_bold'))
+            self.assertEqual(rows[5][0], menu.t('tls_formats'))
+            self.assertEqual(rows[-1][0], menu.t('tls_ready_files'))
+            self.assertTrue(show.call_args.kwargs['back_on_quit'])
+
     def test_alias_diagnostics(self):
         from netbox_ops.tui import CursesMenu
         from netbox_ops.i18n import Translator
