@@ -1,5 +1,7 @@
 """Disposable OpenSSL material and simulated service boundaries."""
 
+from contextlib import contextmanager
+from dataclasses import replace
 import gzip
 import io
 import os
@@ -172,25 +174,163 @@ class ImportTests(unittest.TestCase):
             data=secret.encode() + b'\n',
         )
         cert = self.root / 'cert'
-        cert.write_bytes(self.bundle)
-        p12 = openssl(
-            'pkcs12',
-            '-export',
-            '-inkey',
-            str(self.root / 'ec'),
-            '-in',
-            str(cert),
-            '-passout',
-            'stdin',
-            data=secret.encode() + b'\n',
-        )
+        p12 = self.pfx(secret, full=True)
         for data in (self.bundle + encrypted, p12):
             prompt = Mock(return_value=secret)
             self.assertEqual(len(pairs({cert: data}, HOST, prompt)), 1)
             prompt.assert_called_once()
-            for answer in ('wrong', None):
-                with self.assertRaises(TLSError):
-                    pairs({cert: data}, HOST, lambda _: answer)
+            prompt = Mock(side_effect=['wrong', 'wrong', secret])
+            (pair,) = pairs({cert: data}, HOST, prompt)
+            self.assertFalse(pair.consumed)
+            self.assertEqual(pair.retained, (cert,))
+            self.assertFalse(pair.ignored)
+            self.assertEqual(prompt.call_count, 3)
+            with self.assertRaisesRegex(TLSError, 'tls_cancel'):
+                pairs({cert: data}, HOST, Mock(side_effect=['wrong', None]))
+
+    def pfx(self, password, *, full=False):
+        (self.root / 'leaf').write_bytes(self.bundle if full else self.cert)
+        return openssl('pkcs12', '-export', '-inkey', str(self.root / 'ec'),
+                       '-in', str(self.root / 'leaf'), '-passout', 'stdin',
+                       data=password.encode() + b'\n')
+
+    def test_whole_pfx_and_retention(self):
+        source, issuer = Path('bundle.p12'), Path('issuer.crt')
+        for password in ('', os.urandom(8).hex()):
+            bundle = self.pfx(password)
+            full, = pairs({source: self.pfx(password, full=True)}, HOST, Mock(return_value=password))
+            self.assertIsNotNone(full.key)
+            self.assertEqual(b''.join(full.chain), self.bundle)
+            self.assertEqual(full.retained, (source,))
+            for installed in (None, self.key):
+                with self.subTest(protected=bool(password), installed=bool(installed)):
+                    prompt = Mock(return_value=password)
+                    pair, = pairs({source: bundle, issuer: self.issuer.read_bytes()},
+                                  HOST, prompt, installed=installed)
+                    self.assertIsNotNone(pair.key)
+                    self.assertEqual(pair.consumed, (issuer,))
+                    self.assertEqual(pair.ignored, ())
+                    self.assertEqual(pair.retained, (source,))
+                    self.assertEqual(prompt.call_count, int(bool(password)))
+
+    def test_worker_staging_cleanup_preserves_outcome(self):
+        from netbox_ops.tui import CursesMenu
+        from netbox_ops.i18n import Translator
+        from tests.helpers.fake_screen import FakeScreen
+
+        class FailingStack(tls.ExitStack):
+            def __exit__(self, *args):
+                super().__exit__(*args)
+                raise OSError('private staging detail')
+
+        for expected, probes in (
+            ('tls_done', [False]),
+            ('tls_restored', [TLSError('tls_api'), False]),
+            ('tls_failed', [TLSError('tls_api'), TLSError('tls_inactive')]),
+            ('tls_before', []),
+        ):
+            with self.subTest(expected=expected), self.rotation_fixture() as case:
+                self.prepare_rotation(case, self.pfx(''))
+                case.probe.side_effect = probes
+                if expected == 'tls_before':
+                    case.enterContext(patch.object(tls, 'stage_file', side_effect=OSError))
+                t = Translator('en')
+                menu = CursesMenu(FakeScreen(), t)
+                events, report = [], []
+
+                def run(title, worker, **kwargs):
+                    report.extend(worker(events.append))
+
+                with (
+                    patch.object(tls, 'ExitStack', FailingStack),
+                    patch.object(tls, 'require_platform'),
+                    patch.object(tls, 'backup_path', return_value=case.backup),
+                    patch.object(menu, '_upgrade_input', return_value=''),
+                    patch.object(menu, '_show_lines', side_effect=[True]),
+                    patch.object(menu, '_confirm_token', return_value=True),
+                    patch.object(menu, '_run_backup_job', side_effect=run),
+                    patch('netbox_ops.services.write_audit', tls.write_audit),
+                ):
+                    menu._tls_update()
+                lines = [text for text, _ in report]
+                audit = ' '.join(call.args[0] for call in tls.write_audit.call_args_list)
+                self.assertIn(t(expected), lines)
+                self.assertIn(t('tls_staging'), lines)
+                self.assertIn('tls_staging', audit)
+                self.assertIn(str(case.backup), audit)
+                self.assertNotIn('private staging detail', audit + str(lines))
+                self.assertIn(('tls_staging', 'failed'), [(e.task.phase, e.state) for e in events])
+                if expected != 'tls_before':
+                    self.assertIn(t('tls_backup_path', path=case.backup), lines)
+                    self.assertNotIn(t('tls_before'), lines)
+                    self.assertNotIn('before activation', audit)
+                    self.assertIn(expected, audit)
+                if expected in ('tls_restored', 'tls_failed'):
+                    self.assertIn(t('tls_api'), lines)
+                    self.assertIn('tls_api', audit)
+                    self.assertIn(t('tls_trusted' if expected == 'tls_restored' else 'tls_manual'), lines)
+                if expected == 'tls_done':
+                    self.assertIn(t('tls_active'), lines)
+                self.assertEqual(case.cert.read_bytes(), self.bundle if expected == 'tls_done' else self.rsa)
+                self.assertTrue(case.source.exists())
+                self.assertEqual(case.issuer.exists(), expected != 'tls_done')
+
+    @contextmanager
+    def rotation_fixture(self):
+        case = TransactionTests()
+        case.setUp()
+        try:
+            yield case
+        finally:
+            case.doCleanups()
+
+    def prepare_rotation(self, case, data):
+        case.cert.write_bytes(self.rsa)
+        case.key.write_bytes(self.rsa_key)
+        case.reviewed[1].update({p: tls.snapshot(p) for p in (case.cert, case.key)})
+        case.source.write_bytes(data)
+        case.issuer = case.root / 'issuer.crt'
+        case.issuer.write_bytes(self.issuer.read_bytes())
+        case.issuer.chmod(0o600)
+        case.inputs.update({p: tls.snapshot(p) for p in (case.source, case.issuer)})
+
+    def test_protected_files_survive_cleanup(self):
+        secret = os.urandom(8).hex()
+        encrypted = openssl('pkey', '-in', str(self.root / 'ec'), '-aes256', '-passout', 'stdin',
+                            data=secret.encode() + b'\n')
+        for data in (self.pfx(''), self.pfx(secret), self.cert + encrypted):
+            with self.rotation_fixture() as case:
+                self.prepare_rotation(case, data)
+                case.pair, = pairs({p: f.data for p, f in case.inputs.items()}, HOST, Mock(return_value=secret))
+                self.assertEqual(case.update(), 'tls_done')
+                self.assertTrue(case.source.read_bytes() == data)
+                self.assertFalse(case.issuer.exists())
+
+    def test_alias_diagnostics(self):
+        from netbox_ops.tui import CursesMenu
+        from netbox_ops.i18n import Translator
+        from tests.helpers.fake_screen import FakeScreen
+
+        target = replace(tls.parse(SERVER), aliases=('netbox',))
+        originals = {target.key: Mock(data=self.key)}
+        for lang in ('en', 'pt'):
+            for current, label in ((False, 'Proposed' if lang == 'en' else 'proposto'),
+                                   (True, 'Current' if lang == 'en' else 'atual')):
+                menu = CursesMenu(FakeScreen(), Translator(lang))
+                with (
+                    patch.object(tls, 'require_platform'),
+                    patch.object(tls, 'inbox', return_value={Path('x'): Mock(data=self.bundle)}),
+                    patch.object(tls, 'inspect', return_value=(target, originals, self.root)) as inspect,
+                    patch.object(menu, '_show_lines', return_value=False) as report,
+                ):
+                    if current:
+                        inspect.side_effect = TLSError('tls_hostname_current', host='netbox')
+                    menu._tls_update()
+                message = report.call_args.args[1][0][0]
+                self.assertIn('netbox', message)
+                self.assertIn('SAN', message)
+                self.assertIn('server_name', message)
+                self.assertIn(label, message)
 
     def test_invalid_and_multiple(self):
         for data, host in [
@@ -202,7 +342,10 @@ class ImportTests(unittest.TestCase):
                 pairs({Path('x'): data}, host, None)
         both = self.bundle + self.key + self.rsa + self.rsa_key
         self.assertEqual(len(pairs({Path('x'): both}, HOST, None)), 2)
-        with patch.dict(os.environ, SSL_CERT_FILE=str(self.root / 'missing')), self.assertRaises(TLSError):
+        with (
+            patch.dict(os.environ, SSL_CERT_FILE=str(self.root / 'missing')),
+            self.assertRaises(TLSError),
+        ):
             pairs({Path('x'): both + self.ca.read_bytes()}, HOST, None)
 
         def early(*args, data):
@@ -213,6 +356,69 @@ class ImportTests(unittest.TestCase):
         for offset in (-3600, 8 * 86400):
             with patch.object(inputs, 'openssl', early), self.assertRaises(TLSError):
                 pairs({Path('x'): both}, HOST, None)
+
+    def test_every_alias_and_wildcard(self):
+        old = self.ext.read_bytes()
+        try:
+            self.ext.write_bytes(old.replace(HOST.encode(), b'*.example.test'))
+            cert, key = self.issue('wildcard')
+        finally:
+            self.ext.write_bytes(old)
+        files = {Path('wildcard.pem'): cert + key + self.issuer.read_bytes()}
+        pair, = pairs(files, HOST, None, aliases=('second.example.test',))
+        self.assertEqual(pair.chain[0], cert)
+        for alias in ('example.test', 'wrong.test', 'deep.alias.example.test'):
+            with self.assertRaisesRegex(TLSError, 'tls_hostname'):
+                pairs(files, HOST, None, aliases=(alias,))
+
+    def test_key_fallback_and_chain_diagnostics(self):
+        source = Path('renewal.crt')
+        with self.assertRaisesRegex(TLSError, 'tls_need_key'):
+            pairs({source: self.bundle}, HOST, None, installed=self.rsa_key)
+        with self.assertRaisesRegex(TLSError, 'tls_issuer'):
+            pairs({source: self.cert}, HOST, None, installed=self.key)
+        pair, = pairs({source: self.bundle + self.ca.read_bytes(), Path('notes'): b'notes'},
+                      HOST, None, installed=self.key)
+        self.assertIsNone(pair.key)
+        self.assertFalse(pair.consumed)
+        self.assertEqual(pair.ignored, (Path('notes'),))
+        self.assertEqual(b''.join(pair.chain), self.bundle)
+
+    def test_corruption_does_not_prompt(self):
+        prompt = Mock(side_effect=AssertionError)
+        for raw in (b'PK\x03\x04broken', b'\x1f\x8b'):
+            with self.assertRaisesRegex(TLSError, 'tls_archive'):
+                pairs({Path('broken'): raw}, HOST, prompt)
+        with self.assertRaisesRegex(TLSError, 'tls_invalid'):
+            pairs({Path('broken'): b'-----BEGIN CERTIFICATE-----invalid-----END CERTIFICATE-----'}, HOST, prompt)
+        protected = bytearray(archive([('bundle', self.bundle)]))
+        protected[protected.index(b'PK\x01\x02') + 8] |= 1
+        with self.assertRaisesRegex(TLSError, 'tls_zip_password'):
+            pairs({Path('protected.zip'): bytes(protected)}, HOST, prompt)
+        prompt.assert_not_called()
+
+    def test_noop_does_not_offer_cleanup_or_activation(self):
+        from netbox_ops.tui import CursesMenu
+        from netbox_ops.i18n import Translator
+        from tests.helpers.fake_screen import FakeScreen
+
+        target = tls.parse(SERVER)
+        originals = {target.cert: Mock(data=self.bundle), target.key: Mock(data=self.key)}
+        menu = CursesMenu(FakeScreen(), Translator('en'))
+        with (
+            patch.object(tls, 'require_platform'),
+            patch.object(tls, 'inbox', return_value={Path('x'): Mock(data=self.bundle)}),
+            patch.object(tls, 'inspect', return_value=(target, originals, self.root)),
+            patch.object(tls, 'command', return_value=self.bundle.decode()),
+            patch('netbox_ops.services.write_audit'),
+            patch.object(menu, '_show_lines', return_value=False) as report,
+            patch.object(menu, '_upgrade_input') as cleanup,
+            patch.object(tls, 'activate') as activate,
+        ):
+            menu._tls_update()
+        self.assertIn('No changes required', report.call_args.args[1][0][0])
+        cleanup.assert_not_called()
+        activate.assert_not_called()
 
     def test_real_sni_and_https(self):
         import ssl
@@ -244,19 +450,42 @@ class ImportTests(unittest.TestCase):
         context.sni_callback = lambda sock, name, ctx: names.append(name)
         with HTTPServer(('127.0.0.1', 0), Status) as server:
             server.socket = context.wrap_socket(server.socket, server_side=True)
-            dump = SERVER.replace(HOST, 'other.example.test ' + HOST).replace('8443', str(server.server_port))
-            target = tls.parse(dump, lambda names: names[1])
+            target = tls.parse(SERVER.replace('8443', str(server.server_port)))
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                tls.probe(target, self.cert)
-                with patch.object(tls.time, 'sleep'), self.assertRaisesRegex(TLSError, 'tls_probe'):
+                self.assertFalse(tls.probe(target, self.cert))
+                with self.subTest(alias='netbox'):
+                    with self.assertRaisesRegex(TLSError, 'tls_hostname_current') as caught:
+                        tls.baseline_state(replace(target, aliases=('netbox',)), self.cert)
+                    self.assertEqual(caught.exception.host, 'netbox')
+                pair, = pairs({Path('x'): self.bundle}, HOST, None, installed=self.key)
+                self.assertIsNone(pair.key)
+                originals = {target.cert: Mock(data=self.bundle)}
+                self.assertTrue(tls.unchanged(target, originals, pair))
+                with patch.dict(os.environ, SSL_CERT_FILE=str(self.root / 'absent')), patch.object(tls.time, 'sleep'):
+                    self.assertTrue(tls.probe(target, self.cert, baseline=True))
+                    with self.assertRaisesRegex(TLSError, 'tls_trust'):
+                        tls.probe(target, self.cert)
+                    with self.assertRaisesRegex(TLSError, 'tls_fingerprint'):
+                        tls.probe(target, self.rsa, baseline=True)
+                with (
+                    patch.object(tls.time, 'sleep'),
+                    self.assertRaisesRegex(TLSError, 'tls_fingerprint'),
+                ):
                     tls.probe(target, self.rsa)
+                expired, _ = self.issue('expired', days=0)
+                chain.write_bytes(expired + self.issuer.read_bytes())
+                context.load_cert_chain(chain, self.root / 'expired')
+                with patch.object(tls.time, 'sleep'):
+                    self.assertTrue(tls.probe(target, expired, baseline=True))
+                    with self.assertRaisesRegex(TLSError, 'tls_trust'):
+                        tls.probe(target, expired)
             finally:
                 server.shutdown()
                 thread.join()
-        self.assertEqual(names, [HOST] * 5)
-        self.assertEqual(requests, [('/api/status/', f'{HOST}:{target.port}')])
+        self.assertEqual(set(names), {HOST, 'netbox'})
+        self.assertEqual(requests, [('/api/status/', f'{HOST}:{target.port}')] * 4)
 
     def test_ui_preview_and_opt_out(self):
         from netbox_ops.tui import CursesMenu
@@ -268,10 +497,29 @@ class ImportTests(unittest.TestCase):
         for lang, answer in [('pt', 'KEEP'), ('en', '')]:
             menu = CursesMenu(FakeScreen(), Translator(lang))
             with (
+                patch.object(tls, 'require_platform'),
                 patch.object(
-                    tls, 'inspect', return_value=(target, {target.cert: Mock(data=self.cert)}, self.root)
+                    menu,
+                    '_run_backup_job',
+                    side_effect=lambda title, worker, **kw: worker(None),
                 ),
-                patch.object(tls, 'inbox', return_value={source: Mock(data=self.bundle + self.key)}),
+                patch.object(
+                    tls,
+                    'inspect',
+                    return_value=(
+                        target,
+                        {
+                            target.cert: Mock(data=self.cert),
+                            target.key: Mock(data=self.key),
+                        },
+                        self.root,
+                    ),
+                ),
+                patch.object(
+                    tls,
+                    'inbox',
+                    return_value={source: Mock(data=self.bundle + self.key)},
+                ),
                 patch.object(menu, '_upgrade_input', return_value=answer),
                 patch.object(menu, '_show_lines', return_value=True) as show,
                 patch.object(menu, '_confirm_token', return_value=True) as confirm,
@@ -307,13 +555,29 @@ class TargetTests(unittest.TestCase):
         self.assertEqual((target.host, target.address, target.port), (HOST, '127.0.0.1', 8443))
         for bad in (
             SERVER * 2,
-            SERVER.replace(HOST, 'a b'),
+            SERVER.replace(HOST, '*.test'),
             SERVER.replace('/etc/', '/tmp/'),
             SERVER.replace('proxy_pass', 'return'),
             SERVER.replace('site.key', '$name'),
         ):
             with self.assertRaises(TLSError):
                 tls.parse(bad)
+
+    def test_missing_inbox_created_privately(self):
+        with tempfile.TemporaryDirectory() as root:
+            inbox = Path(root) / 'certificates'
+            real = Path.lstat
+
+            def owned(path):
+                return Mock(st_mode=real(path).st_mode & ~0o022, st_uid=0)
+
+            with patch.object(tls, 'INBOX', inbox), patch.object(Path, 'lstat', owned):
+                with self.assertRaisesRegex(TLSError, 'tls_empty'):
+                    tls.inbox()
+                self.assertEqual(stat.S_IMODE(inbox.stat().st_mode), 0o700)
+                inbox.chmod(0o755)
+                with self.assertRaisesRegex(TLSError, 'tls_unsafe'):
+                    tls.inbox()
 
     def test_platform(self):
         with patch.object(tls, 'detect_platform', return_value=Mock(distro='rocky', version='9')):
@@ -349,12 +613,18 @@ class TransactionTests(unittest.TestCase):
 
             self.enterContext(patch.object(tls.os, 'fstat', side_effect=owned))
             self.enterContext(patch.object(tls.os, 'fchown'))
+        self.enterContext(patch.object(tls, 'fingerprint', return_value='digest'))
+        self.enterContext(patch.object(tls, 'served_chain_matches', return_value=True))
         self.lock = self.enterContext(patch.object(tls, 'ExclusiveLock'))
         self.enterContext(patch.object(tls, 'write_audit'))
         self.command = self.enterContext(patch.object(tls, 'command'))
-        self.probe = self.enterContext(patch.object(tls, 'probe'))
+        self.probe = self.enterContext(patch.object(tls, 'probe', return_value=False))
         target = tls.Target(HOST, '127.0.0.1', 443, self.cert, self.key)
-        self.reviewed = target, {p: tls.snapshot(p) for p in (self.cert, self.key)}, self.root
+        self.reviewed = (
+            target,
+            {p: tls.snapshot(p) for p in (self.cert, self.key)},
+            self.root,
+        )
         self.inspect = self.enterContext(patch.object(tls, 'inspect', return_value=self.reviewed))
         self.inputs = {self.source: tls.snapshot(self.source)}
         self.enterContext(patch.object(tls, 'inbox', return_value=self.inputs))
@@ -363,6 +633,36 @@ class TransactionTests(unittest.TestCase):
 
     def update(self, cleanup=True):
         return tls.activate(None, self.reviewed, self.inputs, self.pair, self.backup, cleanup)
+
+    def test_reuse_keeps_inode_and_reports_real_tasks(self):
+        self.pair.key = None
+        before = tls.snapshot(self.key)
+        events = []
+        target, originals, root = self.reviewed
+        reviewed = replace(target, aliases=('second.example.test',)), originals, root
+        self.inspect.return_value = reviewed
+        result = tls.activate(None, reviewed, self.inputs, self.pair, self.backup, False, events=events.append)
+        self.assertEqual(result, 'tls_done')
+        self.assertEqual(before, tls.snapshot(self.key))
+        self.assertEqual([call.args[0].host for call in self.probe.call_args_list], list(reviewed[0].names))
+        self.assertEqual([e.task.phase for e in events if e.state == 'done'],
+                         ['tls_plan', 'tls_backup', 'tls_reuse', 'tls_permissions',
+                          'tls_test', 'tls_reload', 'tls_verify'])
+        self.assertEqual((events[-1].done, events[-1].total), (7, 7))
+
+    def test_recovery_requires_same_pinned_baseline(self):
+        target, originals, root = self.reviewed
+        reviewed = replace(target, pinned=(HOST,)), originals, root
+        self.inspect.return_value = reviewed
+        self.probe.side_effect = [TLSError('tls_api'), True]
+        events = []
+        with self.assertRaisesRegex(TLSError, 'tls_restored') as caught:
+            tls.activate(None, reviewed, self.inputs, self.pair, self.backup, True, events=events.append)
+        self.assertEqual(caught.exception.reason, 'tls_api')
+        self.assertIn(('tls_restore', 'done'), [(e.task.phase, e.state) for e in events])
+        self.assertIn(('tls_cleanup', 'not_run'), [(e.task.phase, e.state) for e in events])
+        self.assertEqual(self.cert.read_bytes(), b'cert')
+        self.assertTrue(self.source.exists())
 
     def test_success(self):
         self.assertEqual(self.update(), 'tls_done')
@@ -377,13 +677,19 @@ class TransactionTests(unittest.TestCase):
         self.assertFalse(list(self.root.glob('.netbox*')))
 
     def test_input_revalidation(self):
-        with patch.object(tls, 'inbox', return_value={}), self.assertRaisesRegex(TLSError, 'tls_changed'):
+        with (
+            patch.object(tls, 'inbox', return_value={}),
+            self.assertRaisesRegex(TLSError, 'tls_changed'),
+        ):
             self.update()
         self.command.assert_not_called()
         self.assertFalse(self.backup.exists())
 
     def test_backup_failure(self):
-        with patch.object(tls, 'save_backup', side_effect=OSError), self.assertRaises(OSError):
+        with (
+            patch.object(tls, 'save_backup', side_effect=OSError),
+            self.assertRaisesRegex(TLSError, 'tls_backup'),
+        ):
             self.update()
         self.command.assert_not_called()
         self.assertEqual(self.cert.read_bytes(), b'cert')
@@ -427,7 +733,7 @@ class TransactionTests(unittest.TestCase):
                 self.backup = tls.backup_path(self.root)
                 self.reviewed[1].update({p: tls.snapshot(p) for p in (self.cert, self.key)})
 
-                def command(*args):
+                def command(*args, **kwargs):
                     if failure in args:
                         self.command.side_effect = None
                         raise OSError
@@ -448,4 +754,4 @@ class TransactionTests(unittest.TestCase):
                 self.assertFalse(list(self.root.glob('.netbox*')))
                 self.inspect.assert_called_with(None, expected=self.reviewed[0])
                 self.assertEqual(self.pair.validate.call_args.args[0], self.reviewed[0].host)
-                self.probe.assert_called_with(self.reviewed[0], b'cert')
+                self.probe.assert_called_with(self.reviewed[0], b'cert', baseline=True)

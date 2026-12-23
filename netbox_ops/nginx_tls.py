@@ -17,10 +17,11 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 
+from .backup_progress import BackupProgress, BackupTask
 from .config import DEFAULT_BACKUP_DIR, load_config
 from .platform import detect_platform
-from .services import ExclusiveLock, write_audit
-from .tls_inputs import LIMIT, MAX_FILES, TLSError, check, openssl
+from .services import ExclusiveLock, ServiceError, write_audit
+from .tls_inputs import PEM, LIMIT, MAX_FILES, TLSError, check, openssl
 from .upgrade_process import check_cancelled, upgrade_signals
 
 INBOX = DEFAULT_BACKUP_DIR.parent / 'certificates'
@@ -90,6 +91,12 @@ class Target:
     port: int
     cert: Path
     key: Path
+    aliases: tuple[str, ...] = ()
+    pinned: tuple[str, ...] = ()
+
+    @property
+    def names(self):
+        return (self.host, *self.aliases)
 
 
 # Only tokenize the boundaries needed for literal NetBox server directives.
@@ -163,7 +170,7 @@ def _server(dump):
     return sites[0], references, ports
 
 
-def parse(dump, choose_host=None):
+def parse(dump):
     site, references, ports = _server(dump)
     fields = {}
     for name, args, context in site:
@@ -205,16 +212,15 @@ def parse(dump, choose_host=None):
     names = fields.get('server_name', '').split(' ')
     check(names and all(len(n) <= 253 and _DNS.fullmatch(n) for n in names), 'tls_syntax')
     names = tuple(dict.fromkeys(names))
-    qualified = tuple(n for n in names if '.' in n)
-    options = qualified if len(qualified) == 1 else names
-    if len(options) == 1:
-        host = options[0]
-    else:
-        check(choose_host is not None, 'tls_names')
-        host = choose_host(options)
-        check(host is not None, 'tls_cancel')
-        check(host in options, 'tls_changed')
-    return Target(host, address, int(listener[2]), Path(paths[0]), Path(paths[1]))
+    host = next((name for name in names if '.' in name), names[0])
+    return Target(
+        host,
+        address,
+        int(listener[2]),
+        Path(paths[0]),
+        Path(paths[1]),
+        tuple(n for n in names if n != host),
+    )
 
 
 def command(*args, error='tls_service'):
@@ -226,15 +232,23 @@ def command(*args, error='tls_service'):
     return result.stdout.decode()
 
 
-def probe(target, cert):
-    expected = hashlib.sha256(openssl('x509', '-outform', 'DER', data=cert)).digest()
+def fingerprint(cert):
+    return hashlib.sha256(openssl('x509', '-outform', 'DER', data=cert)).hexdigest()
+
+
+def probe(target, cert, *, baseline=False):
+    """Pin the configured leaf before sending HTTP, even on a trusted connection."""
+    expected = fingerprint(cert)
     context = ssl.create_default_context()
-    for attempt in range(4):
+    pinned = False
+    reason = 'tls_probe'
+    for attempt in range(5):
         try:
             with socket.create_connection((target.address, target.port), timeout=3) as sock:
                 with context.wrap_socket(sock, server_hostname=target.host) as tls:
-                    if hashlib.sha256(tls.getpeercert(binary_form=True)).digest() != expected:
-                        raise ValueError
+                    if hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest() != expected:
+                        raise TLSError('tls_fingerprint')
+                    reason = 'tls_api'
                     host = f'{target.host}:{target.port}'
                     tls.sendall(
                         f'GET /api/status/ HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n'.encode()
@@ -251,20 +265,81 @@ def probe(target, cert):
                             and isinstance(payload.get('netbox-version'), str)
                             and payload['netbox-version']
                         ):
-                            return
+                            return pinned
+        except ssl.SSLCertVerificationError as exc:
+            if exc.verify_code == 62:  # X509_V_ERR_HOSTNAME_MISMATCH
+                key = 'tls_hostname_current' if baseline else 'tls_hostname_new'
+                raise TLSError(key, host=target.host) from None
+            # Only expiry or chain/trust failures of the old local service qualify.
+            if not baseline:
+                # A graceful reload can briefly serve the previous expired leaf.
+                if attempt < 3:
+                    time.sleep(1)
+                    continue
+                raise TLSError('tls_trust') from None
+            if pinned or exc.verify_code not in (2, 10, 18, 19, 20, 21, 27):
+                raise TLSError('tls_trust') from None
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            pinned = True
+            continue
+        except TLSError as exc:
+            reason = str(exc)
         except (OSError, ValueError, http.client.HTTPException):
             pass
-        if attempt < 3:
-            time.sleep(1)
-    raise TLSError('tls_probe')
+        if attempt >= 3 + int(pinned):
+            break
+        time.sleep(1)
+    raise TLSError(reason)
 
 
-def inspect(config_path, choose_host=None, *, expected=None):
+def baseline_state(target, cert):
+    return tuple(name for name in target.names if probe(replace(target, host=name), cert, baseline=True))
+
+
+def unchanged(target, originals, pair):
+    if target.pinned:
+        return False
+    local = originals[target.cert].data
+    chain = [cert.strip() for cert in pair.chain]
+    if [m[0] for m in PEM.finditer(local.replace(b'\r\n', b'\n'))] != chain or PEM.sub(b'', local).strip():
+        return False
+    return served_chain_matches(target, chain)
+
+
+def served_chain_matches(target, chain):
+    # The on-disk bundle can differ from what the running workers loaded.
+    address = f'[{target.address}]' if ':' in target.address else target.address
+    for name in target.names:
+        served = command(
+            'openssl',
+            's_client',
+            '-showcerts',
+            '-connect',
+            f'{address}:{target.port}',
+            '-servername',
+            name,
+            '-verify_hostname',
+            name,
+            '-verify_return_error',
+            error='tls_probe',
+        )
+        if [m[0] for m in PEM.finditer(served.encode())] != chain:
+            return False
+    return True
+
+
+def require_platform():
     platform = detect_platform()
     check(
         os.geteuid() == 0 and platform.distro == 'rhel' and platform.version.split('.')[0] == '9',
         'tls_platform',
     )
+
+
+def inspect(config_path, *, expected=None):
+    require_platform()
     cfg = load_config(config_path)
     check(cfg.units['nginx'] == 'nginx.service', 'tls_master')
     pid = int(command('systemctl', 'show', '-p', 'MainPID', '--value', 'nginx.service'))
@@ -280,8 +355,8 @@ def inspect(config_path, choose_host=None, *, expected=None):
     dump = command('/usr/sbin/nginx', '-T', error='tls_config_test')
     configs = [Path(p) for p in re.findall(r'^# configuration file (/.+):$', dump, re.M)]
     check(configs and configs[0] == Path('/etc/nginx/nginx.conf'), 'tls_master')
-    target = parse(dump, choose_host if expected is None else lambda _: expected.host)
-    check(expected is None or target == expected, 'tls_changed')
+    target = parse(dump)
+    check(expected is None or target == replace(expected, pinned=()), 'tls_changed')
     originals = {p: snapshot(p) for p in configs}
     check(target.key not in originals and target.cert not in originals, 'tls_credentials')
     try:
@@ -289,7 +364,8 @@ def inspect(config_path, choose_host=None, *, expected=None):
         originals[target.key] = snapshot(target.key, private=True)
     except (OSError, TLSError):
         raise TLSError('tls_credentials') from None
-    probe(target, originals[target.cert].data)
+    target = replace(target, pinned=baseline_state(target, originals[target.cert].data))
+    check(expected is None or target == expected, 'tls_changed')
     root = cfg.backup_directory
     check(root != INBOX and INBOX not in root.parents and root / 'certificates' != INBOX)
     directory(root, private=True)
@@ -354,11 +430,26 @@ def stage_file(stack, path, data, mode):
     return new
 
 
-def reload_and_verify(target, cert):
-    command('/usr/sbin/nginx', '-t')
+def reload_and_verify(target, cert, progress, *, recovery=False):
+    if not recovery:
+        progress.start('tls_test')
+    command('/usr/sbin/nginx', '-t', error='tls_config_test')
+    if not recovery:
+        progress.done('tls_test')
+        progress.start('tls_reload')
     command('systemctl', 'reload', 'nginx.service')
-    command('systemctl', 'is-active', '--quiet', 'nginx.service')
-    probe(target, cert)
+    if not recovery:
+        progress.done('tls_reload')
+        progress.start('tls_verify')
+    command('systemctl', 'is-active', '--quiet', 'nginx.service', error='tls_inactive')
+    if recovery:
+        check(baseline_state(target, cert) == target.pinned, 'tls_changed')
+        return
+    for name in target.names:
+        probe(replace(target, host=name), cert)
+    check(served_chain_matches(target, [m[0] for m in PEM.finditer(cert)]), 'tls_fingerprint')
+    check_cancelled()
+    progress.done('tls_verify')
 
 
 @contextmanager
@@ -371,9 +462,49 @@ def defer_disconnect():
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
-def activate(config_path, reviewed, inputs, pair, backup, cleanup):
+def tasks(pair, cleanup):
+    phases = [
+        'tls_plan',
+        'tls_backup',
+        'tls_reuse' if pair.key is None else 'tls_install',
+        'tls_permissions',
+        'tls_test',
+        'tls_reload',
+        'tls_verify',
+    ]
+    if cleanup and pair.consumed:
+        phases.append('tls_cleanup')
+    return tuple(BackupTask(phase) for phase in phases)
+
+
+@contextmanager
+def staging(progress, audit, warnings):
+    """Report disposal independently so it cannot replace the transaction result."""
+    stack = ExitStack()
+    try:
+        yield stack
+    except OSError:
+        # After the first replacement, activation errors go through recovery.
+        raise TLSError('tls_error') from None
+    finally:
+        try:
+            stack.close()
+        except OSError:
+            progress.start('tls_staging')
+            progress.fail_active()
+            if warnings is not None:
+                warnings.append('tls_staging')
+            try:
+                write_audit(f'{audit} tls_staging')
+            except (OSError, ServiceError):
+                pass
+
+
+def activate(config_path, reviewed, inputs, pair, backup, cleanup, *, events=None, warnings=None):
     target, originals, root = reviewed
-    with defer_disconnect(), ExclusiveLock(), upgrade_signals():
+    progress = BackupProgress(tasks(pair, cleanup), events=events)
+    with defer_disconnect(), ExclusiveLock(), upgrade_signals(), progress.operation():
+        progress.start('tls_plan')
         check(
             inspect(config_path, expected=target) == reviewed
             and inbox() == inputs
@@ -381,15 +512,34 @@ def activate(config_path, reviewed, inputs, pair, backup, cleanup):
             'tls_changed',
         )
         with tempfile.TemporaryDirectory() as stage:
-            pair.validate(target.host, Path(stage))
-        write_audit('TLS update requested')
-        save_backup(backup, originals)
+            for name in target.names:
+                pair.validate(name, Path(stage), originals[target.key].data)
+        progress.done('tls_plan')
+        progress.start('tls_backup')
+        audit = (
+            f'TLS backup={str(backup)!r} pinned_baseline={bool(target.pinned)} '
+            f'reuse={pair.key is None} cleanup={cleanup} '
+            f'old_leaf={fingerprint(originals[target.cert].data)} '
+            f'new_leaf={fingerprint(pair.chain[0])}'
+        )
+        write_audit(audit + ' requested')
+        try:
+            save_backup(backup, originals)
+        except OSError:
+            raise TLSError('tls_backup') from None
         check_cancelled()
+        progress.done('tls_backup')
+        install = 'tls_reuse' if pair.key is None else 'tls_install'
+        progress.start(install)
         chain = b''.join(pair.chain)
-        updates = {target.cert: (chain, 0o644), target.key: (pair.key, 0o600)}
-        with ExitStack() as stack:
+        updates = {target.cert: (chain, 0o644)}
+        if pair.key is not None:
+            updates[target.key] = (pair.key, 0o600)
+        with staging(progress, audit, warnings) as stack:
             staged = {p: stage_file(stack, p, *values) for p, values in updates.items()}
             check(all(snapshot(p) == f for p, f in originals.items()), 'tls_changed')
+            check(inbox() == inputs, 'tls_changed')
+            check_cancelled()
             previous_files = {}
             try:
                 for path, new in staged.items():
@@ -402,13 +552,23 @@ def activate(config_path, reviewed, inputs, pair, backup, cleanup):
                     check((info.st_dev, info.st_ino) == originals[path].identity[:2], 'tls_changed')
                     os.replace(new, path)
                     previous_files[path] = previous
+                progress.done(install)
+                progress.start('tls_permissions')
+                for path in updates:
                     command('restorecon', str(path))
                     current = snapshot(path)
                     check((current.data, current.mode) == updates[path] and current.gid == 0)
                     check_cancelled()
-                reload_and_verify(target, chain)
-                check_cancelled()
-            except BaseException:
+                if pair.key is None:
+                    check(snapshot(target.key, private=True) == originals[target.key], 'tls_changed')
+                progress.done('tls_permissions')
+                reload_and_verify(target, chain, progress)
+            except BaseException as exc:
+                progress.fail_active()
+                if not previous_files:
+                    raise
+                progress.start('tls_restore')
+                reason = str(exc) if isinstance(exc, TLSError) else 'tls_error'
                 outcome = 'tls_restored'
                 for path, previous in previous_files.items():
                     try:
@@ -422,23 +582,43 @@ def activate(config_path, reviewed, inputs, pair, backup, cleanup):
                     except BaseException:
                         outcome = 'tls_failed'
                 try:
-                    reload_and_verify(target, originals[target.cert].data)
+                    if pair.key is None:
+                        check(snapshot(target.key, private=True) == originals[target.key], 'tls_changed')
+                    reload_and_verify(target, originals[target.cert].data, progress, recovery=True)
                 except BaseException:
                     outcome = 'tls_failed'
                 try:
-                    write_audit(outcome)
+                    if outcome == 'tls_restored':
+                        progress.done('tls_restore')
+                    write_audit(f'{audit} {outcome} {reason}')
                 finally:
-                    raise TLSError(outcome) from None
+                    failure = TLSError(outcome, host=getattr(exc, 'host', None))
+                    failure.reason = reason
+                    raise failure from None
         try:
-            write_audit('TLS activation verified')
-            if cleanup:
+            reason = 'tls_locked'
+            write_audit(audit + ' activation verified')
+            if cleanup and pair.consumed:
+                reason = 'tls_remove_failed'
+                progress.start('tls_cleanup')
                 for path in pair.consumed:
                     check_cancelled()
                     remove_consumed(path, inputs[path])
-        except Exception:
+                progress.done('tls_cleanup')
+            reason = 'tls_locked'
+            write_audit(audit + ' tls_done')
+        except Exception as exc:
+            if isinstance(exc, TLSError):
+                reason = str(exc)
+            if warnings is not None:
+                warnings.append(reason)
+            try:
+                write_audit(f'{audit} cleanup incomplete {reason}')
+            except (OSError, ServiceError):
+                pass
             return 'tls_cleanup_error'
         return 'tls_done'
 
 
 def backup_path(root):
-    return root / uuid4().hex
+    return root / (time.strftime('%Y%m%d-%H%M%S-') + uuid4().hex)
