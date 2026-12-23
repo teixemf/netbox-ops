@@ -1352,12 +1352,21 @@ class CursesMenu:
         t = self.t
         title = t('tls_title')
         backup = None
+        importing = False
+
+        def choose_host(names):
+            index = self._choose(t('tls_names'), [(name, 'action') for name in names],
+                                 t('tui_selector_short_hint'))
+            return names[index] if index is not None else None
+
         try:
-            reviewed = tls.inspect(self.config_path)
+            reviewed = tls.inspect(self.config_path, choose_host)
             target, originals, root = reviewed
+            importing = True
             inputs = tls.inbox()
             choices = pairs({p: f.data for p, f in inputs.items()}, target.host,
                             lambda name: self._upgrade_input(title, t('tls_password', name=name), secret=True))
+            importing = False
             descriptions = [describe(pair.chain[0]) for pair in choices]
             index = 0
             if len(choices) > 1:
@@ -1405,7 +1414,9 @@ class CursesMenu:
         except Exception:
             result = 'tls_error'
         style = {'tls_done': 'success', 'tls_cleanup_error': 'warning', 'tls_cancel': 'muted'}
-        report = [(t(result), style.get(result, 'failure')), (str(tls.INBOX), '')]
+        report = [(t(result), style.get(result, 'failure'))]
+        if (importing and result != 'tls_cancel') or result == 'tls_cleanup_error':
+            report.append((str(tls.INBOX), ''))
         if backup:
             report.append((t('tls_backup_path', path=backup), ''))
         self._show_lines(title, report)

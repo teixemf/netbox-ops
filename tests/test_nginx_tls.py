@@ -244,7 +244,8 @@ class ImportTests(unittest.TestCase):
         context.sni_callback = lambda sock, name, ctx: names.append(name)
         with HTTPServer(('127.0.0.1', 0), Status) as server:
             server.socket = context.wrap_socket(server.socket, server_side=True)
-            target = tls.Target(HOST, *server.server_address, chain, self.root / 'ec')
+            dump = SERVER.replace(HOST, 'other.example.test ' + HOST).replace('8443', str(server.server_port))
+            target = tls.parse(dump, lambda names: names[1])
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
@@ -445,4 +446,6 @@ class TransactionTests(unittest.TestCase):
                 self.assertEqual(self.key.read_bytes(), b'key')
                 self.assertEqual(self.source.read_bytes(), b'input')
                 self.assertFalse(list(self.root.glob('.netbox*')))
+                self.inspect.assert_called_with(None, expected=self.reviewed[0])
+                self.assertEqual(self.pair.validate.call_args.args[0], self.reviewed[0].host)
                 self.probe.assert_called_with(self.reviewed[0], b'cert')
