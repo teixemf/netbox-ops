@@ -110,6 +110,10 @@ def action_enabled(action: str, state: ServiceState) -> bool:
     return False
 
 
+class _TaskReport(list):
+    """Localized result lines with their individual presentation styles."""
+
+
 class _QuitTui(BaseException):
     """Unwind only from safe navigation; let screen finally blocks clean up."""
 
@@ -498,7 +502,7 @@ class CursesMenu:
 
     def _show_lines(self, title: str, lines: Sequence[tuple[str, str]],
                     hint: str | None = None, *, allow_quit: bool = False,
-                    grouped: bool = False) -> bool:
+                    grouped: bool = False, details=None, acknowledge_space=False) -> bool:
         """Return True on Enter, False on cancellation; read-only views may quit."""
         hint = hint or self.t('tui_ack_hint')
         if allow_quit:
@@ -531,9 +535,12 @@ class CursesMenu:
                     self._put(h - 3, 3, f'{offset + 1}-{min(offset + rows_visible, len(wrapped))}/{len(wrapped)}', 'muted')
                 self.stdscr.refresh()
             key = self.stdscr.getch()
+            if details and key in (ord('d'), ord('D')):
+                self._show_lines(title, details)
+                continue
             if allow_quit:
                 self._check_quit(key)
-            if key in (27, 10, 13, curses.KEY_ENTER, 3):
+            if key in (27, 10, 13, curses.KEY_ENTER, 3) or (key == 32 and acknowledge_space):
                 if not allow_quit:
                     self._flush_input()
                 return key in (10, 13, curses.KEY_ENTER) and bool(frame)
@@ -1345,81 +1352,170 @@ class CursesMenu:
         self._upgrade_epoch += 1
 
     def _tls_update(self):
+        from contextvars import copy_context
         from . import nginx_tls as tls
-        from .tls_inputs import TLSError, describe, pairs
-        from .services import ServiceError
+        from .tls_inputs import TLSError, describe, pairs, summary
+        from .services import ServiceError, write_audit
+        from .upgrade_process import UpgradeInterrupted, upgrade_signals
 
         t = self.t
         title = t('tls_title')
-        backup = None
-        importing = False
+        prompted = set()
 
-        def choose_host(names):
-            index = self._choose(t('tls_names'), [(name, 'action') for name in names],
-                                 t('tui_selector_short_hint'))
-            return names[index] if index is not None else None
+        def cancel():
+            self._show_lines(title, [(t('tls_cancel'), 'muted')], acknowledge_space=True)
 
-        try:
-            reviewed = tls.inspect(self.config_path, choose_host)
-            target, originals, root = reviewed
-            importing = True
-            inputs = tls.inbox()
-            choices = pairs({p: f.data for p, f in inputs.items()}, target.host,
-                            lambda name: self._upgrade_input(title, t('tls_password', name=name), secret=True))
+        def unlock(name):
+            prompt = t('tls_password', name=name)
+            if name in prompted:
+                prompt = t('tls_password_error') + ' ' + prompt
+            prompted.add(name)
+            return self._upgrade_input(title, prompt, secret=True)
+
+        while True:
             importing = False
-            descriptions = [describe(pair.chain[0]) for pair in choices]
-            index = 0
-            if len(choices) > 1:
-                index = self._choose(title, [(f'{i+1}  {d.split("Fingerprint=")[-1]}', 'action')
-                                             for i, d in enumerate(descriptions)],
-                                     t('tui_selector_short_hint'),
-                                     details=[[(s, '') for s in d.splitlines()] for d in descriptions],
-                                     detail_heading=t('tls_new'))
-                if index is None:
-                    return
-            pair = choices[index]
-            cleanup = True
-            if pair.consumed:
-                answer = self._upgrade_input(title, t('tls_delete'))
-                if answer is None:
-                    return
-                if answer not in ('', 'KEEP'):
-                    raise TLSError('tls_cancel')
-                cleanup = not answer
-            backup = tls.backup_path(root)
-            lines = [
-                (f'{target.host}:{target.port} ({target.address})', ''),
-                (str(target.cert), ''), (str(target.key), ''),
-                (t('tls_current'), 'section'),
-                *[(s, '') for s in describe(originals[target.cert].data).splitlines()],
-                (t('tls_new'), 'section'),
-                *[(s, '') for s in descriptions[index].splitlines()],
-                (t('tls_verified', count=len(pair.chain)), 'success'),
-                (t('tls_key'), 'warning'), (t('tls_backup_path', path=backup), ''),
-                (t('tls_cleanup'), 'section'),
-                *[(str(p), 'warning') for p in pair.consumed if cleanup],
-            ]
-            if not cleanup or not pair.consumed:
-                lines.append((t('tls_keep'), ''))
-            if not self._show_lines(title, lines, t('upgrade_review_hint'), allow_quit=True):
+            try:
+                tls.require_platform()
+                importing = True
+                inputs = tls.inbox()
+                importing = False
+                reviewed = tls.inspect(self.config_path)
+                target, originals, root = reviewed
+                importing = True
+                prompted.clear()
+                choices = pairs({p: f.data for p, f in inputs.items()}, target.host, unlock,
+                                installed=originals[target.key].data, aliases=target.aliases)
+                break
+            except TLSError as exc:
+                reason = str(exc)
+            except Exception:
+                reason = 'tls_error'
+            if reason == 'tls_cancel':
+                return cancel()
+            report = [(t(reason), 'muted' if reason == 'tls_empty' else 'failure')]
+            if importing:
+                report.append((str(tls.INBOX), ''))
+            if not self._show_lines(title, report, t('tls_retry'), allow_quit=True):
                 return
-            if not self._confirm_token(title, t('tls_confirm'), 'TLS',
-                                       summary=[(t('tls_confirm'), 'warning'), *lines]):
+
+        index = 0
+        if len(choices) > 1:
+            try:
+                descriptions = [describe(pair.chain[0]) for pair in choices]
+            except Exception:
+                self._show_lines(title, [(t('tls_error'), 'failure')])
                 return
-            result = tls.activate(self.config_path, reviewed, inputs, pair, backup, cleanup)
-        except TLSError as exc:
-            result = str(exc)
-        except ServiceError:
-            result = 'tls_locked'
+            index = self._choose(title, [(f'{i+1}  {d.split("Fingerprint=")[-1]}', 'action')
+                                         for i, d in enumerate(descriptions)],
+                                 t('tui_selector_short_hint'),
+                                 details=[[(s, '') for s in d.splitlines()] for d in descriptions],
+                                 detail_heading=t('tls_new'))
+            if index is None:
+                return cancel()
+        pair = choices[index]
+        old = originals[target.cert].data
+        try:
+            if tls.unchanged(target, originals, pair):
+                write_audit('TLS tls_unchanged ' + tls.fingerprint(pair.chain[0]))
+                self._show_lines(title, [(t('tls_unchanged'), 'success')], acknowledge_space=True)
+                return
+            current, new = summary(old), summary(pair.chain[0])
+            details = [(str(target.cert), ''), (str(target.key), ''), (t('tls_current'), 'section')]
+            details.extend((s, '') for s in describe(old).splitlines())
+            for cert in pair.chain:
+                details.append((t('tls_new'), 'section'))
+                details.extend((s, '') for s in describe(cert).splitlines())
         except Exception:
-            result = 'tls_error'
-        style = {'tls_done': 'success', 'tls_cleanup_error': 'warning', 'tls_cancel': 'muted'}
-        report = [(t(result), style.get(result, 'failure'))]
-        if (importing and result != 'tls_cancel') or result == 'tls_cleanup_error':
-            report.append((str(tls.INBOX), ''))
-        if backup:
-            report.append((t('tls_backup_path', path=backup), ''))
-        self._show_lines(title, report)
+            self._show_lines(title, [(t('tls_error'), 'failure')])
+            return
+        cleanup = bool(pair.consumed)
+        if cleanup:
+            answer = self._upgrade_input(title, t('tls_delete'))
+            if answer not in ('', 'KEEP'):
+                return cancel()
+            cleanup = not answer
+        backup = tls.backup_path(root)
+        baseline = t('tls_pinned' if target.pinned else 'tls_trusted')
+        lines = [(f'{target.address} / {target.port}  ' + ', '.join(target.names), ''),
+                 (t('tls_found', count=len(pair.chain)-1, archives=pair.archives,
+                    ignored=len(pair.ignored)), '')]
+        columns = []
+        for heading, (fields, days, algorithm), status in (
+                ('tls_current', current, baseline), ('tls_new', new, t('tls_verified', count=len(pair.chain)))):
+            labels = ('tls_subject', 'tls_issuer_label', 'tls_start', 'tls_expiry')
+            columns.append([t(heading), *(t(k, value=v) for k, v in zip(labels, fields)),
+                            t('tls_days', days=days), algorithm, status])
+        width = (self.stdscr.getmaxyx()[1] - 12) // 2
+        if width >= 40:
+            from itertools import zip_longest
+            for i, (left, right) in enumerate(zip(*columns)):
+                for a, b in zip_longest(self._backup_wrap(left, width), self._backup_wrap(right, width),
+                                        fillvalue=''):
+                    lines.append((f'{a:<{width}} | {b}', 'section' if not i else ''))
+        else:
+            for column in columns:
+                lines.extend((s, 'section' if not i else '') for i, s in enumerate(column))
+        if target.pinned:
+            lines.append((', '.join(target.pinned), 'warning'))
+        lines.extend([(t('tls_reuse' if pair.key is None else 'tls_key'), 'warning'),
+                      (t('tls_backup_path', path=backup), ''), (t('tls_cleanup'), 'section')])
+        if cleanup:
+            lines.extend((str(p), 'warning') for p in pair.consumed)
+        else:
+            lines.append((t('tls_keep'), ''))
+        details.extend([(t('tls_modes'), ''), (t('tls_backup_path', path=backup), '')])
+        if not self._show_lines(title, lines, t('tls_review'), allow_quit=True, details=details):
+            return cancel()
+        if not self._confirm_token(title, t('tls_confirm'), 'TLS',
+                                   summary=[(t('tls_confirm'), 'warning'), *lines]):
+            return cancel()
+
+        def worker(events):
+            warnings = []
+            try:
+                result = tls.activate(self.config_path, reviewed, inputs, pair, backup, cleanup,
+                                      events=events, warnings=warnings)
+            except TLSError as exc:
+                result = str(exc)
+                if result in ('tls_failed', 'tls_restored'):
+                    return [(t(result), 'failure'), (t(exc.reason), 'failure'),
+                            (t('tls_backup_path', path=backup), ''),
+                            (baseline if result == 'tls_restored' else t('tls_manual'), 'warning')]
+            except ServiceError:
+                result = 'tls_locked'
+            except UpgradeInterrupted:
+                result = 'tls_cancel'
+            except Exception:
+                result = 'tls_error'
+            if result not in ('tls_done', 'tls_cleanup_error'):
+                try:
+                    write_audit(f'TLS {result} before activation')
+                except (ServiceError, OSError):
+                    pass
+                return [(t(result), 'muted' if result == 'tls_cancel' else 'failure'),
+                        (t('tls_before'), '')]
+            warning = result == 'tls_cleanup_error'
+            report = [(t(result), 'warning' if warning else 'success'),
+                      (t('tls_subject', value=new[0][0]), ''), (t('tls_expiry', value=new[0][3]), ''), (t('tls_active'), 'success'),
+                      (t('tls_backup_path', path=backup), '')]
+            if warning:
+                if warnings:
+                    report.append((t(warnings[0]), 'warning'))
+                report.append((str(tls.INBOX), ''))
+                try:
+                    from itertools import islice
+                    report.extend((p.name, '') for p in islice(tls.INBOX.iterdir(), tls.MAX_FILES + 1))
+                except OSError:
+                    report.append((t('tls_error'), 'warning'))
+            else:
+                report.append((t('tls_removed' if cleanup else 'tls_keep'), ''))
+            return report
+
+        # Install signal handlers on the main thread and share cancellation with the worker.
+        with tls.defer_disconnect(), upgrade_signals():
+            context = copy_context()
+            self._run_backup_job(title, lambda events: _TaskReport(context.run(worker, events)),
+                                 tasks=tls.tasks(pair, cleanup), details=details)
 
     def _upgrade_menu(self) -> None:
         """Open the unified version-target management screen."""
@@ -2016,7 +2112,7 @@ class CursesMenu:
                 typed += chr(key)
                 invalid = False
 
-    def _run_backup_job(self, title: str, worker, *, tasks: Sequence[BackupTask] = ()) -> bool:
+    def _run_backup_job(self, title: str, worker, *, tasks: Sequence[BackupTask] = (), details=None) -> bool:
         """Report explicit task events; only the worker's result establishes success."""
         events: queue.SimpleQueue[BackupTaskEvent] = queue.SimpleQueue()
         progress = ('prepare', 0, sum(task.applicable for task in tasks), '')
@@ -2057,7 +2153,7 @@ class CursesMenu:
                 result = future.result()
                 progress = ('complete', progress[1], progress[2], '')
         except Exception as exc:
-            error = str(exc) or type(exc).__name__
+            error = self.t('tls_error') if details else str(exc) or type(exc).__name__
             drain()
         finally:
             self.stdscr.timeout(-1)
@@ -2070,7 +2166,11 @@ class CursesMenu:
             if key in (10, 13, curses.KEY_ENTER, 27, 32):
                 self._flush_input()
                 break
+            if details and key in (ord('d'), ord('D')):
+                self._show_lines(title, details)
             self._scroll_backup_progress(key, finished=True)
+        if isinstance(result, _TaskReport):
+            return result[0][1] in ('success', 'warning')
         return not bool(error)
 
     def _record_backup_step(self, event: BackupTaskEvent) -> None:
@@ -2123,6 +2223,8 @@ class CursesMenu:
                               *, finished: bool = False, error: str = '',
                               result=None) -> None:
         hint = self.t('nbo_backup_result_scroll_hint' if finished else 'nbo_backup_running_scroll_hint')
+        if finished and isinstance(result, _TaskReport):
+            hint = self.t('tls_result_hint')
         frame = self._frame(title, hint)
         if not frame:
             return
@@ -2136,6 +2238,8 @@ class CursesMenu:
         self._paint(3, 2, w - 4, 3)
         self._put(3, 3, self.t('nbo_progress_heading'), 'section')
         current = self.t('nbo_stage_' + phase)
+        if finished and isinstance(result, _TaskReport):
+            current = result[0][0]
         if detail and not finished:
             current += ' — ' + safe_text(detail)
         self._put(4, 3, current[:width], 'failure' if error else '' if finished else 'title')
@@ -2160,7 +2264,7 @@ class CursesMenu:
             label = labels[displayed]
             style = {'done': 'success', 'failed': 'failure', 'running': 'title'}.get(state, 'muted')
             name_text = self.t('nbo_stage_' + name) + (' — ' + info if info else '')
-            if not active_found and state == ('failed' if error else 'running'):
+            if not active_found and state == ('failed' if error or finished else 'running'):
                 active_line = len(task_lines)
                 active_found = True
             for index, line in enumerate(self._backup_wrap(name_text, width - status_width - 4)):
@@ -2170,7 +2274,10 @@ class CursesMenu:
         result_lines = []
         def add_result(text, style):
             result_lines.extend((line, style) for line in self._backup_wrap(text, width))
-        if finished:
+        if finished and isinstance(result, _TaskReport):
+            for line, style in result:
+                add_result(line, style)
+        elif finished:
             add_result(self.t('nbo_job_failed' if error else 'nbo_job_success'),
                        'failure' if error else 'success')
             if error:

@@ -7,6 +7,9 @@ import stat
 import subprocess
 import tarfile
 import zipfile
+import zlib
+import ssl
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -48,6 +51,7 @@ def members(data):
     with archive:
         for item in archive.infolist() if zipped else archive:
             if zipped:
+                check(not item.flag_bits & 1, 'tls_zip_password')
                 name = item.orig_filename
                 directory = item.is_dir()
                 kind = stat.S_IFMT(item.external_attr >> 16)
@@ -82,6 +86,22 @@ def members(data):
 def openssl(*args, data=b''):
     result = subprocess.run(['openssl', *args], input=data, capture_output=True, timeout=10)
     if result.returncode:
+        error = result.stderr.lower()
+        for pattern, reason in (
+            (b'bad decrypt', 'tls_password_error'),
+            (b'mac verify error', 'tls_password_error'),
+            (b'digital envelope routines::unsupported', 'tls_crypto'),
+            (b'unsupported algorithm', 'tls_crypto'),
+            (b'too weak', 'tls_crypto'),
+            (b'too small', 'tls_crypto'),
+            (b'hostname mismatch', 'tls_hostname'),
+            (b'has expired', 'tls_dates'),
+            (b'not yet valid', 'tls_dates'),
+            (b'self-signed', 'tls_trust'),
+            (b'unable to get local issuer', 'tls_issuer'),
+        ):
+            if pattern in error:
+                raise TLSError(reason)
         raise TLSError('tls_invalid')
     return result.stdout
 
@@ -92,6 +112,7 @@ def describe(cert):
             'x509',
             '-noout',
             '-subject',
+            '-issuer',
             '-dates',
             '-ext',
             'subjectAltName',
@@ -104,21 +125,52 @@ def describe(cert):
     )
 
 
+def summary(cert):
+    lines = [line.partition('=')[2].strip() for line in describe(cert).splitlines()[:4]]
+    expiry = ssl.cert_time_to_seconds(lines[3])
+    key = openssl('x509', '-noout', '-text', data=cert)
+    algorithm = re.search(rb'Public Key Algorithm: (\S+)', key)[1].decode()
+    return lines, int((expiry - time.time()) // 86400), algorithm
+
+
 @dataclass(frozen=True)
 class Pair:
     chain: tuple[bytes, ...]
-    key: bytes = field(repr=False)
+    key: bytes | None = field(repr=False)
     consumed: tuple[Path, ...]
+    ignored: tuple[Path, ...] = ()
+    archives: int = 0
 
-    def validate(self, host, stage):
+    def validate(self, host, stage, installed=None):
+        key = self.key if self.key is not None else installed
+        check(
+            key
+            and openssl('pkey', '-passin', 'pass:', '-pubout', data=key)
+            == openssl('x509', '-pubkey', '-noout', data=self.chain[0]),
+            'tls_mismatch',
+        )
         leaf, *issuers = self.chain
-        args = ['verify', '-purpose', 'sslserver', '-verify_hostname', host, '-show_chain']
+        args = [
+            'verify',
+            '-auth_level',
+            '2',
+            '-purpose',
+            'sslserver',
+            '-verify_hostname',
+            host,
+            '-show_chain',
+        ]
         if issuers:
             bundle = stage / 'issuers'
             bundle.touch(mode=0o600)
             bundle.write_bytes(b''.join(issuers))
             args.extend(['-untrusted', str(bundle)])
-        output = openssl(*args, data=leaf)
+        try:
+            output = openssl(*args, data=leaf)
+        except TLSError as exc:
+            if str(exc) == 'tls_issuer' and issuers:
+                raise TLSError('tls_trust') from None
+            raise
         check(output.count(b'(untrusted)') == len(self.chain), 'tls_invalid')
 
 
@@ -137,28 +189,57 @@ def decode(raw, source, stage, prompt):
     # OpenSSL pkey can silently take just the key from a PFX.
     commands = [('pkcs12', '-nodes'), ('pkey',)] if raw.startswith(b'0') else [('pkey',)]
     password = ''
-    for attempt in range(2):
-        if attempt:
-            password = prompt(source.name)
-            if password is None:
-                raise TLSError('tls_cancel')
+    while True:
         for cmd in commands:
             try:
-                output = openssl(*cmd, '-passin', 'stdin', '-in', str(path), data=password.encode() + b'\n')
-            except TLSError:
+                output = openssl(
+                    *cmd,
+                    '-passin',
+                    'stdin',
+                    '-in',
+                    str(path),
+                    data=password.encode() + b'\n',
+                )
+            except TLSError as exc:
+                if str(exc) == 'tls_password_error':
+                    break
+                if cmd == commands[-1] or str(exc) == 'tls_crypto':
+                    raise
                 continue
             return [m[0] for m in PEM.finditer(output)]
-    raise TLSError('tls_password_error')
+        password = prompt(source.name)
+        if password is None:
+            raise TLSError('tls_cancel')
 
 
-def pairs(inputs, host, prompt):
+def pairs(inputs, host, prompt, *, installed=None, aliases=()):
     certs, keys, contents = {}, {}, {}
+    archives = 0
+    ignored = []
     with TemporaryDirectory() as directory:
         stage = Path(directory)
         count = total = objects = 0
         for source, data in inputs.items():
             items = contents[source] = set()
-            for part in members(data):
+
+            def unlock(name):
+                items.add(None)  # Always retain password-protected originals.
+                return prompt(name)
+
+            archive = data.startswith((b'PK', b'\x1f\x8b'))
+            archives += archive
+            try:
+                parts = members(data)
+            except (
+                OSError,
+                EOFError,
+                ValueError,
+                tarfile.TarError,
+                zipfile.BadZipFile,
+                zlib.error,
+            ):
+                raise TLSError('tls_archive') from None
+            for part in parts:
                 count += 1
                 total += len(part)
                 check(count <= MAX_FILES and total <= LIMIT)
@@ -181,7 +262,7 @@ def pairs(inputs, host, prompt):
                 elif not blocks or PEM.sub(b'', part).strip():
                     items.add(None)  # unrelated content: retain entire source
                 for block in blocks:
-                    values = decode(block, source, stage, prompt)
+                    values = decode(block, source, stage, unlock)
                     if not values:
                         items.add(None)
                     objects += max(len(values), 1)
@@ -205,10 +286,20 @@ def pairs(inputs, host, prompt):
                                 continue
                             keys[pub] = value
                             items.add(value)
+            if (not archive and not items.difference({None})
+                    and source.name.lower().endswith(('.zip', '.tgz', '.gz'))):
+                raise TLSError('tls_archive')
+            if not items or None in items:
+                ignored.append(source)
         valid = []
+        reason = 'tls_mismatch' if keys else 'tls_need_key'
+        installed_pub = None
         for leaf in certs:
-            key = keys.get(openssl('x509', '-pubkey', '-noout', data=leaf))
-            if key is None:
+            pub = openssl('x509', '-pubkey', '-noout', data=leaf)
+            key = keys.get(pub)
+            if key is None and installed and installed_pub is None:
+                installed_pub = openssl('pkey', '-passin', 'pass:', '-pubout', data=installed)
+            if key is None and pub != installed_pub:
                 continue
             chain = [leaf]
             while True:
@@ -219,13 +310,18 @@ def pairs(inputs, host, prompt):
                     break
                 check(parents[0] not in chain, 'tls_chain')
                 chain.append(parents[0])
-            used = {*chain, key}
+            used = set(chain)
+            if key is not None:
+                used.add(key)
             consumed = tuple(p for p, values in contents.items() if values and values <= used)
-            pair = Pair(tuple(chain), key, consumed)
+            pair = Pair(tuple(chain), key, consumed, tuple(ignored), archives)
             try:
-                pair.validate(host, stage)
-            except TLSError:
+                for name in (host, *aliases):
+                    pair.validate(name, stage, installed)
+            except TLSError as exc:
+                reason = str(exc)
                 continue
             valid.append(pair)
-        check(valid, 'tls_invalid')
+        check(certs, 'tls_no_leaf')
+        check(valid, reason)
         return valid

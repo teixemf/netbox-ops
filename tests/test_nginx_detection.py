@@ -94,12 +94,7 @@ class DetectionTests(unittest.TestCase):
             tls.parse("log_format fake '" + BASE.strip() + "';")
 
     def test_only_configured_names(self):
-        choose = Mock(return_value=OTHER)
-        self.assertEqual(tls.parse(MULTI, choose).host, OTHER)
-        choose.assert_called_once_with((HOST, OTHER))
-        for selection in (None, 'not-configured.example.test'):
-            with self.assertRaises(TLSError):
-                tls.parse(MULTI, lambda _: selection)
+        self.assertEqual(tls.parse(MULTI).names, (HOST, OTHER))
 
     def test_refuse_misleading_and_unsafe_layouts(self):
         for dump in (
@@ -174,52 +169,41 @@ class DetectionMenuTests(unittest.TestCase):
         menu = CursesMenu(FakeScreen(), Translator(lang))
         with (
             patch.object(menu, '_choose', return_value=selection) as choose,
-            patch.object(menu, '_show_lines') as show,
+            patch.object(menu, '_show_lines', return_value=False) as show,
         ):
             menu._tls_update()
         self.activate.assert_not_called()
         self.assertFalse(any('reload' in c.args[0] for c in self.run_cmd.call_args_list))
         return choose, '\n'.join(line for line, _ in show.call_args.args[1])
 
-    def test_preferred_name_reaches_inbox(self):
-        choose, report = self.menu('en')
-        choose.assert_not_called()
-        self.assertIn(str(tls.INBOX), report)
-        self.probe.assert_called_once()
-        self.assertEqual(self.probe.call_args.args[0].host, HOST)
-        self.inbox.assert_called_once()
-
-    def test_select_and_cancel_before_io(self):
-        self.dump = MULTI
-        choose, _ = self.menu('pt')
-        choose.assert_called_once()
-        self.assertEqual([label for label, _ in choose.call_args.args[1]], [HOST, OTHER])
-        for method in (self.snapshot, self.directory, self.probe, self.inbox):
+    def test_empty_inbox_before_service_access(self):
+        for lang in ('en', 'pt'):
+            choose, report = self.menu(lang)
+            choose.assert_not_called()
+            self.assertIn(str(tls.INBOX), report)
+            self.assertIn('PFX', report)
+        for method in (self.snapshot, self.directory, self.probe, self.run_cmd):
             method.assert_not_called()
-        self.menu('en', 1)
-        self.assertEqual(self.probe.call_args.args[0].host, OTHER)
 
-    def test_selected_identity_for_import_and_recheck(self):
+    def test_every_identity_for_import_and_recheck(self):
         self.dump = MULTI
         self.inbox.side_effect = None
         self.inbox.return_value = {}
+        self.probe.return_value = False
         with patch('netbox_ops.tls_inputs.pairs', side_effect=TLSError('tls_invalid')) as pairs:
-            self.menu('en', 1)
-        self.assertEqual(pairs.call_args.args[1], OTHER)
-        target = self.probe.call_args.args[0]
-        self.assertEqual(target.host, OTHER)
-        self.dump = MULTI.replace(HOST + ' ' + OTHER, OTHER + ' ' + HOST)
-        reviewed = tls.inspect(None, expected=target)
-        self.assertEqual(reviewed[0], target)
-        self.dump = MULTI.replace(OTHER, 'different.example.test')
-        with self.assertRaisesRegex(TLSError, 'tls_changed'):
-            tls.inspect(None, expected=target)
-        self.dump = RHEL
-        with self.assertRaisesRegex(TLSError, 'tls_changed'):
-            tls.inspect(None, expected=target)
-        self.assertEqual(self.probe.call_count, 2)
+            self.menu('en')
+        self.assertEqual(pairs.call_args.args[1], HOST)
+        self.assertEqual(pairs.call_args.kwargs['aliases'], (OTHER,))
+        self.assertEqual([c.args[0].host for c in self.probe.call_args_list], [HOST, OTHER])
+        target = self.probe.call_args_list[0].args[0]
+        self.assertEqual(tls.inspect(None, expected=target)[0], target)
+        for self.dump in (MULTI.replace(OTHER, 'different.example.test'), RHEL):
+            with self.assertRaisesRegex(TLSError, 'tls_changed'):
+                tls.inspect(None, expected=target)
+        self.assertEqual(self.probe.call_count, 4)
 
     def test_unsafe_key_stops_before_probe(self):
+        self.inbox.side_effect = None
         self.snapshot.side_effect = [Mock(), Mock(), Mock(), OSError('private detail')]
         _, report = self.menu('en')
         self.assertEqual(report, Translator('en')('tls_credentials'))
@@ -227,6 +211,7 @@ class DetectionMenuTests(unittest.TestCase):
         self.probe.assert_not_called()
 
     def test_specific_refusals(self):
+        self.inbox.side_effect = None
         for lang in ('en', 'pt'):
             for self.pid, self.failed, self.dump, key in (
                 (b'0', False, RHEL, 'tls_inactive'),
@@ -242,4 +227,4 @@ class DetectionMenuTests(unittest.TestCase):
                     self.assertEqual(report, expected)
                     self.assertNotIn('private detail', report)
         self.directory.assert_not_called()
-        self.inbox.assert_not_called()
+        self.assertEqual(self.inbox.call_count, 8)
