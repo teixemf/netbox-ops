@@ -21,6 +21,41 @@ def identity(info):
     return [info.st_dev, info.st_ino, info.st_ctime_ns]
 
 
+def secure_entry(parent, name, uid, *, directory=False):
+    # O_PATH pins even an unreadable upload without opening a device or FIFO.
+    fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        require(info.st_uid == uid)
+        if directory:
+            require(stat.S_ISDIR(info.st_mode))
+            mode = 0o700
+        else:
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+            mode = 0o600
+        if stat.S_IMODE(info.st_mode) != mode:
+            # Linux O_PATH descriptors cannot be passed directly to fchmod.
+            os.chmod(f'/proc/self/fd/{fd}', mode)
+            require(stat.S_IMODE(os.fstat(fd).st_mode) == mode)
+        require(os.path.samestat(info, os.stat(name, dir_fd=parent, follow_symlinks=False)))
+    finally:
+        os.close(fd)
+
+
+def secure_files(fd, uid):
+    entries = os.listdir(fd)
+    require(len(entries) <= MAX_FILES)
+    unsafe = False
+    for entry in entries:
+        try:
+            secure_entry(fd, entry, uid)
+        except ValueError:
+            # Protect the other uploads even when a link blocks the import.
+            unsafe = True
+    require(not unsafe)
+    return entries
+
+
 def read_file(fd, name):
     with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                            dir_fd=fd), 'rb') as stream:
@@ -51,15 +86,17 @@ def run(home, action, request):
                 created = True
             except FileExistsError:
                 pass
+            secure_entry(home_fd, name, os.getuid(), directory=True)
         fd = os.open(name, FLAGS, dir_fd=home_fd)
         try:
             info = os.fstat(fd)
             require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700)
             directory_id = identity(info)[:2]
-            if action == 'read':
+            if action in ('read', 'verify'):
                 files = {}
                 total = 0
-                for entry in os.listdir(fd):
+                entries = secure_files(fd, os.getuid()) if action == 'read' else os.listdir(fd)
+                for entry in entries:
                     require(len(files) < MAX_FILES and re.fullmatch(r'[\w.+-]+', entry, re.ASCII))
                     files[entry] = read_file(fd, entry)
                     total += len(files[entry]['data'])
@@ -100,5 +137,7 @@ def run(home, action, request):
 if __name__ == '__main__':
     try:
         print(json.dumps(run(sys.argv[1], sys.argv[2], json.load(sys.stdin))))
+    except PermissionError:
+        sys.exit(3)
     except (OSError, ValueError, KeyError):
         sys.exit(1)
