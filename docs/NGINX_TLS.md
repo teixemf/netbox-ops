@@ -45,12 +45,14 @@ Open the action once to create the private inbox on a supported installation.
 The tool decodes the inbox before checking Nginx. If the inbox is empty,
 unrecognised or damaged, press Enter to retry or Esc to return. Copy from
 a protected source, using a fresh filename for each input. For example,
-to import one bundle, run the following commands as an administrator.
+to import one bundle after opening the action with sudo, use your normal account.
 
 ~~~sh
-sudo install -o root -g root -m 0600 /secure/renewal.p12 /var/lib/netbox-ops/certificates/renewal.p12
+install -m 0600 /secure/renewal.p12 "$HOME/netbox-ops-certificates/renewal.p12"
 sudo netbox-ops
 ~~~
+
+The sudo invoking account owns the 0700 inbox in its home. Direct root sessions retain the root inbox. A directory created in the current session is removed only after authorized successful cleanup if empty. Existing directories are preserved.
 
 Use the same procedure for individual leaf, intermediate and key files.
 Use simple ASCII names containing letters, digits, dot, plus, underscore or

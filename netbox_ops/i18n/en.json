@@ -62,7 +62,7 @@
   "tls_cleanup": "Delete only after successful activation",
   "tls_keep": "Keep all inputs",
   "tls_confirm": "Type TLS to install and reload Nginx with the cleanup shown.",
-  "tls_unsafe": "Check file types, archive limits, paths and root ownership. Use 0700 directories and 0600 inputs.",
+  "tls_unsafe": "Check file types, archive limits, paths and inbox ownership. Use 0700 directories and 0600 inputs.",
   "tls_empty": "No certificate files found",
   "tls_empty_hint": "Enter Retry | Q Back | Esc Back",
   "tls_ready_files": "Press Enter when your files are ready.",

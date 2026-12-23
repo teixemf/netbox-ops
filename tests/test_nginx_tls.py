@@ -323,7 +323,7 @@ class ImportTests(unittest.TestCase):
             inspect.assert_not_called()
             rows = show.call_args.args[1]
             self.assertEqual(rows[0], (menu.t('tls_empty'), 'warning'))
-            self.assertEqual(rows[3], (str(tls.INBOX) + '/', 'title_bold'))
+            self.assertEqual(rows[3], (str(tls.inbox_path()) + '/', 'title_bold'))
             self.assertEqual(rows[5][0], menu.t('tls_formats'))
             self.assertEqual(rows[-1][0], menu.t('tls_ready_files'))
             self.assertTrue(show.call_args.kwargs['back_on_quit'])

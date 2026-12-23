@@ -1399,7 +1399,7 @@ class CursesMenu:
                 return cancel()
             if reason == 'tls_empty':
                 report = [(t('tls_empty'), 'warning'), ('', ''),
-                          (t('tls_copy'), ''), (str(tls.INBOX) + '/', 'title_bold'),
+                          (t('tls_copy'), ''), (str(tls.inbox_path()) + '/', 'title_bold'),
                           ('─' * 36, 'muted'), (t('tls_formats'), 'muted')]
                 report.extend((t(key), '') for key in ('tls_certs', 'tls_keys', 'tls_bundles'))
                 report.append((t('tls_archives', zip=', ZIP' if ZipFile else ''), ''))
@@ -1412,7 +1412,10 @@ class CursesMenu:
                 report.extend((t(key), '') for key in ('tls_certs', 'tls_keys', 'tls_bundles'))
                 report.append((t('tls_archives', zip=', ZIP' if ZipFile else ''), ''))
             if importing:
-                report.append((str(tls.INBOX), ''))
+                try:
+                    report.append((str(tls.inbox_path()), ''))
+                except TLSError:
+                    pass
             if not self._show_lines(title, report, t('tls_retry'), allow_quit=True):
                 return
 
@@ -1525,10 +1528,11 @@ class CursesMenu:
                       (t('tls_subject', value=new[0][0]), ''), (t('tls_expiry', value=new[0][3]), ''),
                       (t('tls_active'), 'success'), (t('tls_backup_path', path=backup), '')]
             if warning:
-                report.append((str(tls.INBOX), ''))
+                report.append((str(tls.inbox_path()), ''))
                 try:
                     from itertools import islice
-                    report.extend((p.name, '') for p in islice(tls.INBOX.iterdir(), tls.MAX_FILES + 1))
+                    if not tls.upload_account():
+                        report.extend((p.name, '') for p in islice(tls.inbox_path().iterdir(), tls.MAX_FILES + 1))
                 except OSError:
                     report.append((t('tls_error'), 'warning'))
             else:
