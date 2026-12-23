@@ -48,9 +48,11 @@ a protected source, using a fresh filename for each input. For example,
 to import one bundle after opening the action with sudo, use your normal account.
 
 ~~~sh
-install -m 0600 /secure/renewal.p12 "$HOME/netbox-ops-certificates/renewal.p12"
+cp /secure/renewal.p12 "$HOME/netbox-ops-certificates/renewal.p12"
 sudo netbox-ops
 ~~~
+
+On opening the action and on retry, netbox-ops automatically sets the inbox to 0700 and its regular files to 0600 before reading their contents. Copy files with their default permissions. Use only files owned by the inbox account, without symbolic or hard links. Permission changes persist even if you cancel.
 
 The sudo invoking account owns the 0700 inbox in its home. Direct root sessions retain the root inbox. A directory created in the current session is removed only after authorized successful cleanup if empty. Existing directories are preserved.
 

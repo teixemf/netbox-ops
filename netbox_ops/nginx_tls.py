@@ -25,6 +25,7 @@ from .config import DEFAULT_BACKUP_DIR, load_config
 from .platform import detect_platform
 from .services import ExclusiveLock, ServiceError, write_audit
 from .tls_inputs import PEM, LIMIT, MAX_FILES, TLSError, check, openssl
+from .tls_upload import FLAGS, secure_entry, secure_files
 from .upgrade_process import check_cancelled, upgrade_signals
 
 INBOX = DEFAULT_BACKUP_DIR.parent / 'certificates'
@@ -103,15 +104,16 @@ def upload_command(account, action, request):
         user=account.pw_uid, group=account.pw_gid, extra_groups=[], cwd='/',
         env={'PATH': '/usr/bin:/bin'}, umask=0o077,
     )
+    check(result.returncode != 3, 'tls_permissions')
     check(result.returncode == 0 and len(result.stdout) <= 8 * LIMIT)
     return json.loads(result.stdout)
 
 
-def inbox():
+def inbox(*, prepare=True):
     account = upload_account()
     if account:
         path = inbox_path()
-        result = upload_command(account, 'read', {})
+        result = upload_command(account, 'read' if prepare else 'verify', {})
         if result['created'] is not None:
             _created_inboxes[path] = result['created']
         files = {}
@@ -125,10 +127,26 @@ def inbox():
                                           item['gid'], item['mtime'], {})
         check(files, 'tls_empty')
         return files
-    directory(INBOX, private=True)
+    try:
+        directory(INBOX.parent)
+        if prepare:
+            INBOX.mkdir(mode=0o700, exist_ok=True)
+            secure_entry(None, INBOX, 0, directory=True)
+        directory(INBOX)
+        check(stat.S_IMODE(INBOX.lstat().st_mode) == 0o700)
+        fd = os.open(INBOX, FLAGS)
+        try:
+            entries = secure_files(fd, 0) if prepare else os.listdir(fd)
+        finally:
+            os.close(fd)
+    except PermissionError:
+        raise TLSError('tls_permissions') from None
+    except (OSError, ValueError):
+        raise TLSError('tls_unsafe') from None
     files = {}
     total = 0
-    for path in INBOX.iterdir():
+    for entry in entries:
+        path = INBOX / entry
         check(len(files) < MAX_FILES and re.fullmatch(r'[\w.+-]+', path.name, re.ASCII))
         files[path] = snapshot(path, private=True)
         total += len(files[path].data)
@@ -560,7 +578,7 @@ def activate(config_path, reviewed, inputs, pair, backup, cleanup, *, events=Non
         progress.start('tls_plan')
         check(
             inspect(config_path, expected=target) == reviewed
-            and inbox() == inputs
+            and inbox(prepare=False) == inputs
             and backup.parent == root,
             'tls_changed',
         )
@@ -591,7 +609,7 @@ def activate(config_path, reviewed, inputs, pair, backup, cleanup, *, events=Non
         with staging(progress, audit, warnings) as stack:
             staged = {p: stage_file(stack, p, *values) for p, values in updates.items()}
             check(all(snapshot(p) == f for p, f in originals.items()), 'tls_changed')
-            check(inbox() == inputs, 'tls_changed')
+            check(inbox(prepare=False) == inputs, 'tls_changed')
             check_cancelled()
             previous_files = {}
             try:

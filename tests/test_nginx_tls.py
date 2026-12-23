@@ -593,13 +593,29 @@ class TargetTests(unittest.TestCase):
             def owned(path):
                 return Mock(st_mode=real(path).st_mode & ~0o022, st_uid=0)
 
-            with patch.object(tls, 'INBOX', inbox), patch.object(Path, 'lstat', owned):
+            real_fstat = os.fstat
+
+            def root_owned(fd):
+                info = real_fstat(fd)
+                return os.stat_result((*info[:4], 0, *info[5:]))
+
+            with (
+                patch.object(tls, 'INBOX', inbox),
+                patch.object(tls, 'upload_account', return_value=None),
+                patch.object(Path, 'lstat', owned),
+                patch.object(os, 'fstat', root_owned),
+            ):
                 with self.assertRaisesRegex(TLSError, 'tls_empty'):
                     tls.inbox()
                 self.assertEqual(stat.S_IMODE(inbox.stat().st_mode), 0o700)
                 inbox.chmod(0o755)
-                with self.assertRaisesRegex(TLSError, 'tls_unsafe'):
-                    tls.inbox()
+                source = inbox / 'test.pem'
+                source.write_bytes(b'certificate')
+                source.chmod(0o644)
+                with patch.object(tls, 'snapshot', return_value=Mock(data=b'certificate')):
+                    self.assertIn(source, tls.inbox())
+                self.assertEqual(stat.S_IMODE(inbox.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o600)
 
     def test_platform(self):
         with patch.object(tls, 'detect_platform', return_value=Mock(distro='rocky', version='9')):
