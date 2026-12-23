@@ -1412,7 +1412,10 @@ class CursesMenu:
                 report.extend((t(key), '') for key in ('tls_certs', 'tls_keys', 'tls_bundles'))
                 report.append((t('tls_archives', zip=', ZIP' if ZipFile else ''), ''))
             if importing:
-                report.append((str(tls.inbox_path()), ''))
+                try:
+                    report.append((str(tls.inbox_path()), ''))
+                except TLSError:
+                    pass
             if not self._show_lines(title, report, t('tls_retry'), allow_quit=True):
                 return
 

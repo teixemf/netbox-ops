@@ -71,11 +71,21 @@ def run(home, action, request):
                 require(read_file(fd, entry) == original)
                 held = '.cleanup-' + uuid4().hex
                 os.rename(entry, held, src_dir_fd=fd, dst_dir_fd=fd)
-                moved = read_file(fd, held)
-                require(moved['identity'][:2] == original['identity'][:2])
-                moved['identity'] = original['identity']
-                require(moved == original)
-                os.unlink(held, dir_fd=fd)
+                try:
+                    moved = read_file(fd, held)
+                    require(moved['identity'][:2] == original['identity'][:2])
+                    moved['identity'] = original['identity']
+                    require(moved == original)
+                    os.unlink(held, dir_fd=fd)
+                except BaseException:
+                    # Restore without overwriting a replacement.
+                    try:
+                        os.link(held, entry, src_dir_fd=fd, dst_dir_fd=fd,
+                                follow_symlinks=False)
+                        os.unlink(held, dir_fd=fd)
+                    except OSError:
+                        pass
+                    raise
             if request['created'] == directory_id and not os.listdir(fd):
                 require(identity(os.stat(name, dir_fd=home_fd, follow_symlinks=False))[:2]
                         == directory_id)

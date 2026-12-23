@@ -82,7 +82,10 @@ def upload_account():
     if not uid or uid == '0':
         return None
     check(uid.isascii() and uid.isdecimal())
-    account = pwd.getpwuid(int(uid))
+    try:
+        account = pwd.getpwuid(int(uid))
+    except (KeyError, OverflowError):
+        raise TLSError('tls_unsafe') from None
     check(account.pw_uid != 0 and account.pw_name == os.environ.get('SUDO_USER'))
     check(Path(account.pw_dir).is_absolute() and account.pw_dir != '/')
     return account
