@@ -502,7 +502,8 @@ class CursesMenu:
 
     def _show_lines(self, title: str, lines: Sequence[tuple[str, str]],
                     hint: str | None = None, *, allow_quit: bool = False,
-                    grouped: bool = False, details=None, acknowledge_space=False) -> bool:
+                    grouped: bool = False, details=None, acknowledge_space=False,
+                    back_on_quit: bool = False) -> bool:
         """Return True on Enter, False on cancellation; read-only views may quit."""
         hint = hint or self.t('tui_ack_hint')
         if allow_quit:
@@ -538,6 +539,8 @@ class CursesMenu:
             if details and key in (ord('d'), ord('D')):
                 self._show_lines(title, details)
                 continue
+            if back_on_quit and key in (ord('q'), ord('Q')):
+                return False
             if allow_quit:
                 self._check_quit(key)
             if key in (27, 10, 13, curses.KEY_ENTER, 3) or (key == 32 and acknowledge_space):
@@ -1394,8 +1397,18 @@ class CursesMenu:
                 reason = 'tls_error'
             if reason == 'tls_cancel':
                 return cancel()
-            report = [(t(reason, host=host), 'muted' if reason == 'tls_empty' else 'failure')]
-            if reason in ('tls_empty', 'tls_no_leaf', 'tls_archive'):
+            if reason == 'tls_empty':
+                report = [(t('tls_empty'), 'warning'), ('', ''),
+                          (t('tls_copy'), ''), (str(tls.INBOX) + '/', 'title_bold'),
+                          ('─' * 36, 'muted'), (t('tls_formats'), 'muted')]
+                report.extend((t(key), '') for key in ('tls_certs', 'tls_keys', 'tls_bundles'))
+                report.append((t('tls_archives', zip=', ZIP' if ZipFile else ''), ''))
+                report.extend([('─' * 36, 'muted'), (t('tls_ready_files'), '')])
+                if not self._show_lines(title, report, t('tls_empty_hint'), back_on_quit=True):
+                    return
+                continue
+            report = [(t(reason, host=host), 'failure')]
+            if reason in ('tls_no_leaf', 'tls_archive'):
                 report.extend((t(key), '') for key in ('tls_certs', 'tls_keys', 'tls_bundles'))
                 report.append((t('tls_archives', zip=', ZIP' if ZipFile else ''), ''))
             if importing:
