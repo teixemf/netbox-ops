@@ -1,15 +1,18 @@
 """Conventional local RHEL 9 Nginx. Never rewrite a server block."""
 
+import base64
 import hashlib
 import http.client
 import json
 import os
+import pwd
 import re
 import signal
 import socket
 import ssl
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import ExitStack, contextmanager
@@ -71,7 +74,54 @@ def snapshot(path, private=False):
         )
 
 
+_created_inboxes = {}
+
+
+def upload_account():
+    uid = os.environ.get('SUDO_UID')
+    if not uid or uid == '0':
+        return None
+    check(uid.isascii() and uid.isdecimal())
+    account = pwd.getpwuid(int(uid))
+    check(account.pw_uid != 0 and account.pw_name == os.environ.get('SUDO_USER'))
+    check(Path(account.pw_dir).is_absolute() and account.pw_dir != '/')
+    return account
+
+
+def inbox_path():
+    account = upload_account()
+    return Path(account.pw_dir) / 'netbox-ops-certificates' if account else INBOX
+
+
+def upload_command(account, action, request):
+    result = subprocess.run(
+        [sys.executable, '-I', str(Path(__file__).with_name('tls_upload.py')), account.pw_dir, action],
+        input=json.dumps(request), capture_output=True, text=True, timeout=30,
+        user=account.pw_uid, group=account.pw_gid, extra_groups=[], cwd='/',
+        env={'PATH': '/usr/bin:/bin'}, umask=0o077,
+    )
+    check(result.returncode == 0 and len(result.stdout) <= 8 * LIMIT)
+    return json.loads(result.stdout)
+
+
 def inbox():
+    account = upload_account()
+    if account:
+        path = inbox_path()
+        result = upload_command(account, 'read', {})
+        if result['created'] is not None:
+            _created_inboxes[path] = result['created']
+        files = {}
+        total = 0
+        for name, item in result['files'].items():
+            check(len(files) < MAX_FILES and re.fullmatch(r'[\w.+-]+', name, re.ASCII))
+            data = base64.b64decode(item['data'], validate=True)
+            total += len(data)
+            check(total <= LIMIT)
+            files[path / name] = Snapshot(data, tuple(item['identity']), item['mode'],
+                                          item['gid'], item['mtime'], {})
+        check(files, 'tls_empty')
+        return files
     directory(INBOX, private=True)
     files = {}
     total = 0
@@ -601,9 +651,24 @@ def activate(config_path, reviewed, inputs, pair, backup, cleanup, *, events=Non
             if cleanup and pair.consumed:
                 reason = 'tls_remove_failed'
                 progress.start('tls_cleanup')
-                for path in pair.consumed:
+                account = upload_account()
+                if account:
+                    path = inbox_path()
                     check_cancelled()
-                    remove_consumed(path, inputs[path])
+                    check(all(p.parent == path for p in pair.consumed), 'tls_changed')
+                    files = {}
+                    for p in pair.consumed:
+                        item = inputs[p]
+                        files[p.name] = dict(data=base64.b64encode(item.data).decode('ascii'),
+                                             identity=list(item.identity), mode=item.mode,
+                                             gid=item.gid, mtime=item.mtime)
+                    upload_command(account, 'cleanup',
+                                   dict(files=files, created=_created_inboxes.get(path)))
+                    _created_inboxes.pop(path, None)
+                else:
+                    for path in pair.consumed:
+                        check_cancelled()
+                        remove_consumed(path, inputs[path])
                 progress.done('tls_cleanup')
             reason = 'tls_locked'
             write_audit(audit + ' tls_done')
