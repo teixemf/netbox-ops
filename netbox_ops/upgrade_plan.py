@@ -32,7 +32,7 @@ _VERSION = re.compile(r'^v?([0-9]+)\.([0-9]+)\.([0-9]+)$')
 # of the previous major. Do not predict a future major's final minor.
 _LAST_MINOR_BEFORE_MAJOR: dict[int, int] = {}
 _UPGRADING_DOCS = 'https://netbox.readthedocs.io/en/stable/installation/upgrading/'
-_RELEASE_NOTES = 'https://netbox.readthedocs.io/en/stable/release-notes/version-{}.{}'
+_RELEASE_NOTES = 'https://netboxlabs.com/docs/netbox/release-notes/version-{}.{}'
 
 
 class UpgradePlanError(Exception):
@@ -237,26 +237,26 @@ def required_netbox_path(current: str, target: str,
     return tuple(path)
 
 
-def _release_notes_between(current: str, target: str) -> tuple[str, ...]:
+def _release_notes_between(current: str, target: str, verified_releases: tuple[str, ...]) -> tuple[str, ...]:
     start, finish = _number(current), _number(target)
-    if start == finish:
+    if start >= finish:
         return ()
     if finish[0] - start[0] > 2:
         raise UpgradePlanError('Upgrade spans too many unreviewed major releases')
     links = []
-    # Keep a finite, reviewed range: the documentation for every crossed
-    # minor must be read, even when no interim checkout is needed.
+    # Include reviewed minors and observed stable series, even when no
+    # interim checkout is needed. A future target may skip minor numbers.
     known_majors = {**_LAST_MINOR_BEFORE_MAJOR, 4: 7}
+    observed = {_number(release)[:2] for release in verified_releases} | {start[:2], finish[:2]}
     for major in range(start[0], finish[0] + 1):
-        first = start[1] + 1 if major == start[0] else 0
+        first = start[1] if major == start[0] else 0
         last = finish[1] if major == finish[0] else known_majors.get(major)
         if last is None:
             raise UpgradePlanError(f'No reviewed release-note range for NetBox {major}.x')
-        for minor in range(first, last + 1):
-            links.append(_RELEASE_NOTES.format(major, minor) + '/')
-    # A patch-only update also needs its own minor's notes.
-    if not links and finish > start:
-        links.append(_RELEASE_NOTES.format(finish[0], finish[1]) + '/')
+        minors = set(range(first, min(last, known_majors.get(major, -1)) + 1))
+        minors.update(minor for series, minor in observed if series == major and first <= minor <= last)
+        for minor in sorted(minors):
+            links.append(_RELEASE_NOTES.format(major, minor))
     return tuple(links)
 
 
@@ -366,7 +366,7 @@ def build_upgrade_plan(
     source = PlanSource(installation, inventory, tuple('v' + r for r in tag_catalog),
                         postgres_version, redis_version, runtimes, accepted_preflights)
 
-    notes = _release_notes_between(source_release, target_release)
+    notes = _release_notes_between(source_release, target_release, tag_catalog)
     warnings = list(inventory.warnings)
     if inventory.enabled is None:
         warnings.append(UpgradeMessage(

@@ -17,7 +17,9 @@ from .tui import move_action_focus, move_selection, safe_text, task_marker
 from .upgrade_diagnostics import (
     ReleaseCatalogueError, discovery_error_rows, netbox_path_lines, release_catalogue_lines,
 )
-from .upgrade_discovery import LTREE_PREREQUISITE, UpgradeDiscoveryError, inspect_git_installation, redis_binary_match
+from .upgrade_discovery import (
+    LTREE_PREREQUISITE, REQUIREMENTS_SOURCE, UpgradeDiscoveryError, inspect_git_installation, redis_binary_match,
+)
 from .upgrade_messages import UpgradeMessage, diagnostic_error_message, render_upgrade_evidence, render_upgrade_message
 from .upgrade_plan import NetBoxPathError, NetBoxPathReason, UpgradePlanError
 from .upgrade_runtime import LtreeObservation
@@ -26,7 +28,9 @@ from .upgrade_targets import (
     TargetRow, TargetSelection, TargetSnapshot, core_ready, deferred_plugin, discover_target_context,
 )
 from .plugin_upgrade_paths import path_heading, path_importance, path_lines
-from .upgrade_ui import make_plan, summary_lines
+from .upgrade_ui import (
+    DATABASE_UPGRADE_GUIDE, ltree_action_review, ltree_guidance, make_plan, prerequisite_action, summary_lines,
+)
 
 if TYPE_CHECKING:
     from .config import Configuration
@@ -1140,9 +1144,26 @@ class UpgradeDashboard:
         elif self.error and not inventory:
             issue((self.error, 'failure'), self._overview_lines(), [(t('ut_discovery_failed_retry'), 'muted')])
         if self._plan_matches():
-            actions = self._corrective_actions() or [(t('ut_see_targets'), 'muted')]
-            for finding in self._exact_issues():
-                issue(finding, checks, actions)
+            for stage in self.plan.stages:
+                for item in stage.prerequisites:
+                    if action := prerequisite_action(item.name, item.status, t):
+                        text, _ = self._report_check(stage.netbox_version, item)
+                        issue((text, 'failure' if item.status == 'blocked' else 'warning'),
+                              [(self._message(item.detail), 'muted'), (REQUIREMENTS_SOURCE, 'muted')],
+                              [(action, 'muted')])
+            for review in self.plan.dependency_reviews:
+                if review.ltree not in ('not-required', 'installed'):
+                    status = t('upgrade_ltree_' + review.ltree)
+                    core_stage = any(stage.kind == 'netbox' and stage.netbox_version == review.version
+                                     for stage in self.plan.stages)
+                    guidance = ltree_guidance(review.ltree, t, core=core_stage)
+                    style = 'warning' if review.ltree == 'available' and core_stage else 'failure'
+                    technical = [(self._message(detail), 'muted') for detail in review.ltree_details]
+                    issue((f'NetBox {review.version} · ltree: {status}', style),
+                          [*technical, (DATABASE_UPGRADE_GUIDE, 'muted')], [(guidance, 'muted')])
+            actions = self._corrective_actions()
+            for index, finding in enumerate(self._exact_issues()):
+                issue(finding, checks, actions if index == 0 else ())
         elif snapshot:
             if local:
                 facts = self._local_report(core, local)
@@ -1173,9 +1194,21 @@ class UpgradeDashboard:
                     prefix = '' if component is aggregate else self._name(component.component) + ' · '
                     finding = self._finding_lines(component, item, prefix=prefix, include_source=False)
                     if finding:
-                        issue(finding[0], self._report_finding(component, item),
-                              finding[1:] or ([] if self._ltree_missing(component, item)
-                                              else [(t('ut_see_targets'), 'muted')]))
+                        action = prerequisite_action(kind, 'blocked' if item.status == 'blocks' else 'unknown', t)
+                        technical = self._report_finding(component, item)
+                        if action:
+                            technical.append((REQUIREMENTS_SOURCE, 'muted'))
+                        if kind in (LTREE_PREREQUISITE, 'ltree_diagnostic'):
+                            technical.append((DATABASE_UPGRADE_GUIDE, 'muted'))
+                            if kind == 'ltree_diagnostic' and component.assessment.ltree is not None:
+                                if component.assessment.ltree.status == 'unknown':
+                                    action = ltree_guidance('unknown', t, core=False)
+                        guidance = finding[1:]
+                        if action:
+                            guidance.append((action, 'muted'))
+                        if not guidance and kind not in (LTREE_PREREQUISITE, 'ltree_diagnostic'):
+                            guidance.append((t('ut_see_targets'), 'muted'))
+                        issue(finding[0], technical, guidance)
         paths = (self.plan.plugin_paths if self._plan_matches() else
                  [component.plugin_path for component in rows if component.plugin_path])
         for path in paths:
@@ -1305,16 +1338,7 @@ class UpgradeDashboard:
         return ({item.name for item in diagnostics if item.action == 'review-pin'} - manual) & eligible
 
     def _ltree_action_review(self):
-        if not self._plan_matches():
-            return None
-        reviews = [item for item in self.plan.dependency_reviews if item.ltree != 'not-required']
-        if not reviews or any(item.ltree != 'permission' or item.ltree_admin_port is None for item in reviews):
-            return None
-        first = reviews[0]
-        if any((item.ltree_identity, item.ltree_admin_port, item.ltree_details) !=
-               (first.ltree_identity, first.ltree_admin_port, first.ltree_details) for item in reviews):
-            return None
-        return first
+        return ltree_action_review(self.plan) if self._plan_matches() else None
 
     def _review_ltree(self, pool):
         from .upgrade_ltree import apply_ltree_review, build_ltree_review, ltree_review_lines
