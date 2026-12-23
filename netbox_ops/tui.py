@@ -1354,7 +1354,7 @@ class CursesMenu:
     def _tls_update(self):
         from contextvars import copy_context
         from . import nginx_tls as tls
-        from .tls_inputs import TLSError, describe, pairs, summary
+        from .tls_inputs import TLSError, ZipFile, describe, discover, pairs, summary
         from .services import ServiceError, write_audit
         from .upgrade_process import UpgradeInterrupted, upgrade_signals
 
@@ -1374,25 +1374,30 @@ class CursesMenu:
 
         while True:
             importing = False
+            host = None
             try:
                 tls.require_platform()
                 importing = True
                 inputs = tls.inbox()
+                prompted.clear()
+                material = discover({p: f.data for p, f in inputs.items()}, unlock)
                 importing = False
                 reviewed = tls.inspect(self.config_path)
                 target, originals, root = reviewed
                 importing = True
-                prompted.clear()
-                choices = pairs({p: f.data for p, f in inputs.items()}, target.host, unlock,
+                choices = pairs(material, target.host,
                                 installed=originals[target.key].data, aliases=target.aliases)
                 break
             except TLSError as exc:
-                reason = str(exc)
+                reason, host = str(exc), exc.host
             except Exception:
                 reason = 'tls_error'
             if reason == 'tls_cancel':
                 return cancel()
-            report = [(t(reason), 'muted' if reason == 'tls_empty' else 'failure')]
+            report = [(t(reason, host=host), 'muted' if reason == 'tls_empty' else 'failure')]
+            if reason in ('tls_empty', 'tls_no_leaf', 'tls_archive'):
+                report.extend((t(key), '') for key in ('tls_certs', 'tls_keys', 'tls_bundles'))
+                report.append((t('tls_archives', zip=', ZIP' if ZipFile else ''), ''))
             if importing:
                 report.append((str(tls.INBOX), ''))
             if not self._show_lines(title, report, t('tls_retry'), allow_quit=True):
@@ -1455,6 +1460,9 @@ class CursesMenu:
         else:
             for column in columns:
                 lines.extend((s, 'section' if not i else '') for i, s in enumerate(column))
+        if pair.retained:
+            lines.append((t('tls_retained'), 'section'))
+            lines.extend((str(p), '') for p in pair.retained)
         if target.pinned:
             lines.append((', '.join(target.pinned), 'warning'))
         lines.extend([(t('tls_reuse' if pair.key is None else 'tls_key'), 'warning'),
@@ -1472,35 +1480,38 @@ class CursesMenu:
 
         def worker(events):
             warnings = []
+            host = None
             try:
                 result = tls.activate(self.config_path, reviewed, inputs, pair, backup, cleanup,
                                       events=events, warnings=warnings)
             except TLSError as exc:
-                result = str(exc)
+                result, host = str(exc), exc.host
                 if result in ('tls_failed', 'tls_restored'):
-                    return [(t(result), 'failure'), (t(exc.reason), 'failure'),
+                    return [(t(result), 'failure'), (t(exc.reason, host=host), 'failure'),
                             (t('tls_backup_path', path=backup), ''),
-                            (baseline if result == 'tls_restored' else t('tls_manual'), 'warning')]
+                            (baseline if result == 'tls_restored' else t('tls_manual'), 'warning'),
+                            *((t(key), 'warning') for key in warnings)]
             except ServiceError:
                 result = 'tls_locked'
             except UpgradeInterrupted:
                 result = 'tls_cancel'
             except Exception:
-                result = 'tls_error'
+                # An unexpected error alone cannot establish that nothing changed.
+                return [(t('tls_unknown'), 'failure'), (t('tls_backup_path', path=backup), ''),
+                        (t('tls_manual'), 'warning'), *((t(key), 'warning') for key in warnings)]
             if result not in ('tls_done', 'tls_cleanup_error'):
                 try:
                     write_audit(f'TLS {result} before activation')
                 except (ServiceError, OSError):
                     pass
-                return [(t(result), 'muted' if result == 'tls_cancel' else 'failure'),
-                        (t('tls_before'), '')]
+                return [(t(result, host=host), 'muted' if result == 'tls_cancel' else 'failure'),
+                        (t('tls_before'), ''), *((t(key), 'warning') for key in warnings)]
             warning = result == 'tls_cleanup_error'
-            report = [(t(result), 'warning' if warning else 'success'),
-                      (t('tls_subject', value=new[0][0]), ''), (t('tls_expiry', value=new[0][3]), ''), (t('tls_active'), 'success'),
-                      (t('tls_backup_path', path=backup), '')]
+            report = [(t(result), 'warning' if warning or warnings else 'success'),
+                      *((t(key), 'warning') for key in warnings),
+                      (t('tls_subject', value=new[0][0]), ''), (t('tls_expiry', value=new[0][3]), ''),
+                      (t('tls_active'), 'success'), (t('tls_backup_path', path=backup), '')]
             if warning:
-                if warnings:
-                    report.append((t(warnings[0]), 'warning'))
                 report.append((str(tls.INBOX), ''))
                 try:
                     from itertools import islice

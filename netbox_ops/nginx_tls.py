@@ -267,6 +267,9 @@ def probe(target, cert, *, baseline=False):
                         ):
                             return pinned
         except ssl.SSLCertVerificationError as exc:
+            if exc.verify_code == 62:  # X509_V_ERR_HOSTNAME_MISMATCH
+                key = 'tls_hostname_current' if baseline else 'tls_hostname_new'
+                raise TLSError(key, host=target.host) from None
             # Only expiry or chain/trust failures of the old local service qualify.
             if not baseline:
                 # A graceful reload can briefly serve the previous expired leaf.
@@ -474,6 +477,29 @@ def tasks(pair, cleanup):
     return tuple(BackupTask(phase) for phase in phases)
 
 
+@contextmanager
+def staging(progress, audit, warnings):
+    """Report disposal independently so it cannot replace the transaction result."""
+    stack = ExitStack()
+    try:
+        yield stack
+    except OSError:
+        # After the first replacement, activation errors go through recovery.
+        raise TLSError('tls_error') from None
+    finally:
+        try:
+            stack.close()
+        except OSError:
+            progress.start('tls_staging')
+            progress.fail_active()
+            if warnings is not None:
+                warnings.append('tls_staging')
+            try:
+                write_audit(f'{audit} tls_staging')
+            except (OSError, ServiceError):
+                pass
+
+
 def activate(config_path, reviewed, inputs, pair, backup, cleanup, *, events=None, warnings=None):
     target, originals, root = reviewed
     progress = BackupProgress(tasks(pair, cleanup), events=events)
@@ -509,7 +535,7 @@ def activate(config_path, reviewed, inputs, pair, backup, cleanup, *, events=Non
         updates = {target.cert: (chain, 0o644)}
         if pair.key is not None:
             updates[target.key] = (pair.key, 0o600)
-        with ExitStack() as stack:
+        with staging(progress, audit, warnings) as stack:
             staged = {p: stage_file(stack, p, *values) for p, values in updates.items()}
             check(all(snapshot(p) == f for p, f in originals.items()), 'tls_changed')
             check(inbox() == inputs, 'tls_changed')
@@ -566,7 +592,7 @@ def activate(config_path, reviewed, inputs, pair, backup, cleanup, *, events=Non
                         progress.done('tls_restore')
                     write_audit(f'{audit} {outcome} {reason}')
                 finally:
-                    failure = TLSError(outcome)
+                    failure = TLSError(outcome, host=getattr(exc, 'host', None))
                     failure.reason = reason
                     raise failure from None
         try:

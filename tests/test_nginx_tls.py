@@ -1,5 +1,6 @@
 """Disposable OpenSSL material and simulated service boundaries."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 import gzip
 import io
@@ -173,18 +174,7 @@ class ImportTests(unittest.TestCase):
             data=secret.encode() + b'\n',
         )
         cert = self.root / 'cert'
-        cert.write_bytes(self.bundle)
-        p12 = openssl(
-            'pkcs12',
-            '-export',
-            '-inkey',
-            str(self.root / 'ec'),
-            '-in',
-            str(cert),
-            '-passout',
-            'stdin',
-            data=secret.encode() + b'\n',
-        )
+        p12 = self.pfx(secret, full=True)
         for data in (self.bundle + encrypted, p12):
             prompt = Mock(return_value=secret)
             self.assertEqual(len(pairs({cert: data}, HOST, prompt)), 1)
@@ -192,9 +182,155 @@ class ImportTests(unittest.TestCase):
             prompt = Mock(side_effect=['wrong', 'wrong', secret])
             (pair,) = pairs({cert: data}, HOST, prompt)
             self.assertFalse(pair.consumed)
+            self.assertEqual(pair.retained, (cert,))
+            self.assertFalse(pair.ignored)
             self.assertEqual(prompt.call_count, 3)
             with self.assertRaisesRegex(TLSError, 'tls_cancel'):
                 pairs({cert: data}, HOST, Mock(side_effect=['wrong', None]))
+
+    def pfx(self, password, *, full=False):
+        (self.root / 'leaf').write_bytes(self.bundle if full else self.cert)
+        return openssl('pkcs12', '-export', '-inkey', str(self.root / 'ec'),
+                       '-in', str(self.root / 'leaf'), '-passout', 'stdin',
+                       data=password.encode() + b'\n')
+
+    def test_whole_pfx_and_retention(self):
+        source, issuer = Path('bundle.p12'), Path('issuer.crt')
+        for password in ('', os.urandom(8).hex()):
+            bundle = self.pfx(password)
+            full, = pairs({source: self.pfx(password, full=True)}, HOST, Mock(return_value=password))
+            self.assertIsNotNone(full.key)
+            self.assertEqual(b''.join(full.chain), self.bundle)
+            self.assertEqual(full.retained, (source,))
+            for installed in (None, self.key):
+                with self.subTest(protected=bool(password), installed=bool(installed)):
+                    prompt = Mock(return_value=password)
+                    pair, = pairs({source: bundle, issuer: self.issuer.read_bytes()},
+                                  HOST, prompt, installed=installed)
+                    self.assertIsNotNone(pair.key)
+                    self.assertEqual(pair.consumed, (issuer,))
+                    self.assertEqual(pair.ignored, ())
+                    self.assertEqual(pair.retained, (source,))
+                    self.assertEqual(prompt.call_count, int(bool(password)))
+
+    def test_worker_staging_cleanup_preserves_outcome(self):
+        from netbox_ops.tui import CursesMenu
+        from netbox_ops.i18n import Translator
+        from tests.helpers.fake_screen import FakeScreen
+
+        class FailingStack(tls.ExitStack):
+            def __exit__(self, *args):
+                super().__exit__(*args)
+                raise OSError('private staging detail')
+
+        for expected, probes in (
+            ('tls_done', [False]),
+            ('tls_restored', [TLSError('tls_api'), False]),
+            ('tls_failed', [TLSError('tls_api'), TLSError('tls_inactive')]),
+            ('tls_before', []),
+        ):
+            with self.subTest(expected=expected), self.rotation_fixture() as case:
+                self.prepare_rotation(case, self.pfx(''))
+                case.probe.side_effect = probes
+                if expected == 'tls_before':
+                    case.enterContext(patch.object(tls, 'stage_file', side_effect=OSError))
+                t = Translator('en')
+                menu = CursesMenu(FakeScreen(), t)
+                events, report = [], []
+
+                def run(title, worker, **kwargs):
+                    report.extend(worker(events.append))
+
+                with (
+                    patch.object(tls, 'ExitStack', FailingStack),
+                    patch.object(tls, 'require_platform'),
+                    patch.object(tls, 'backup_path', return_value=case.backup),
+                    patch.object(menu, '_upgrade_input', return_value=''),
+                    patch.object(menu, '_show_lines', side_effect=[True]),
+                    patch.object(menu, '_confirm_token', return_value=True),
+                    patch.object(menu, '_run_backup_job', side_effect=run),
+                    patch('netbox_ops.services.write_audit', tls.write_audit),
+                ):
+                    menu._tls_update()
+                lines = [text for text, _ in report]
+                audit = ' '.join(call.args[0] for call in tls.write_audit.call_args_list)
+                self.assertIn(t(expected), lines)
+                self.assertIn(t('tls_staging'), lines)
+                self.assertIn('tls_staging', audit)
+                self.assertIn(str(case.backup), audit)
+                self.assertNotIn('private staging detail', audit + str(lines))
+                self.assertIn(('tls_staging', 'failed'), [(e.task.phase, e.state) for e in events])
+                if expected != 'tls_before':
+                    self.assertIn(t('tls_backup_path', path=case.backup), lines)
+                    self.assertNotIn(t('tls_before'), lines)
+                    self.assertNotIn('before activation', audit)
+                    self.assertIn(expected, audit)
+                if expected in ('tls_restored', 'tls_failed'):
+                    self.assertIn(t('tls_api'), lines)
+                    self.assertIn('tls_api', audit)
+                    self.assertIn(t('tls_trusted' if expected == 'tls_restored' else 'tls_manual'), lines)
+                if expected == 'tls_done':
+                    self.assertIn(t('tls_active'), lines)
+                self.assertEqual(case.cert.read_bytes(), self.bundle if expected == 'tls_done' else self.rsa)
+                self.assertTrue(case.source.exists())
+                self.assertEqual(case.issuer.exists(), expected != 'tls_done')
+
+    @contextmanager
+    def rotation_fixture(self):
+        case = TransactionTests()
+        case.setUp()
+        try:
+            yield case
+        finally:
+            case.doCleanups()
+
+    def prepare_rotation(self, case, data):
+        case.cert.write_bytes(self.rsa)
+        case.key.write_bytes(self.rsa_key)
+        case.reviewed[1].update({p: tls.snapshot(p) for p in (case.cert, case.key)})
+        case.source.write_bytes(data)
+        case.issuer = case.root / 'issuer.crt'
+        case.issuer.write_bytes(self.issuer.read_bytes())
+        case.issuer.chmod(0o600)
+        case.inputs.update({p: tls.snapshot(p) for p in (case.source, case.issuer)})
+
+    def test_protected_files_survive_cleanup(self):
+        secret = os.urandom(8).hex()
+        encrypted = openssl('pkey', '-in', str(self.root / 'ec'), '-aes256', '-passout', 'stdin',
+                            data=secret.encode() + b'\n')
+        for data in (self.pfx(''), self.pfx(secret), self.cert + encrypted):
+            with self.rotation_fixture() as case:
+                self.prepare_rotation(case, data)
+                case.pair, = pairs({p: f.data for p, f in case.inputs.items()}, HOST, Mock(return_value=secret))
+                self.assertEqual(case.update(), 'tls_done')
+                self.assertTrue(case.source.read_bytes() == data)
+                self.assertFalse(case.issuer.exists())
+
+    def test_alias_diagnostics(self):
+        from netbox_ops.tui import CursesMenu
+        from netbox_ops.i18n import Translator
+        from tests.helpers.fake_screen import FakeScreen
+
+        target = replace(tls.parse(SERVER), aliases=('netbox',))
+        originals = {target.key: Mock(data=self.key)}
+        for lang in ('en', 'pt'):
+            for current, label in ((False, 'Proposed' if lang == 'en' else 'proposto'),
+                                   (True, 'Current' if lang == 'en' else 'atual')):
+                menu = CursesMenu(FakeScreen(), Translator(lang))
+                with (
+                    patch.object(tls, 'require_platform'),
+                    patch.object(tls, 'inbox', return_value={Path('x'): Mock(data=self.bundle)}),
+                    patch.object(tls, 'inspect', return_value=(target, originals, self.root)) as inspect,
+                    patch.object(menu, '_show_lines', return_value=False) as report,
+                ):
+                    if current:
+                        inspect.side_effect = TLSError('tls_hostname_current', host='netbox')
+                    menu._tls_update()
+                message = report.call_args.args[1][0][0]
+                self.assertIn('netbox', message)
+                self.assertIn('SAN', message)
+                self.assertIn('server_name', message)
+                self.assertIn(label, message)
 
     def test_invalid_and_multiple(self):
         for data, host in [
@@ -319,6 +455,10 @@ class ImportTests(unittest.TestCase):
             thread.start()
             try:
                 self.assertFalse(tls.probe(target, self.cert))
+                with self.subTest(alias='netbox'):
+                    with self.assertRaisesRegex(TLSError, 'tls_hostname_current') as caught:
+                        tls.baseline_state(replace(target, aliases=('netbox',)), self.cert)
+                    self.assertEqual(caught.exception.host, 'netbox')
                 pair, = pairs({Path('x'): self.bundle}, HOST, None, installed=self.key)
                 self.assertIsNone(pair.key)
                 originals = {target.cert: Mock(data=self.bundle)}
@@ -344,8 +484,8 @@ class ImportTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
-        self.assertEqual(set(names), {HOST})
-        self.assertEqual(requests, [('/api/status/', f'{HOST}:{target.port}')] * 3)
+        self.assertEqual(set(names), {HOST, 'netbox'})
+        self.assertEqual(requests, [('/api/status/', f'{HOST}:{target.port}')] * 4)
 
     def test_ui_preview_and_opt_out(self):
         from netbox_ops.tui import CursesMenu

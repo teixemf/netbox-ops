@@ -185,6 +185,24 @@ class DetectionMenuTests(unittest.TestCase):
         for method in (self.snapshot, self.directory, self.probe, self.run_cmd):
             method.assert_not_called()
 
+    def test_zip_guidance_requires_decoder(self):
+        for lang in ('en', 'pt'):
+            self.assertIn('ZIP', self.menu(lang)[1])
+            with patch('netbox_ops.tls_inputs.ZipFile', None):
+                self.assertNotIn('ZIP', self.menu(lang)[1])
+
+    def test_unusable_inbox_precedes_unavailable_service(self):
+        self.pid = b'0'
+        self.inbox.side_effect = None
+        for data, key in ((b'notes', 'tls_no_leaf'), (b'PK\x03\x04broken', 'tls_archive')):
+            self.inbox.return_value = {Path('source'): Mock(data=data)}
+            for lang in ('en', 'pt'):
+                with self.subTest(key=key, lang=lang):
+                    _, report = self.menu(lang)
+                    self.assertIn(Translator(lang)(key), report)
+                    self.run_cmd.assert_not_called()
+
+    @patch('netbox_ops.tls_inputs.discover', Mock())
     def test_every_identity_for_import_and_recheck(self):
         self.dump = MULTI
         self.inbox.side_effect = None
@@ -202,6 +220,7 @@ class DetectionMenuTests(unittest.TestCase):
                 tls.inspect(None, expected=target)
         self.assertEqual(self.probe.call_count, 4)
 
+    @patch('netbox_ops.tls_inputs.discover', Mock())
     def test_unsafe_key_stops_before_probe(self):
         self.inbox.side_effect = None
         self.snapshot.side_effect = [Mock(), Mock(), Mock(), OSError('private detail')]
@@ -210,6 +229,7 @@ class DetectionMenuTests(unittest.TestCase):
         self.directory.assert_not_called()
         self.probe.assert_not_called()
 
+    @patch('netbox_ops.tls_inputs.discover', Mock())
     def test_specific_refusals(self):
         self.inbox.side_effect = None
         for lang in ('en', 'pt'):

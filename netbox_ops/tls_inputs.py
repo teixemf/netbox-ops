@@ -6,13 +6,18 @@ import re
 import stat
 import subprocess
 import tarfile
-import zipfile
 import zlib
 import ssl
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+try:
+    from zipfile import BadZipFile, ZipFile, ZIP_STORED, ZIP_DEFLATED
+except ImportError:
+    ZipFile = None
+    BadZipFile = OSError
 
 LIMIT = 4 * 1024 * 1024
 MAX_FILES = 64
@@ -22,7 +27,11 @@ PEM = re.compile(
 
 
 class TLSError(Exception):
-    """Only catalogue keys may cross the UI/audit boundary."""
+    """Only catalogue keys and validated literal names cross the UI boundary."""
+
+    def __init__(self, key, *, host=None):
+        super().__init__(key)
+        self.host = host
 
 
 def check(condition, message='tls_unsafe'):
@@ -32,6 +41,7 @@ def check(condition, message='tls_unsafe'):
 
 def members(data):
     zipped = data.startswith(b'PK')
+    check(not zipped or ZipFile is not None, 'tls_archive')
     if data.startswith(b'\x1f\x8b'):
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
             data = stream.read(LIMIT + 1)
@@ -46,7 +56,7 @@ def members(data):
     parts = []
     remaining = LIMIT
     archive = (
-        zipfile.ZipFile(io.BytesIO(data)) if zipped else tarfile.open(fileobj=io.BytesIO(data), mode='r:')
+        ZipFile(io.BytesIO(data)) if zipped else tarfile.open(fileobj=io.BytesIO(data), mode='r:')
     )
     with archive:
         for item in archive.infolist() if zipped else archive:
@@ -74,7 +84,7 @@ def members(data):
                 check(size == 0)
                 continue
             if zipped:
-                check(item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED))
+                check(item.compress_type in (ZIP_STORED, ZIP_DEFLATED))
             with archive.open(item) if zipped else archive.extractfile(item) as stream:
                 part = stream.read(size + 1)
             check(len(part) == size and not part.startswith((b'PK\x03\x04', b'\x1f\x8b')))
@@ -140,6 +150,7 @@ class Pair:
     consumed: tuple[Path, ...]
     ignored: tuple[Path, ...] = ()
     archives: int = 0
+    retained: tuple[Path, ...] = ()
 
     def validate(self, host, stage, installed=None):
         key = self.key if self.key is not None else installed
@@ -168,63 +179,79 @@ class Pair:
         try:
             output = openssl(*args, data=leaf)
         except TLSError as exc:
+            if str(exc) == 'tls_hostname':
+                raise TLSError('tls_hostname_new', host=host) from None
             if str(exc) == 'tls_issuer' and issuers:
                 raise TLSError('tls_trust') from None
             raise
         check(output.count(b'(untrusted)') == len(self.chain), 'tls_invalid')
 
 
+def der_header(data):
+    return 2 if data[1] < 128 else 2 + (data[1] & 127)
+
+
 def decode(raw, source, stage, prompt):
-    # Feed only the password through stdin. OpenSSL never reads the terminal.
+    # Return both decoded objects and whether the original must be retained.
+    if raw.startswith(b'-----BEGIN CERTIFICATE'):
+        return [openssl('x509', data=raw)], False
+    command = ('pkey',)
+    retain = raw.startswith(b'-----BEGIN ENCRYPTED PRIVATE KEY') or b'Proc-Type: 4,ENCRYPTED' in raw
+    if raw.startswith(b'0'):
+        # RFC 7292 PFX starts with version INTEGER 3. Both x509 and pkey can
+        # silently extract a single object from a bundle, even with -inform DER.
+        header = der_header(raw)
+        if raw.startswith(b'\x02\x01\x03', header):
+            command = ('pkcs12', '-nodes')
+            retain = True
+        else:
+            try:
+                cert = openssl('x509', '-inform', 'DER', data=raw)
+            except TLSError:
+                pass
+            else:
+                check(openssl('x509', '-outform', 'DER', data=cert) == raw, 'tls_invalid')
+                return [cert], False
+            # EncryptedPrivateKeyInfo starts with an algorithm sequence.
+            retain = raw[header:header + 1] == b'0'
+
+    # Only the passphrase goes through stdin, never argv.
     path = stage / 'input'
     path.touch(mode=0o600)
     path.write_bytes(raw)
-    if raw.startswith(b'-----BEGIN CERTIFICATE'):
-        return [openssl('x509', data=raw)]
-    if raw.startswith(b'0'):
-        try:
-            return [openssl('x509', '-inform', 'DER', data=raw)]
-        except TLSError:
-            pass
-    # OpenSSL pkey can silently take just the key from a PFX.
-    commands = [('pkcs12', '-nodes'), ('pkey',)] if raw.startswith(b'0') else [('pkey',)]
     password = ''
     while True:
-        for cmd in commands:
-            try:
-                output = openssl(
-                    *cmd,
-                    '-passin',
-                    'stdin',
-                    '-in',
-                    str(path),
-                    data=password.encode() + b'\n',
-                )
-            except TLSError as exc:
-                if str(exc) == 'tls_password_error':
-                    break
-                if cmd == commands[-1] or str(exc) == 'tls_crypto':
-                    raise
-                continue
-            return [m[0] for m in PEM.finditer(output)]
+        try:
+            output = openssl(*command, '-passin', 'stdin', '-in', str(path),
+                             data=password.encode() + b'\n')
+            return [m[0] for m in PEM.finditer(output)], retain
+        except TLSError as exc:
+            if str(exc) != 'tls_password_error':
+                raise
+        retain = True
         password = prompt(source.name)
         if password is None:
             raise TLSError('tls_cancel')
 
 
-def pairs(inputs, host, prompt, *, installed=None, aliases=()):
+@dataclass(repr=False)
+class Material:
+    certs: dict
+    keys: dict
+    contents: dict
+    protected: set
+    archives: int
+
+
+def discover(inputs, prompt):
     certs, keys, contents = {}, {}, {}
     archives = 0
-    ignored = []
+    protected = set()
     with TemporaryDirectory() as directory:
         stage = Path(directory)
         count = total = objects = 0
         for source, data in inputs.items():
             items = contents[source] = set()
-
-            def unlock(name):
-                items.add(None)  # Always retain password-protected originals.
-                return prompt(name)
 
             archive = data.startswith((b'PK', b'\x1f\x8b'))
             archives += archive
@@ -235,7 +262,7 @@ def pairs(inputs, host, prompt, *, installed=None, aliases=()):
                 EOFError,
                 ValueError,
                 tarfile.TarError,
-                zipfile.BadZipFile,
+                BadZipFile,
                 zlib.error,
             ):
                 raise TLSError('tls_archive') from None
@@ -253,7 +280,7 @@ def pairs(inputs, host, prompt, *, installed=None, aliases=()):
                     and part[1] != 128
                 ):
                     # Do not consume a DER prefix with unrelated trailing data.
-                    header = 2 if part[1] < 128 else 2 + (part[1] & 127)
+                    header = der_header(part)
                     size = part[1] if header == 2 else int.from_bytes(part[2:header], 'big')
                     if header + size != len(part):
                         items.add(None)
@@ -262,7 +289,9 @@ def pairs(inputs, host, prompt, *, installed=None, aliases=()):
                 elif not blocks or PEM.sub(b'', part).strip():
                     items.add(None)  # unrelated content: retain entire source
                 for block in blocks:
-                    values = decode(block, source, stage, unlock)
+                    values, retain = decode(block, source, stage, prompt)
+                    if retain:
+                        protected.add(source)
                     if not values:
                         items.add(None)
                     objects += max(len(values), 1)
@@ -289,10 +318,17 @@ def pairs(inputs, host, prompt, *, installed=None, aliases=()):
             if (not archive and not items.difference({None})
                     and source.name.lower().endswith(('.zip', '.tgz', '.gz'))):
                 raise TLSError('tls_archive')
-            if not items or None in items:
-                ignored.append(source)
+    check(certs, 'tls_no_leaf')
+    return Material(certs, keys, contents, protected, archives)
+
+
+def pairs(inputs, host, prompt=None, *, installed=None, aliases=()):
+    material = inputs if isinstance(inputs, Material) else discover(inputs, prompt)
+    certs, keys = material.certs, material.keys
+    with TemporaryDirectory() as directory:
+        stage = Path(directory)
         valid = []
-        reason = 'tls_mismatch' if keys else 'tls_need_key'
+        failure = TLSError('tls_mismatch' if keys else 'tls_need_key')
         installed_pub = None
         for leaf in certs:
             pub = openssl('x509', '-pubkey', '-noout', data=leaf)
@@ -313,15 +349,22 @@ def pairs(inputs, host, prompt, *, installed=None, aliases=()):
             used = set(chain)
             if key is not None:
                 used.add(key)
-            consumed = tuple(p for p, values in contents.items() if values and values <= used)
-            pair = Pair(tuple(chain), key, consumed, tuple(ignored), archives)
+            consumed, retained, ignored = [], [], []
+            for source, values in material.contents.items():
+                if not values.intersection(used):
+                    ignored.append(source)
+                elif source in material.protected or not values <= used:
+                    retained.append(source)
+                else:
+                    consumed.append(source)
+            pair = Pair(tuple(chain), key, tuple(consumed), tuple(ignored), material.archives, tuple(retained))
             try:
                 for name in (host, *aliases):
                     pair.validate(name, stage, installed)
             except TLSError as exc:
-                reason = str(exc)
+                failure = exc
                 continue
             valid.append(pair)
-        check(certs, 'tls_no_leaf')
-        check(valid, reason)
+        if not valid:
+            raise failure
         return valid

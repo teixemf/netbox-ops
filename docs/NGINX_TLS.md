@@ -23,6 +23,8 @@ operations only.
   alias, must work with SNI and the HTTP Host header. A wildcard certificate
   can cover matching DNS names. Wildcard directives, regular expressions and
   catch-all names in the Nginx configuration require manual review.
+  For a mismatch, compare the reported name with the subject alternative
+  names (SANs) on the indicated current or proposed certificate.
 - Use dedicated absolute certificate and key paths under /etc/pki, /etc/nginx
   or /etc/ssl. Use real root-controlled directories and regular, singly linked
   root-owned files. The existing key must be 0600. Check that no other
@@ -40,8 +42,9 @@ operations only.
 ## Import and review
 
 Open the action once to create the private inbox on a supported installation.
-An empty inbox offers Enter to retry or Esc to return before any Nginx
-inspection. Copy from a protected source, using a fresh filename for each input. For example,
+The tool decodes the inbox before checking Nginx. If the inbox is empty,
+unrecognised or damaged, press Enter to retry or Esc to return. Copy from
+a protected source, using a fresh filename for each input. For example,
 to import one bundle, run the following commands as an administrator.
 
 ~~~sh
@@ -62,7 +65,9 @@ hyphen. Never put passwords in commands. Keep a protected copy elsewhere.
    Extract password-protected ZIP files manually in a private directory.
    Enter passwords only at the masked filename prompt (printable ASCII).
    Retry or press Esc to cancel. Re-export damaged or incompatible inputs.
-   Protected originals are retained. The tool ignores unrelated content.
+   Cleanup keeps all PFX/P12 bundles, including those with an empty
+   password, encrypted keys and archives containing them. Review lists
+   used files that will be kept separately from unused inputs.
    It uses available intermediates, removes duplicates and omits the root.
    It never installs roots or fetches missing intermediates.
 3. For a renewal without a matching supplied key the tool checks the
@@ -104,7 +109,11 @@ configuration test and served certificate. Escalate to the system
 administrator before another rotation. Replacement is atomic per file.
 A crash or power loss between replacements can require manual recovery.
 
-Cleanup only follows verified activation. Unrelated files and archives
+A temporary file cleanup warning is separate from the activation or
+recovery result. Check protected `.netbox-tls-*` directories beside the
+target files. Treat any residual private keys as sensitive.
+
+Inbox cleanup only follows verified activation. Unrelated files and archives
 containing unused files stay in the inbox. If cleanup reports a problem,
 inspect remaining files (including hidden .cleanup- entries) and audit
 access. Do not repeat activation just to remove files. Unlinking files
