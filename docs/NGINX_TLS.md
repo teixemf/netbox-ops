@@ -12,12 +12,17 @@ operations only.
   /etc/nginx/nginx.conf. OpenSSL, systemctl and restorecon must be available.
   Leave SELinux enforcing and the system crypto policy in place.
 - Review `sudo nginx -T` locally. Treat its output as sensitive. The supported
-  layout has one TLS server, one literal DNS server_name, one wildcard or
-  loopback listen with an explicit port and ssl (optionally http2), and a
-  direct HTTP proxy to a loopback port. Use conventional unquoted directives
-  and simple location blocks. Multiple TLS hosts, includes inside the server,
-  variables in paths, shared credentials, custom units, alternative prefixes
-  and ambiguous layouts require separate manual review.
+  layout has one TLS server, one wildcard or loopback listener with a port
+  and ssl, and a direct loopback HTTP proxy in `location /`. The
+  [NetBox example](https://netboxlabs.com/docs/netbox/installation/5-http-server/)
+  with `listen [::]:443 ssl ipv6only=off;`, a separate HTTP redirect and
+  quoted cipher lists is supported. Multiple HTTPS sites, includes inside
+  the TLS server, escaped directives and shared credentials require manual
+  review. Keep working security settings in place.
+- Use literal DNS names in `server_name`. A sole fully qualified name takes
+  precedence over short aliases. If prompted, choose a configured name
+  covered by both certificates or press Esc to cancel. The same name is
+  used for certificate checks, SNI and HTTP Host through recovery.
 - Use dedicated absolute certificate and key paths under /etc/pki, /etc/nginx
   or /etc/ssl. Use real root-controlled directories and regular, singly linked
   root-owned files. The existing key must be 0600. Check that no other
