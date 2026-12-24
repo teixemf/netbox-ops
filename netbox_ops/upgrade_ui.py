@@ -333,6 +333,19 @@ def ltree_guidance(status: str, t: Translator, *, core: bool) -> str:
     return t('upgrade_msg_' + key) if key else ''
 
 
+def review_warnings(plan: UpgradePlan) -> tuple[str, ...]:
+    """Replace the planning reminder only when every applicable stage has a result."""
+    def ltree_reminder(warning):
+        return (getattr(warning, 'key', None) == 'plan_prerequisite_unknown'
+                and getattr(dict(warning.params)['name'], 'key', None) == LTREE_PREREQUISITE.key)
+
+    stages = {stage.netbox_version for stage in plan.stages if any(map(ltree_reminder, stage.warnings))}
+    reviewed = {review.version for review in plan.dependency_reviews if review.ltree != 'not-required'}
+    if stages and stages <= reviewed:
+        return tuple(warning for warning in plan.warnings if not ltree_reminder(warning))
+    return plan.warnings
+
+
 def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False,
                   localized: bool = False, cli: bool = False) -> list[str]:
     def present(message):
@@ -406,7 +419,10 @@ def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False,
             lines.append('  ' + present(review.resolution.detail))
             lines.extend(f'  {name}=={version}' for name, version in review.exact_pins)
     lines.extend(map(present, plan.migration_environment_details))
-    lines.extend(t('upgrade_warning', message=present(warning)) for warning in plan.warnings)
+    warnings = review_warnings(plan)
+    lines.extend(t('upgrade_warning', message=present(warning)) for warning in warnings)
+    if plan.requires_strong_confirmation and plan.warnings and not warnings:
+        lines.append(t('upgrade_review_confirmation'))
     lines.extend(t('upgrade_blocker', message=present(blocker)) for blocker in plan.blockers)
     if details:
         if plan.release_notes:

@@ -271,6 +271,20 @@ def capture(screen, language):
                 pages = report_pages(review=reviewed)
                 result.append(dict(scenario=name, height=h, width=w, color=bool(menu.colors),
                                    lines=pages[0], pages=pages))
+        for port in (None, 5432):
+            dashboard.plan = fixture._mixed_ltree_plan(LtreeEvidence(
+                'permission', ('Synthetic role observation',), 'synthetic-db', port))
+            model = dashboard.model = fixture._target_model()
+            assert model.accept(model.evaluate(model.request('listing', 'example-plugin')))
+            model.select('example-plugin', '2.0.0')
+            dashboard.plan_selection = model.selection
+            assert dashboard._plan_matches() and not dashboard._enabled('execute')
+            for h, w in ((16, 50), (30, 120)):
+                curses.resizeterm(h, w)
+                pages = report_pages(expand=True)
+                result.append(dict(scenario='mixed-redis-ltree', height=h, width=w, color=bool(menu.colors),
+                                   admin=port is not None, lines=pages[0], pages=pages))
+        dashboard._invalidate_plan()
         dashboard.model, dashboard.snapshot = clean_model, clean_snapshot
         dashboard._discovery_screen = 'full'
         dashboard._discovery_states['inventory'] = 'done'

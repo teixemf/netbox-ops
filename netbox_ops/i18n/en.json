@@ -553,6 +553,7 @@
   "upgrade_url_prompt": "Enter the NetBox API status URL (https://host/api/status/ or local HTTP):",
   "upgrade_confirm": "The displayed plan will stop NetBox services, create a recovery point and change the installation. Type UPGRADE to continue.",
   "upgrade_confirm_unknowns": "Compatibility remains uncertain. Confirm the warnings after manual review. Type UNCERTAIN to proceed.",
+  "upgrade_review_confirmation": "Additional confirmation covers the prerequisite findings in this review.",
   "upgrade_busy": "Operation in progress; do not interrupt.",
   "self_upgrade_target": "Target release: {version}",
   "self_upgrade_next_step": "Next installation step: {version}",
