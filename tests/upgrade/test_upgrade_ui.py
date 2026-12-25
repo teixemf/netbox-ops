@@ -19,7 +19,7 @@ from netbox_ops.config import Configuration, DEFAULT_UNITS
 from netbox_ops.migration_environment import MigrationEnvironmentPolicy
 from netbox_ops.i18n import LANGUAGES, Translator
 from netbox_ops.plugin_compatibility import (
-    PluginCompatibility, PluginReview, isolated_metadata_open, review_plugin_upgrade,
+    DependencyPreflight, PluginCompatibility, PluginReview, isolated_metadata_open, review_plugin_upgrade,
 )
 from netbox_ops.plugin_inventory import (
     DeclaredRequirement, InstalledPackage, PinProposal, PluginInventory, PluginInventoryError,
@@ -31,7 +31,7 @@ from netbox_ops.upgrade_discovery import (
 )
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_git import OFFICIAL_REMOTE
-from netbox_ops.upgrade_plan import build_upgrade_plan
+from netbox_ops.upgrade_plan import StageDependencyReview, _fingerprint, build_upgrade_plan
 from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
 from netbox_ops.upgrade_tui import netbox_overview
 from netbox_ops.upgrade_ui import (
@@ -392,6 +392,129 @@ class UpgradeCliTests(InterfaceFixture):
             result = dispatch(args, self.t)
         return result, out.getvalue(), execute
 
+    def test_release_review_crossing_47_is_display_only_and_covers_each_minor(self):
+        release_notes = 'https://netboxlabs.com/docs/netbox/release-notes/version-4.'
+        for current, target, operation, minors, advisory in (
+            ('4.4.0', '4.7.3', 'netbox', (4, 5, 6, 7), True),
+            ('4.6.1', '4.7.0', 'stack', (6, 7), True),
+            ('4.4.0', '4.6.1', 'netbox', (4, 5, 6), False),
+            ('4.7.0', '4.7.3', 'netbox', (7,), False),
+            ('4.7.3', '4.8.0', 'netbox', (7, 8), False),
+            ('4.7.3', None, 'plugins', (), False),
+        ):
+            with self.subTest(current=current, target=target, operation=operation):
+                self.context = replace(self.context, installation=replace(self.installation, version=current),
+                                       tags=tuple(f'v{version}' for version in (current, target) if version))
+                pins = {'example-plugin': '2.0.0'} if operation != 'netbox' else None
+                plan = self.build(operation, target, pins)
+                self.assertEqual(plan.release_notes, tuple(release_notes + str(minor) for minor in minors))
+                self.assertEqual(_fingerprint(replace(plan, release_notes=())), plan.fingerprint)
+                argv = {'netbox': ['netbox', '--version', target], 'stack': ['stack', '--netbox-version', target],
+                        'plugins': ['plugins', '--all']}[operation]
+                for language in LANGUAGES:
+                    self.t = Translator(language)
+                    result, output, execute = self.invoke([*argv, '--details'], plan)
+                    self.assertEqual(result, 0 if plan.can_execute else 1)
+                    self.assertEqual(output.count(self.t('upgrade_47_maintenance')), int(advisory))
+                    self.assertEqual(tuple(line for line in output.splitlines() if release_notes in line),
+                                     plan.release_notes)
+                    self.assertIn(plan.fingerprint, output)
+                    execute.assert_not_called()
+        self.context = replace(self.context, installation=self.installation, tags=('v4.7.0', 'v4.7.3'))
+        self.assertNotEqual(self.build(target='4.7.0').fingerprint, self.build(target='4.7.3').fingerprint)
+
+    def test_exact_ltree_and_server_guidance_uses_observed_scope(self):
+        self.context = replace(self.context, tags=('v4.7.3',), redis=None, postgres='14.2')
+        plan = self.build(target='4.7.3')
+        report = StageDependencyReview('4.7.3', 'a' * 40, 'b' * 64, (),
+                                       DependencyPreflight('not-run', 'fixture'), (), 'installed')
+        for language in LANGUAGES:
+            self.t = Translator(language)
+            for operation, status, admin_port, message in (
+                ('netbox', 'installed', None, 'extension_installed'),
+                ('netbox', 'available', None, 'extension_native'),
+                ('netbox', 'permission', None, 'extension_permission'),
+                ('netbox', 'permission', 5432, 'extension_permission'),
+                ('netbox', 'missing', None, 'extension_missing'),
+                ('netbox', 'unusable', None, 'extension_unusable'),
+                ('netbox', 'mismatch', None, 'extension_mismatch'),
+                ('netbox', 'unknown', None, 'extension_unknown_action'),
+                ('plugins', 'available', None, 'extension_plugin_only'),
+            ):
+                with self.subTest(language=language, operation=operation, status=status, admin_port=admin_port):
+                    if operation == 'plugins':
+                        context = replace(self.context, installation=replace(self.installation, version='4.7.3'))
+                        with patch.object(self, 'context', context):
+                            candidate = self.build(operation, None, {'example-plugin': '2.0.0'})
+                    else:
+                        candidate = plan
+                    candidate = replace(candidate, dependency_reviews=(
+                        replace(report, ltree=status, ltree_admin_port=admin_port),))
+                    argv = ['netbox', '--version', '4.7.3'] if operation == 'netbox' else ['plugins', '--all']
+                    result, output, execute = self.invoke(argv, candidate)
+                    self.assertEqual(result, 1)
+                    self.assertIn(self.t('upgrade_msg_' + message), output)
+                    self.assertIn(self.t('upgrade_action_prerequisite_postgres'), output)
+                    self.assertIn(self.t('upgrade_action_runtime_unknown',
+                                         name=self.t('upgrade_msg_prerequisite_redis')), output)
+                    self.assertEqual(self.t('upgrade_ltree_review_cli') in output, admin_port is not None)
+                    self.assertNotIn('ltree available and CREATE privilege', output)
+                    execute.assert_not_called()
+
+    def test_exact_ltree_result_replaces_only_the_covered_reminder(self):
+        import hashlib
+
+        from netbox_ops.upgrade_git import PinnedStage
+        from netbox_ops.upgrade_preflight import review_plan_dependencies
+
+        requirements = b'Django==5.2.6\n'
+        local = b'example-plugin==1.0.0\n'
+        (self.installation.root / 'requirements.txt').write_bytes(requirements)
+        (self.installation.root / 'local_requirements.txt').write_bytes(local)
+
+        def exact(plan, status):
+            pinned = PinnedStage(plan.target_netbox, 'a' * 40)
+            resolved = DependencyPreflight('passed', 'fixture', True, (
+                ('django', '5.2.6'), ('example-plugin', '2.0.0' if plan.selected_plugins else '1.0.0')))
+            return review_plan_dependencies(
+                plan, self.cfg, pin=Mock(return_value=(pinned,)),
+                core_reader=Mock(return_value=requirements), resolver=Mock(return_value=resolved),
+                ltree_probe=Mock(return_value=LtreeEvidence(status)))
+
+        inventory = replace(self.inventory, requirements_hash=hashlib.sha256(local).hexdigest(),
+                            requirements=(DeclaredRequirement(1, 'example-plugin', 'pinned', '1.0.0'),))
+        self.context = replace(self.context, installation=replace(self.installation, version='4.7.3'), inventory=inventory,
+                               tags=('v4.7.3', 'v4.7.4'))
+        plan = self.build('plugins', None, {'example-plugin': '2.0.0'})
+        stage, = plan.stages
+        warning, = plan.warnings
+        installed = exact(plan, 'installed')
+        for language in LANGUAGES:
+            self.t = Translator(language)
+            for status, guidance in (
+                ('installed', 'extension_installed'), ('available', 'extension_plugin_only'),
+                ('unknown', 'extension_unknown_action'), ('mismatch', 'extension_mismatch'),
+            ):
+                with self.subTest(language=language, status=status):
+                    reviewed = exact(plan, status)
+                    result, output, execute = self.invoke(['plugins', '--all', '--details'], reviewed)
+                    self.assertEqual(result, 0 if status == 'installed' else 1, output)
+                    self.assertIn(self.t('upgrade_msg_' + guidance), output)
+                    self.assertNotIn(self.t('upgrade_msg_prerequisite_ltree_check'), output)
+                    self.assertIn(self.t('upgrade_review_confirmation'), output)
+                    self.assertIn(reviewed.fingerprint, output)
+                    self.assertEqual(reviewed.warnings, (warning,))
+                    self.assertTrue(reviewed.requires_strong_confirmation)
+                    execute.assert_not_called()
+            partial = replace(installed, stages=(stage, replace(stage, netbox_version='4.7.4')))
+            _, partial_output, _ = self.invoke(['plugins', '--all', '--details'], partial)
+            self.assertEqual(partial_output.count(self.t('upgrade_msg_prerequisite_ltree_check')), 1)
+            core = exact(self.build('netbox', '4.7.4'), 'available')
+            core_result, core_output, _ = self.invoke(['netbox', '--version', '4.7.4', '--details'], core)
+            self.assertEqual(core_result, 0, core_output)
+            self.assertIn(self.t('upgrade_msg_extension_native'), core_output)
+            self.assertNotIn(self.t('upgrade_msg_prerequisite_ltree_check'), core_output)
+
     def test_cli_select_all_uses_only_configured_plugins(self):
         cases = (
             (['plugins', '--all'], 'plugins', None),
@@ -553,6 +676,22 @@ class UpgradeCliTests(InterfaceFixture):
 
 
 class UpgradeTuiTests(InterfaceFixture):
+    def _mixed_ltree_plan(self, evidence):
+        from netbox_ops.upgrade_git import PinnedStage
+        from netbox_ops.upgrade_preflight import review_plan_dependencies
+
+        installed = replace(self.installation, version='4.7.3')
+        self.context = replace(self.context, installation=installed, tags=('v4.7.3',), redis='5.0')
+        (installed.root / 'requirements.txt').write_text('Django==5.2.6\n')
+        (installed.root / 'local_requirements.txt').write_text('example-plugin==1.0.0\n')
+        plan = self.build('plugins', None, {'example-plugin': '2.0.0'})
+        probe = Mock(return_value=evidence)
+        reviewed = review_plan_dependencies(
+            plan, self.cfg, pin=Mock(return_value=(PinnedStage('4.7.3', 'a' * 40),)), ltree_probe=probe,
+        )
+        probe.assert_called_once_with(self.cfg, installed)
+        return reviewed
+
     def _target_model(self):
         from netbox_ops.upgrade_targets import TargetModel
 
@@ -2261,6 +2400,69 @@ class UpgradeTuiTests(InterfaceFixture):
         self.assertNotIn('ltree', dashboard._actions())
         self.assertFalse(dashboard._enabled('ltree'))
 
+    def test_exact_details_keep_mixed_redis_and_ltree_actions_with_their_findings(self):
+        for language in LANGUAGES:
+            for port in (None, 5432):
+                with self.subTest(language=language, port=port):
+                    plan = self._mixed_ltree_plan(LtreeEvidence(
+                        'permission', ('Synthetic role observation',), 'synthetic-db', port))
+                    self.assertEqual(len(plan.blockers), 2)
+                    self.assertTrue(plan.requires_strong_confirmation)
+                    unrelated = 'Independent dependency blocker'
+                    dashboard, menu = self._dashboard(language=language)
+                    model = dashboard.model
+                    model.accept(model.evaluate(model.request('listing', 'example-plugin')))
+                    model.select('example-plugin', '2.0.0')
+                    dashboard.plan = replace(plan, blockers=(*plan.blockers, unrelated))
+                    dashboard.plan_selection = dashboard.model.selection
+                    self.assertTrue(dashboard._plan_matches())
+
+                    rows = dashboard._rows()
+                    groups = dashboard._issue_groups(rows, None, dashboard._plan_lines())
+                    text = [summary for (summary, _), _, _ in groups]
+                    redis_name = menu.t('upgrade_msg_prerequisite_redis')
+                    redis_groups = [group for group in groups if redis_name in group[0][0]]
+                    ltree_groups = [group for group in groups if 'ltree' in group[0][0]]
+                    self.assertEqual(len(redis_groups), 1)
+                    self.assertEqual(len(ltree_groups), 1)
+                    redis, ltree = redis_groups[0], ltree_groups[0]
+                    self.assertIn('5.0 / >= 6.0', redis[0][0])
+                    self.assertEqual([line for line, _ in redis[1]], [menu.t('upgrade_action_prerequisite_redis')])
+                    self.assertIn(menu.t('upgrade_msg_extension_permission'), [line for line, _ in ltree[1]])
+                    self.assertIn('Synthetic role observation', [line for line, _ in ltree[2]])
+                    hint = menu.t('ut_ltree_review_from_plan')
+                    self.assertEqual([line for _, guide, _ in groups for line, _ in guide].count(hint), int(port is not None))
+                    self.assertEqual(hint in [line for line, _ in ltree[1]], port is not None)
+                    self.assertEqual(dashboard._enabled('ltree'), port is not None)
+                    self.assertIn(unrelated, text)
+                    self.assertFalse(dashboard._enabled('execute'))
+                    self.assertEqual(_fingerprint(plan), plan.fingerprint)
+                    dashboard.model.reset()
+                    self.assertFalse(dashboard._plan_matches())
+                    self.assertFalse(dashboard._enabled('ltree'))
+
+    def test_exact_details_keep_specific_ltree_connection_blockers(self):
+        from netbox_ops.upgrade_messages import UpgradeMessage, diagnostic_prefix
+
+        auth = diagnostic_prefix('migration',
+                                 UpgradeMessage('database authentication failed', 'probe_authentication'))
+        plan = self._mixed_ltree_plan(LtreeEvidence('unknown', (auth,), migration_configuration_failed=True))
+        for language in LANGUAGES:
+            dashboard, menu = self._dashboard(language=language)
+            model = dashboard.model
+            model.accept(model.evaluate(model.request('listing', 'example-plugin')))
+            model.select('example-plugin', '2.0.0')
+            dashboard.plan = plan
+            dashboard.plan_selection = model.selection
+            overview, folds, _ = dashboard._report(dashboard._rows()[0])
+            self.assertTrue(any(menu.t('upgrade_msg_probe_authentication') in line and style == 'failure'
+                                for line, style in overview))
+            status = menu.t('upgrade_ltree_unknown')
+            ltree, = [index for index, (line, _) in enumerate(overview) if f'ltree: {status}' in line]
+            self.assertIn(menu.t('upgrade_msg_probe_authentication'), str(folds[ltree]))
+            self.assertFalse(dashboard._enabled('ltree'))
+            self.assertFalse(dashboard._enabled('execute'))
+
     def test_plan_review_prioritizes_blockers_and_keeps_evidence_separate(self):
         for language in LANGUAGES:
             for dimensions in ((16, 50), (34, 140)):
@@ -2376,8 +2578,10 @@ class UpgradeTuiTests(InterfaceFixture):
             overview, folds, focus = dashboard._report(dashboard._rows()[0])
             details = [line for line, _ in overview]
             self.assertEqual(details[focus], 'Exact compatibility blocker')
-            self.assertEqual(details[focus + 1], menu.t('ut_pin_review_from_plan'))
-            self.assertIn(menu.t('upgrade_local_action_review_pin'), str(folds[focus]))
+            pin = next(index for index, line in enumerate(details) if menu.t('upgrade_local_action_review_pin') in line)
+            self.assertNotEqual(details[focus + 1], menu.t('ut_pin_review_from_plan'))
+            self.assertEqual(details[pin + 1], menu.t('ut_pin_review_from_plan'))
+            self.assertIn(pin, folds)
             self.assertIn(warning, details)
             self.assertTrue(any(menu.t('migration_headline_gap') in line for line in details))
             dashboard.model.reset()
@@ -2516,6 +2720,9 @@ class UpgradeTuiTests(InterfaceFixture):
                                       (16, 50), (30, 120),
                                       (16, 50), (16, 50), (45, 160), (45, 160),
                                       *((16, 50), (30, 120)) * 3,
+                                      (16, 50), (30, 120),
+                                      (16, 50), (16, 50), (30, 120), (30, 120),
+                                      (16, 50), (30, 120), (16, 50), (30, 120),
                                       (30, 120), (30, 120)])
                     low, peak = frames[-2:]
                     self.assertEqual((low['scenario'], peak['scenario']), ('pulse', 'pulse'))
@@ -2587,6 +2794,40 @@ class UpgradeTuiTests(InterfaceFixture):
                             print(f"Actual report capture: {language} {frame['width']}x{frame['height']} "
                                   f"{frame['scenario']} color={frame['color']}\n"
                                   + '\n'.join(line for page in frame['pages'] for line in page))
+                            continue
+                        if frame['scenario'].startswith('review-'):
+                            body = [line.strip() for page in frame['pages'] for line in page[3:-3]]
+                            joined = ' '.join(body)
+                            crossing = frame['scenario'] == 'review-crossing'
+                            self.assertEqual('NetBox 4.7:' in ' '.join(lines), crossing)
+                            self.assertIn(t('upgrade_msg_extension_installed').split('.')[0],
+                                          ' '.join(joined.split()))
+                            self.assertIn('version-4.7', ''.join(body))
+                            self.assertEqual('version-4.4' in ''.join(body), crossing)
+                            if frame['width'] == 50:
+                                self.assertGreater(len(frame['pages']), 1)
+                            continue
+                        if frame['scenario'] in ('ltree-guidance', 'mixed-redis-ltree'):
+                            body = {}
+                            mixed = frame['scenario'] == 'mixed-redis-ltree'
+                            for page in frame['pages'][3 if mixed else 2:]:
+                                offset = page[-3].partition('-')[0].strip()
+                                start = int(offset) if offset.isdigit() else 1
+                                body.update((index, line.strip()) for index, line in enumerate(page[3:-3], start))
+                            joined = ' '.join(body[index] for index in sorted(body))
+                            self.assertIn(t('upgrade_ltree_permission'), joined)
+                            self.assertIn(t('upgrade_msg_extension_permission'), joined)
+                            observation = ('Synthetic role observation' if mixed else
+                                           'Synthetic service and migration role observation')
+                            self.assertIn(observation, joined)
+                            hint = t('ut_ltree_review_from_plan')
+                            self.assertEqual(joined.count(hint), int(frame.get('admin', False)))
+                            if mixed:
+                                self.assertEqual(joined.count(t('upgrade_msg_prerequisite_redis')), 1)
+                                self.assertIn('5.0 / >= 6.0', ' '.join(joined.split()))
+                                if frame['admin']:
+                                    self.assertLess(joined.index(t('upgrade_ltree_permission')), joined.index(hint))
+                                    self.assertLess(joined.index(hint), joined.index(observation))
                             continue
                         if frame['scenario'].startswith('worktree-'):
                             self.assertIn(t('ut_key_continue'), lines[-1])

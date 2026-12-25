@@ -17,7 +17,9 @@ from .tui import move_action_focus, move_selection, safe_text, task_marker
 from .upgrade_diagnostics import (
     ReleaseCatalogueError, discovery_error_rows, netbox_path_lines, release_catalogue_lines,
 )
-from .upgrade_discovery import LTREE_PREREQUISITE, UpgradeDiscoveryError, inspect_git_installation, redis_binary_match
+from .upgrade_discovery import (
+    LTREE_PREREQUISITE, REQUIREMENTS_SOURCE, UpgradeDiscoveryError, inspect_git_installation, redis_binary_match,
+)
 from .upgrade_messages import UpgradeMessage, diagnostic_error_message, render_upgrade_evidence, render_upgrade_message
 from .upgrade_plan import NetBoxPathError, NetBoxPathReason, UpgradePlanError
 from .upgrade_runtime import LtreeObservation
@@ -26,7 +28,10 @@ from .upgrade_targets import (
     TargetRow, TargetSelection, TargetSnapshot, core_ready, deferred_plugin, discover_target_context,
 )
 from .plugin_upgrade_paths import path_heading, path_importance, path_lines
-from .upgrade_ui import make_plan, summary_lines
+from .upgrade_ui import (
+    DATABASE_UPGRADE_GUIDE, ltree_action_review, ltree_guidance, make_plan, prerequisite_action, review_warnings,
+    summary_lines,
+)
 
 if TYPE_CHECKING:
     from .config import Configuration
@@ -585,25 +590,82 @@ class UpgradeDashboard:
         name = self._message(item.name)
         return f'[{status}]  {name}  {item.installed or "?"} / {required}  ·  NetBox {stage}', 'status_' + style
 
-    def _exact_issues(self):
+    def _exact_issues(self, checks=()):
         plan, t = self.plan, self.t
-        lines = [(self._message(blocker), 'failure') for blocker in dict.fromkeys(plan.blockers)]
+
+        def runtime_key(message):
+            key = getattr(message, 'key', None)
+            if key in ('plan_prerequisite_blocked', 'plan_prerequisite_unknown'):
+                return key, message.params
+            return None
+
+        def ltree_key(message):
+            if getattr(message, 'key', None) == 'prefix':
+                scope = dict(message.params)
+                detail = scope['message']
+                if getattr(detail, 'key', None) == 'prefix':
+                    return scope['prefix'], getattr(dict(detail.params)['message'], 'key', None)
+            return None
+
+        runtime_findings = set()
+        for stage in plan.stages:
+            rendered = set()
+            for item in stage.prerequisites:
+                action = prerequisite_action(item.name, item.status, t)
+                if not action:
+                    continue
+                rendered.add((item.name.key, item.status))
+                title, _ = self._report_check(stage.netbox_version, item)
+                style = 'failure' if item.status == 'blocked' else 'warning'
+                yield ((title, style), [(action, 'muted')],
+                       [(self._message(item.detail), 'muted'), (REQUIREMENTS_SOURCE, 'muted')])
+            for message in (*stage.blockers, *stage.warnings):
+                if key := runtime_key(message):
+                    name = dict(message.params)['name']
+                    if (getattr(name, 'key', None), key[0].removeprefix('plan_prerequisite_')) in rendered:
+                        runtime_findings.add(key)
+
+        # Match the preflight diagnostic key and exact scope. Other scoped
+        # blockers, including credential/configuration errors, stay visible.
+        ltree_causes = {
+            'missing': 'preflight_extension_files', 'permission': 'preflight_extension_privileges',
+            'unusable': 'preflight_extension_schema', 'mismatch': 'preflight_extension_target',
+            'available': 'preflight_extension_plugins', 'unknown': 'preflight_extension_unknown',
+        }
+        ltree_findings = set()
+        admin_review = self._ltree_action_review()
+        core_stages = {stage.netbox_version for stage in plan.stages if stage.kind == 'netbox'}
+        for review in plan.dependency_reviews:
+            if review.ltree in ('not-required', 'installed'):
+                continue
+            scope = f'NetBox {review.version}'
+            core_stage = review.version in core_stages
+            status = t('upgrade_ltree_' + review.ltree)
+            guidance = [(ltree_guidance(review.ltree, t, core=core_stage), 'muted')]
+            if review is admin_review:
+                guidance.append((t('ut_ltree_review_from_plan'), 'title'))
+            technical = [(self._message(detail), 'muted') for detail in review.ltree_details]
+            if cause := ltree_causes.get(review.ltree):
+                ltree_findings.add((scope, cause))
+            style = 'warning' if review.ltree == 'available' and core_stage else 'failure'
+            yield (f'{scope} · ltree: {status}', style), guidance, [*technical, (DATABASE_UPGRADE_GUIDE, 'muted')]
+
+        for blocker in plan.blockers:
+            if ltree_key(blocker) not in ltree_findings and runtime_key(blocker) not in runtime_findings:
+                yield (self._message(blocker), 'failure'), (), checks
+        pins = self._correctable_pins()
         for review in plan.dependency_reviews:
             for item in review.local_diagnostics:
-                lines.append((t('upgrade_local_diagnostic', name=item.name, declared=item.declaration,
-                                installed=item.installed or '?', stage=item.stage,
-                                reason=t('upgrade_local_' + item.reason),
-                                action=t('upgrade_local_action_' + item.action.replace('-', '_'))), 'failure'))
-        lines.extend((self._message(warning), 'warning') for warning in dict.fromkeys(plan.warnings))
-        return lines
-
-    def _corrective_actions(self):
-        actions = []
-        if self._correctable_pins():
-            actions.append((self.t('ut_pin_review_from_plan'), 'warning'))
-        if self._ltree_action_review() is not None:
-            actions.append((self.t('ut_ltree_review_from_plan'), 'title'))
-        return actions
+                title = t('upgrade_local_diagnostic', name=item.name, declared=item.declaration,
+                          installed=item.installed or '?', stage=item.stage,
+                          reason=t('upgrade_local_' + item.reason),
+                          action=t('upgrade_local_action_' + item.action.replace('-', '_')))
+                guidance = [(t('ut_pin_review_from_plan'), 'warning')] if item.name in pins else ()
+                pins.discard(item.name)
+                yield (title, 'failure'), guidance, checks
+        for warning in review_warnings(plan):
+            if runtime_key(warning) not in runtime_findings:
+                yield (self._message(warning), 'warning'), (), checks
 
     def _plan_lines(self):
         t = self.t
@@ -612,8 +674,8 @@ class UpgradeDashboard:
             return self._overview_lines(inventory=inventory)
         lines = [self._readiness()]
         plan = self.plan
-        if findings := self._exact_issues():
-            lines.extend([(t('ut_required_actions'), 'section'), *findings, *self._corrective_actions()])
+        if findings := [summary for summary, _, _ in self._exact_issues()]:
+            lines.extend([(t('ut_required_actions'), 'section'), *findings])
         lines.extend((self._message(detail), 'muted') for detail in plan.migration_environment_details)
         lines.append((t('ut_validation'), 'section'))
         reviews = {review.version: review for review in plan.dependency_reviews}
@@ -994,8 +1056,8 @@ class UpgradeDashboard:
         elif self._plan_matches():
             if self.plan.blockers:
                 reason = (self._message(self.plan.blockers[0]), 'failure')
-            elif self.plan.warnings:
-                reason = (self._message(self.plan.warnings[0]), 'warning')
+            elif warnings := review_warnings(self.plan):
+                reason = (self._message(warnings[0]), 'warning')
             elif advisory := self._material_plan_path():
                 reason = (path_heading(advisory, t, compact=True), 'warning')
         elif self.snapshot is not None and self.model is not None and self.snapshot.selection == self.model.selection:
@@ -1140,9 +1202,7 @@ class UpgradeDashboard:
         elif self.error and not inventory:
             issue((self.error, 'failure'), self._overview_lines(), [(t('ut_discovery_failed_retry'), 'muted')])
         if self._plan_matches():
-            actions = self._corrective_actions() or [(t('ut_see_targets'), 'muted')]
-            for finding in self._exact_issues():
-                issue(finding, checks, actions)
+            issues.extend(self._exact_issues(checks))
         elif snapshot:
             if local:
                 facts = self._local_report(core, local)
@@ -1173,9 +1233,21 @@ class UpgradeDashboard:
                     prefix = '' if component is aggregate else self._name(component.component) + ' · '
                     finding = self._finding_lines(component, item, prefix=prefix, include_source=False)
                     if finding:
-                        issue(finding[0], self._report_finding(component, item),
-                              finding[1:] or ([] if self._ltree_missing(component, item)
-                                              else [(t('ut_see_targets'), 'muted')]))
+                        action = prerequisite_action(kind, 'blocked' if item.status == 'blocks' else 'unknown', t)
+                        technical = self._report_finding(component, item)
+                        if action:
+                            technical.append((REQUIREMENTS_SOURCE, 'muted'))
+                        if kind in (LTREE_PREREQUISITE, 'ltree_diagnostic'):
+                            technical.append((DATABASE_UPGRADE_GUIDE, 'muted'))
+                            if kind == 'ltree_diagnostic' and component.assessment.ltree is not None:
+                                if component.assessment.ltree.status == 'unknown':
+                                    action = ltree_guidance('unknown', t, core=False)
+                        guidance = finding[1:]
+                        if action:
+                            guidance.append((action, 'muted'))
+                        if not guidance and kind not in (LTREE_PREREQUISITE, 'ltree_diagnostic'):
+                            guidance.append((t('ut_see_targets'), 'muted'))
+                        issue(finding[0], technical, guidance)
         paths = (self.plan.plugin_paths if self._plan_matches() else
                  [component.plugin_path for component in rows if component.plugin_path])
         for path in paths:
@@ -1305,16 +1377,7 @@ class UpgradeDashboard:
         return ({item.name for item in diagnostics if item.action == 'review-pin'} - manual) & eligible
 
     def _ltree_action_review(self):
-        if not self._plan_matches():
-            return None
-        reviews = [item for item in self.plan.dependency_reviews if item.ltree != 'not-required']
-        if not reviews or any(item.ltree != 'permission' or item.ltree_admin_port is None for item in reviews):
-            return None
-        first = reviews[0]
-        if any((item.ltree_identity, item.ltree_admin_port, item.ltree_details) !=
-               (first.ltree_identity, first.ltree_admin_port, first.ltree_details) for item in reviews):
-            return None
-        return first
+        return ltree_action_review(self.plan) if self._plan_matches() else None
 
     def _review_ltree(self, pool):
         from .upgrade_ltree import apply_ltree_review, build_ltree_review, ltree_review_lines

@@ -49,7 +49,11 @@ plugin pins and supported local declarations for each stage. Target Git requirem
 temporary storage without checking out the live installation. The plan shows
 resolved package version changes, conflicts and uncertainty, and binds the
 review to its fingerprint. For NetBox 4.7 and later it also checks PostgreSQL
-`ltree` availability and privileges without creating the extension.
+`ltree` usability and, when needed, whether the core migration can create it.
+
+The review links the official NetBox notes for the installed, intervening and
+target minor series. Read the changes after the installed patch through the
+target, including relevant changes to API clients, scripts and plugins.
 
 A confirmed dependency conflict or incomplete dependency resolution blocks
 execution. An uncertain plugin compatibility declaration can still require
@@ -89,7 +93,10 @@ database, service and migration contexts. It distinguishes installed/usable,
 available/installable, missing extension files, insufficient permissions,
 unusable schema/type and mismatched or unverified connections. The normal
 path lets the upstream migration create the extension when the migration
-role can do so. Execution verifies usability before restarting writers.
+role can do so. An installed and usable extension needs no additional
+creation privileges. Plugin-only upgrades require it to be installed and
+usable. Execution verifies usability before restarting writers. See the
+[NetBox database permissions guidance](https://netboxlabs.com/docs/netbox/installation/upgrading/#verify-database-permissions).
 
 For a supported local database where the migration role cannot create the
 extension, preview the narrow administrative action:
@@ -117,6 +124,13 @@ backup and actual extension state before retrying; no automatic rollback
 is performed.
 
 ## Execution and recovery
+
+When moving from an earlier release across NetBox 4.7.0, allow extra
+maintenance time for hierarchy migration, database locks and cache rebuild.
+These migrations are effectively irreversible. Recovery requires the verified
+pre-upgrade backup and saved configuration because reverting the code leaves
+the migrated database in place. See the
+[NetBox 4.7 release notes](https://netboxlabs.com/docs/netbox/release-notes/version-4.7).
 
 The executor holds the shared operation lock, creates a persistent pending
 marker and stops only NetBox writers. It captures and verifies a combined

@@ -16,11 +16,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from netbox_ops.i18n import Translator
-from netbox_ops.plugin_compatibility import CompatibilityEvidence
+from netbox_ops.plugin_compatibility import CompatibilityEvidence, DependencyPreflight
 from netbox_ops.tui import CursesMenu
 from netbox_ops.upgrade_dashboard import UpgradeDashboard
 from netbox_ops.upgrade_discovery import GitWorktreeBlocker, Prerequisite, check_prerequisites
 from netbox_ops.upgrade_messages import UpgradeMessage
+from netbox_ops.upgrade_plan import StageDependencyReview
 from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
 from netbox_ops.upgrade_targets import ReleaseAvailability, TargetAssessment, TargetRow, TargetSnapshot, deferred_plugin
 from tests.upgrade.test_upgrade_ui import UpgradeTuiTests
@@ -42,7 +43,7 @@ def capture(screen, language):
                             TargetAssessment('warning', 'verified')) for i in range(1, 25)))
         dashboard.cursor = 24
         result = []
-        def report_pages(*, expand=None):
+        def report_pages(*, expand=None, review=None):
             pages = []
 
             class Window:
@@ -53,17 +54,24 @@ def capture(screen, language):
                     lines = [screen.instr(y, 0).decode().rstrip() for y in range(screen.getmaxyx()[0])]
                     pages.append(lines)
                     assert len(pages) < 60
-                    if expand and len(pages) == 1:
-                        return curses.KEY_DOWN
-                    if expand and len(pages) == 2:
+                    if expand == 'focused' and len(pages) == 1:
                         return 10
-                    if expand and len(pages) == 3:
+                    if expand == 'focused' and len(pages) == 2:
+                        return curses.KEY_HOME
+                    if expand is True and len(pages) == 1:
+                        return curses.KEY_DOWN
+                    if expand is True and len(pages) == 2:
+                        return 10
+                    if expand is True and len(pages) == 3:
                         return curses.KEY_HOME
                     match = re.fullmatch(r'\s*\d+-(\d+)/(\d+)', lines[-3])
                     return curses.KEY_NPAGE if match and match[1] != match[2] else 27
 
             with patch.object(menu, 'stdscr', Window()):
-                dashboard._details(dashboard._rows()[0])
+                if review is None:
+                    dashboard._details(dashboard._rows()[0])
+                else:
+                    assert not menu._execute_reviewed_upgrade(dashboard.title, fixture.cfg, 'netbox', review)
             return pages
 
         with patch.object(dashboard, '_rows', return_value=rows):
@@ -234,7 +242,51 @@ def capture(screen, language):
                             frame['status_color'] = screen.inch(y, line.index('●') + 2) & curses.A_COLOR
                             frame['value_color'] = screen.inch(y, line.index('>=')) & curses.A_COLOR
                         result.append(frame)
+        fixture.context = replace(fixture.context, tags=('v4.7.3', 'v4.7.2', *fixture.context.tags))
+        plan = fixture.build(target='4.7.3')
+        dependency = StageDependencyReview('4.7.3', 'a' * 40, 'b' * 64, (),
+                                           DependencyPreflight('passed', 'fixture', True), (), 'installed')
+        plan = replace(plan, dependency_reviews=(dependency,))
+        dashboard._discovery_screen = None
+        dashboard.model = fixture._target_model()
+        dashboard.model.select(None, '4.7.3')
+        dashboard.plan_selection = dashboard.model.selection
+        dashboard.plan = replace(plan, blockers=('PostgreSQL ltree: migration role cannot create the extension',),
+                                 dependency_reviews=(replace(dependency, ltree='permission',
+                                     ltree_details=('Synthetic service and migration role observation',)),))
+        dashboard.snapshot = None
+        for h, w in ((16, 50), (30, 120)):
+            curses.resizeterm(h, w)
+            assert dashboard._plan_matches()
+            pages = report_pages(expand='focused')
+            result.append(dict(scenario='ltree-guidance', height=h, width=w, color=bool(menu.colors),
+                               lines=pages[0], pages=pages))
+        dashboard._invalidate_plan()
+        fixture.context = replace(fixture.context,
+                                  installation=replace(fixture.installation, version='4.7.2'))
+        patch_plan = replace(fixture.build(target='4.7.3'), dependency_reviews=(dependency,))
+        for h, w in ((16, 50), (30, 120)):
+            curses.resizeterm(h, w)
+            for name, reviewed in (('review-crossing', plan), ('review-patch', patch_plan)):
+                pages = report_pages(review=reviewed)
+                result.append(dict(scenario=name, height=h, width=w, color=bool(menu.colors),
+                                   lines=pages[0], pages=pages))
+        for port in (None, 5432):
+            dashboard.plan = fixture._mixed_ltree_plan(LtreeEvidence(
+                'permission', ('Synthetic role observation',), 'synthetic-db', port))
+            model = dashboard.model = fixture._target_model()
+            assert model.accept(model.evaluate(model.request('listing', 'example-plugin')))
+            model.select('example-plugin', '2.0.0')
+            dashboard.plan_selection = model.selection
+            assert dashboard._plan_matches() and not dashboard._enabled('execute')
+            for h, w in ((16, 50), (30, 120)):
+                curses.resizeterm(h, w)
+                pages = report_pages(expand=True)
+                result.append(dict(scenario='mixed-redis-ltree', height=h, width=w, color=bool(menu.colors),
+                                   admin=port is not None, lines=pages[0], pages=pages))
+        dashboard._invalidate_plan()
         dashboard.model, dashboard.snapshot = clean_model, clean_snapshot
+        dashboard._discovery_screen = 'full'
         dashboard._discovery_states['inventory'] = 'done'
         dashboard.future = Future()
         dashboard._discovery_states.update(releases='running', suggestions='pending', assessment='pending')
