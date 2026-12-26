@@ -6,6 +6,11 @@
 - Keep changes focused, preserve existing work and reuse project patterns. Write documentation and PR text in English. Keep EN and PT-PT application messages aligned and consult the [TUI conventions](docs/TUI_UX.md) for terminal UI changes.
 - Start with the affected files and their direct callers or tests. Read linked documents as needed for the task and inspect relevant sections of long files.
 
+## Task ownership
+
+- Keep investigation, implementation, testing, self-review and PR follow-up in the session that received the request. Use the existing issue or PR for context and check its current revision and CI before repeating work. Follow CONTRIBUTING.md for review requirements.
+- Transfer work only at the maintainer's request or when the session cannot continue. Record the branch, recoverable revision, checks, open questions and next action once. On resumption verify the remote state and confirm the previous session has stopped editing. A checkpoint grants no additional authority.
+
 ## Engineering principles
 
 - **KISS:** choose the simplest solution that meets the concrete requirement. Prefer mature distribution, operating-system, standard-library and existing project mechanisms over custom substitutes.
