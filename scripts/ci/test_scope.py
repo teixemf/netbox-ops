@@ -16,6 +16,8 @@ VM_WORKFLOWS = {
     '.github/workflows/vm-netbox-integration.yml': 'baseline',
 }
 VM_FIXTURES = {
+    'scripts/ci/cross_minor_metadata.py': 'netbox',
+    'scripts/ci/migration-environment-e2e.py': 'netbox',
     'scripts/ci/netbox-vm-upgrade-e2e.sh': 'netbox',
     'scripts/ci/rocky_ci_trust.py': 'netbox',
     'scripts/ci/rocky-vm-host.sh': 'netbox',
@@ -42,6 +44,8 @@ SELF_UPGRADE_MODULES = frozenset({
 })
 NETBOX_UPGRADE_MODULES = frozenset({
     'plugin_compatibility', 'plugin_inventory', 'plugin_pin_ui', 'plugin_upgrade',
+    'plugin_evidence', 'plugin_migration_artifacts', 'plugin_migrations', 'plugin_upgrade_paths',
+    'upgrade_dashboard', 'upgrade_ltree', 'upgrade_messages', 'upgrade_targets', 'upgrade_tui',
     'upgrade_checkout', 'upgrade_combined', 'upgrade_diagnostics',
     'upgrade_discovery', 'upgrade_execution', 'upgrade_git', 'upgrade_health',
     'upgrade_orchestration', 'upgrade_plan', 'upgrade_preflight', 'upgrade_process',
@@ -91,31 +95,53 @@ def file_scope(path: str) -> frozenset[str]:
         return VMS | {'unit', 'package'}
     if path in {'netbox_ops/backups.py', 'netbox_ops/restore_environment.py'}:
         return frozenset({'unit', 'postgres', 'netbox', 'baseline'})
-    if path in NETBOX_UPGRADE_PATHS:
+    if path in NETBOX_UPGRADE_PATHS or path == 'netbox_ops/tui.py':
         return frozenset({'unit', 'netbox'})
-    if path in {'netbox_ops/cli.py', 'netbox_ops/tui.py', 'netbox_ops/menu.py'}:
+    if path in {'netbox_ops/cli.py', 'netbox_ops/menu.py'}:
         return VMS | {'unit'}
     # The English CLI and translation runtime are exercised by all VM suites.
     if path in {'netbox_ops/i18n.py', 'netbox_ops/i18n/en.json'}:
         return VMS | {'unit'}
+    if path in {'netbox_ops/nginx_tls.py', 'netbox_ops/tls_inputs.py', 'netbox_ops/tls_upload.py'}:
+        return frozenset({'unit'})
     if path in {'netbox_ops/journal.py', 'netbox_ops/i18n/pt.json'}:
         return frozenset({'unit'})
     # New or unclassified files must never silently reduce coverage.
     return ALL
 
 
-def select(paths: list[str]) -> frozenset[str]:
-    return frozenset().union(*(file_scope(path) for path in paths))
+def english_scope(base: str) -> frozenset[str]:
+    """Only narrow changes confined to the TLS or upgrade UI catalog keys."""
+    path = 'netbox_ops/i18n/en.json'
+    before, after = (
+        json.loads(subprocess.check_output(['git', 'show', f'{rev}:{path}']))
+        for rev in (base, 'HEAD')
+    )
+    for catalog in (before, after):
+        if not isinstance(catalog, dict) or not all(isinstance(v, str) for v in catalog.values()):
+            raise ValueError('Invalid English catalog')
+    suites = {'unit'}
+    for key in before.keys() | after.keys():
+        if before.get(key) == after.get(key):
+            continue
+        if key.startswith('ut_'):
+            suites.add('netbox')
+        elif not key.startswith(('tls_', 'nbo_stage_tls_')):
+            return file_scope(path)
+    return frozenset(suites)
 
 
-def explain_selection(paths: list[str]) -> frozenset[str]:
+def select(paths: list[str], base: str | None = None) -> frozenset[str]:
+    result = set()
     for path in sorted(set(paths)):
-        selected = file_scope(path)
+        selected = (english_scope(base) if base and path == 'netbox_ops/i18n/en.json'
+                    else file_scope(path))
+        result.update(selected)
         suites = ', '.join(sorted(selected)) or 'lightweight checks only'
         print(f'Changed path {path!r}: {suites}')
     if not paths:
         print('No changed paths found')
-    return select(paths)
+    return frozenset(result)
 
 
 def changed_paths(base: str) -> list[str]:
@@ -138,12 +164,13 @@ def event_scope(event: str, payload: dict, ref: str) -> frozenset[str]:
         if base['ref'] != 'main':
             print('Full scope: pull request does not target an integration branch')
             return ALL
-        return explain_selection(changed_paths(base['sha']))
-    if event == 'push' and ref == 'refs/heads/main':
-        return explain_selection(changed_paths(payload['before']))
-    # Release workflow calls, manual/scheduled runs and unknown events are full.
-    print(f'Full scope: event {event!r} on {ref!r}')
-    return ALL
+        revision = base['sha']
+    elif event == 'push' and ref == 'refs/heads/main':
+        revision = payload['before']
+    else:
+        print(f'Full scope: event {event!r} on {ref!r}')
+        return ALL
+    return select(changed_paths(revision), revision)
 
 
 def main() -> None:

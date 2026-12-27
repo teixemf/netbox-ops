@@ -128,10 +128,43 @@ class TestScope(unittest.TestCase):
                 self.assertEqual(scope.file_scope(path), scope.VMS | {'unit'})
         self.assertEqual(scope.file_scope('netbox_ops/i18n/pt.json'), {'unit'})
 
+    def test_tls_and_upgrade_paths(self):
+        tls = ['netbox_ops/nginx_tls.py', 'netbox_ops/tls_inputs.py',
+               'netbox_ops/tls_upload.py', 'tests/test_nginx_tls.py']
+        self.assertEqual(scope.select(tls), {'unit'})
+        for path in ('netbox_ops/tui.py', 'netbox_ops/upgrade_dashboard.py',
+                     'netbox_ops/plugin_upgrade_paths.py', 'scripts/ci/cross_minor_metadata.py',
+                     'scripts/ci/migration-environment-e2e.py'):
+            with self.subTest(path=path):
+                self.assertEqual(scope.select(tls + [path]), {'unit', 'netbox'})
+        self.assertEqual(scope.select(tls + ['netbox_ops/config.py']), scope.ALL)
+
+    def test_catalog_changes_use_event_base_and_combine_with_other_paths(self):
+        path = 'netbox_ops/i18n/en.json'
+        base = 'a' * 40
+        for after, expected in (
+            (b'{"tls_new":"new"}', {'unit'}),
+            (b'{"ut_title":"new"}', {'unit', 'netbox'}),
+            (b'{"tls_new":"new","shared":"new"}', scope.VMS | {'unit'}),
+        ):
+            with self.subTest(after=after), patch.object(
+                scope, 'changed_paths', return_value=[path, 'tests/integration/run_postgres.sh']
+            ), patch.object(scope.subprocess, 'check_output',
+                            side_effect=[b'{"tls_old":"old"}', after]) as git:
+                selected = scope.event_scope('push', {'before': base}, 'refs/heads/main')
+                self.assertEqual(selected, expected | {'postgres'})
+                self.assertEqual(git.call_args_list[0].args[0], ['git', 'show', f'{base}:{path}'])
+                self.assertEqual(git.call_args_list[1].args[0], ['git', 'show', f'HEAD:{path}'])
+
+    def test_invalid_catalog_triggers_full_scope_fallback(self):
+        with patch.object(scope.subprocess, 'check_output', side_effect=[b'{}', b'[]']):
+            with self.assertRaises(ValueError):
+                scope.english_scope('a' * 40)
+
     def test_explanation_includes_each_changed_path(self):
         paths = ['docs/NETBOX_UPGRADE.md', 'netbox_ops/upgrade_plan.py']
         with patch('sys.stdout', new_callable=io.StringIO) as output:
-            self.assertEqual(scope.explain_selection(paths), {'unit', 'netbox'})
+            self.assertEqual(scope.select(paths), {'unit', 'netbox'})
         self.assertIn("Changed path 'docs/NETBOX_UPGRADE.md': lightweight checks only",
                       output.getvalue())
         self.assertIn("Changed path 'netbox_ops/upgrade_plan.py': netbox, unit",
