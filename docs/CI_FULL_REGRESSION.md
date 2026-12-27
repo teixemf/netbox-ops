@@ -8,7 +8,7 @@ After the workflow reaches the default branch, open Actions > Full regression > 
 
 ## Schedule
 
-The initial schedule is Sunday at 03:37 UTC, weekly, on the default branch (`main`). GitHub schedules are best effort and may be delayed or disabled for inactive public repositories. A passing scheduled run validates only its tested revision, not a later release candidate. Use manual dispatch when additional evidence is needed and retain the exact-revision release gates in RELEASING.md.
+The initial schedule is Sunday at 03:37 UTC, weekly, on the default branch (`main`). GitHub schedules are best effort and may be delayed or disabled for inactive public repositories. Use [the release policy](RELEASING.md) to check whether a scheduled run covers the release candidate. Dispatch manually when additional evidence is required.
 
 The five upgrade VM scenarios alone used about 65 minutes of aggregate VM time in PR #160 (https://github.com/teixemf/netbox-ops/actions/runs/45634453006), excluding setup and other jobs. Start weekly rather than nightly; review runner usage, failure history and overlap after representative runs. The full regression workflow is not triggered by every PR. Its concurrency group is separate from regular VM checks so a scheduled run cannot cancel an existing release validation.
 
