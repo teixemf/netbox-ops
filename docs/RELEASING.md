@@ -72,4 +72,4 @@ If a release causes problems, stop deployment and prepare a corrective patch. Do
 
 ## GitHub settings
 
-Protect `main` by requiring PRs and passing CI, prohibiting force pushes and deletion, and permitting squash merges for normal changes. Keep review requirements practical for a solo-maintained project. The maintainer must authorize each integration and release. Branch protection must be configured in GitHub settings; this document does not enable it.
+Protect `main` by requiring PRs and passing CI, prohibiting force pushes and deletion, and permitting squash merges for normal changes. Keep review requirements practical for a solo-maintained project. Squash merge in-scope PRs after applicable CI, review and branch protection requirements are satisfied. The maintainer must expressly authorize release publication. Branch protection must be configured in GitHub settings; this document does not enable it.
