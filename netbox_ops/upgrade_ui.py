@@ -29,7 +29,7 @@ from .upgrade_diagnostics import (
 )
 from .upgrade_discovery import (
     LTREE_PREREQUISITE, GitNetBoxInstallation, GitWorktreeBlocker, UpgradeDiscoveryError, check_prerequisites,
-    inspect_git_installation, inspect_git_inventory, require_clean_worktree,
+    inspect_git_installation, inspect_git_inventory, require_clean_worktree, reviewed_python_range,
 )
 from .upgrade_execution import ExecutionApproval, UpgradeExecutionError
 from .upgrade_git import OFFICIAL_REMOTE
@@ -38,12 +38,13 @@ from .upgrade_orchestration import (
     execute_combined_upgrade, execute_netbox_upgrade, execute_plugin_upgrade,
 )
 from .plugin_upgrade_paths import PluginPathReview, path_lines
-from .upgrade_plan import NetBoxPathError, UpgradePlan, _configured_packages, build_upgrade_plan
+from .upgrade_plan import NetBoxPathError, UpgradePlan, _configured_packages, _number, build_upgrade_plan
 from .upgrade_preflight import review_plan_dependencies
 from .upgrade_runtime import observe_backup_ltree
 
 _TAG_REF = re.compile(r'[0-9a-f]{40}\trefs/tags/(\S+)')
 _STABLE_TAG = re.compile(r'v([0-9]+)\.([0-9]+)\.([0-9]+)')
+DATABASE_UPGRADE_GUIDE = 'https://netboxlabs.com/docs/netbox/installation/upgrading/#verify-database-permissions'
 
 
 def official_tags(*, runner: Callable = subprocess.run, isolated: bool = False) -> tuple[str, ...]:
@@ -302,14 +303,66 @@ def review_plan_paths(plan: UpgradePlan, *, isolated: bool = False) -> UpgradePl
     return replace(plan, plugin_paths=paths) if paths else plan
 
 
-def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False, localized: bool = False) -> list[str]:
+def prerequisite_action(name: str, status: str, t: Translator) -> str:
+    key = getattr(name, 'key', None)
+    if key not in ('prerequisite_python', 'prerequisite_postgres', 'prerequisite_redis'):
+        return ''
+    if status == 'blocked':
+        return t('upgrade_action_' + key)
+    if status == 'unknown':
+        return t('upgrade_action_runtime_unknown', name=render_upgrade_message(name, t))
+    return ''
+
+
+def ltree_action_review(plan: UpgradePlan):
+    """Return the shared candidate for the existing exact administrative review."""
+    reviews = [item for item in plan.dependency_reviews if item.ltree != 'not-required']
+    if not reviews or any(item.ltree != 'permission' or item.ltree_admin_port is None for item in reviews):
+        return None
+    first = reviews[0]
+    if any((item.ltree_identity, item.ltree_admin_port, item.ltree_details) !=
+           (first.ltree_identity, first.ltree_admin_port, first.ltree_details) for item in reviews):
+        return None
+    return first
+
+
+def ltree_guidance(status: str, t: Translator, *, core: bool) -> str:
+    key = {'installed': 'extension_installed', 'available': 'extension_native' if core else 'extension_plugin_only',
+           'missing': 'extension_missing', 'permission': 'extension_permission', 'unusable': 'extension_unusable',
+           'mismatch': 'extension_mismatch', 'unknown': 'extension_unknown_action'}.get(status)
+    return t('upgrade_msg_' + key) if key else ''
+
+
+def review_warnings(plan: UpgradePlan) -> tuple[str, ...]:
+    """Replace the planning reminder only when every applicable stage has a result."""
+    def ltree_reminder(warning):
+        return (getattr(warning, 'key', None) == 'plan_prerequisite_unknown'
+                and getattr(dict(warning.params)['name'], 'key', None) == LTREE_PREREQUISITE.key)
+
+    stages = {stage.netbox_version for stage in plan.stages if any(map(ltree_reminder, stage.warnings))}
+    reviewed = {review.version for review in plan.dependency_reviews if review.ltree != 'not-required'}
+    if stages and stages <= reviewed:
+        return tuple(warning for warning in plan.warnings if not ltree_reminder(warning))
+    return plan.warnings
+
+
+def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False,
+                  localized: bool = False, cli: bool = False) -> list[str]:
     def present(message):
+        key = getattr(message, 'key', None)
+        if key == 'plan_prerequisite_unknown' and dict(message.params)['name'] == LTREE_PREREQUISITE:
+            return render_upgrade_message(message, t)
         return render_upgrade_message(message, t) if localized else message
 
     lines = [
         t('upgrade_versions', current=plan.current_netbox, target=plan.target_netbox),
         t('upgrade_plan_status', status=t('upgrade_status_' + plan.status)),
     ]
+    if any(stage.kind == 'netbox' and _number(stage.previous_netbox) < (4, 7, 0) <= _number(stage.netbox_version)
+           and reviewed_python_range(stage.netbox_version) is not None for stage in plan.stages):
+        lines.append(t('upgrade_47_maintenance'))
+    reviews = {review.version: review.ltree for review in plan.dependency_reviews}
+    action_review = ltree_action_review(plan)
     for plugin in plan.plugins:
         if plugin.selected:
             lines.append(f'{plugin.package}: {plugin.installed_version} -> {plugin.proposed_version or "?"}')
@@ -317,12 +370,21 @@ def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False, lo
             lines.append(f'{plugin.package}: {plugin.installed_version} ({t("upgrade_unchanged")})')
     for advisory in plan.plugin_paths:
         lines.extend(path_lines(advisory, t, details=details))
+    core_stages = {stage.netbox_version for stage in plan.stages if stage.kind == 'netbox'}
     for index, stage in enumerate(plan.stages, 1):
         lines.append(t('upgrade_stage', index=index, total=len(plan.stages),
                        version=stage.netbox_version))
+        for item in stage.prerequisites:
+            if item.name == LTREE_PREREQUISITE and reviews.get(stage.netbox_version, 'not-required') != 'not-required':
+                continue
+            action = prerequisite_action(item.name, item.status, t)
+            if details or action:
+                status = t('ut_check_' + item.status) if localized else item.status
+                lines.append(f'  {render_upgrade_message(item.name, t)}: {item.installed or "?"} / '
+                             f'{render_upgrade_message(item.required, t)} [{status}]')
+            if action:
+                lines.append('    ' + action)
         if details:
-            lines.extend(f'  {present(item.name)}: {item.installed or "?"} / {present(item.required)} '
-                         f'[{t("ut_check_" + item.status) if localized else item.status}]' for item in stage.prerequisites)
             for check in stage.plugin_checks:
                 lines.append(f'  {check.package}=={check.version}: {t("ut_plan_plugin_" + check.status) if localized else check.status}')
                 lines.extend('    ' + (render_upgrade_evidence(e.source, e.detail, t) if localized
@@ -336,8 +398,11 @@ def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False, lo
                        status=t('upgrade_dependency_' + review.resolution.status)))
         if review.ltree != 'not-required':
             lines.append(t('upgrade_ltree_status', status=t('upgrade_ltree_' + review.ltree)))
-            if review.ltree_admin_port is not None:
-                lines.append(t('ut_ltree_review_from_plan'))
+            guidance = ltree_guidance(review.ltree, t, core=review.version in core_stages)
+            if guidance:
+                lines.append(guidance)
+            if review is action_review:
+                lines.append(t('upgrade_ltree_review_cli' if cli else 'ut_ltree_review_from_plan'))
             if details:
                 lines.extend(map(present, review.ltree_details))
         for overlap in review.overlaps:
@@ -354,10 +419,17 @@ def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False, lo
             lines.append('  ' + present(review.resolution.detail))
             lines.extend(f'  {name}=={version}' for name, version in review.exact_pins)
     lines.extend(map(present, plan.migration_environment_details))
-    lines.extend(t('upgrade_warning', message=present(warning)) for warning in plan.warnings)
+    warnings = review_warnings(plan)
+    lines.extend(t('upgrade_warning', message=present(warning)) for warning in warnings)
+    if plan.requires_strong_confirmation and plan.warnings and not warnings:
+        lines.append(t('upgrade_review_confirmation'))
     lines.extend(t('upgrade_blocker', message=present(blocker)) for blocker in plan.blockers)
     if details:
-        lines.extend(plan.release_notes)
+        if plan.release_notes:
+            lines.append(t('upgrade_release_review_range', current=plan.current_netbox, target=plan.target_netbox))
+            lines.extend(plan.release_notes)
+        if any(state != 'not-required' for state in reviews.values()):
+            lines.append(DATABASE_UPGRADE_GUIDE)
         lines.extend(map(present, plan.safeguards))
     lines.append(t('upgrade_fingerprint', fingerprint=plan.fingerprint))
     # External metadata and error details must never inject terminal controls.
@@ -465,7 +537,7 @@ def run_cli(args, cfg: Configuration, t: Translator) -> int:
             target = context.targets[0] if context.targets else None
         options = {'isolated': True} if cfg.migration_environment is not None else {}
         plan = review_plan_paths(make_plan(context, args.action, target, selected), **options)
-        for line in summary_lines(plan, t, details=args.details):
+        for line in summary_lines(plan, t, details=args.details, localized=True, cli=True):
             print(line)
         if not args.execute:
             return 0 if plan.can_execute else 1

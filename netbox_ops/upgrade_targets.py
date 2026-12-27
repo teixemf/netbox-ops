@@ -564,12 +564,9 @@ class TargetModel:
             'missing': UpgradeMessage(
                 'Extension files unavailable; ask the DBA to install the matching PostgreSQL extension package',
                 'extension_missing'),
-            'permission': (UpgradeMessage(
-                'Migration role lacks creation privileges; local administrative path available after validation',
-                'extension_local_admin')
-                           if observed.admin_port is not None else UpgradeMessage(
-                               'Migration role lacks creation privileges; ask the DBA',
-                               'extension_permission')),
+            'permission': UpgradeMessage(
+                'Migration role lacks creation privileges; ask the DBA',
+                'extension_permission'),
             'unusable': UpgradeMessage(
                 'Extension type or schema/search path unusable; ask the DBA',
                 'extension_unusable'),

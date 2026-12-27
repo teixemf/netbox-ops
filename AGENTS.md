@@ -6,6 +6,11 @@
 - Keep changes focused, preserve existing work and reuse project patterns. Write documentation and PR text in English. Keep EN and PT-PT application messages aligned and consult the [TUI conventions](docs/TUI_UX.md) for terminal UI changes.
 - Start with the affected files and their direct callers or tests. Read linked documents as needed for the task and inspect relevant sections of long files.
 
+## Task ownership
+
+- Keep investigation, implementation, testing, self-review and PR follow-up in the session that received the request. Use the existing issue or PR for context and check its current revision and CI before repeating work. Follow CONTRIBUTING.md for review requirements.
+- Transfer work only at the maintainer's request or when the session cannot continue. Record the branch, recoverable revision, checks, open questions and next action once. On resumption verify the remote state and confirm the previous session has stopped editing. A checkpoint grants no additional authority.
+
 ## Engineering principles
 
 - **KISS:** choose the simplest solution that meets the concrete requirement. Prefer mature distribution, operating-system, standard-library and existing project mechanisms over custom substitutes.
@@ -18,7 +23,7 @@
 
 ## Autonomy and safety
 
-- Within an approved task, proceed with read-only investigation, scoped edits, proportionate checks, retries of transient CI failures, commits, pushes to short-lived branches and opening PRs without separate approval. Ask the maintainer before expanding scope, changing operational safety contracts, using elevated privileges outside disposable fixtures, or taking destructive actions. Require explicit authorization to merge PRs, change repository protections or permissions, delete permanent branches, manually dispatch CI other than targeted transient-failure retries, or tag or publish releases.
+- Within an approved task, proceed with read-only investigation, scoped edits, proportionate checks, retries of transient CI failures, commits, pushes to short-lived branches and opening PRs without separate approval. Ask the maintainer before expanding scope, changing operational safety contracts, using elevated privileges outside disposable fixtures, or taking destructive actions. Once a PR within the approved scope satisfies the review requirements, applicable CI and branch protections, squash merge it without separate maintainer approval. Require explicit authorization to change repository protections or permissions, delete permanent branches, manually dispatch CI other than targeted transient-failure retries, or tag or publish releases.
 - Preserve operation locks, explicit confirmations, plan revalidation, backup verification and recovery safeguards. Use only disposable, non-production environments and data for destructive or privileged validation. Consult the [NetBox upgrade guide](docs/NETBOX_UPGRADE.md), [self-upgrade recovery guide](docs/SELF_UPGRADE_RECOVERY.md) and [compatibility contract](docs/SELF_UPGRADE_COMPATIBILITY.md) for affected paths.
 
 ## Shared evidence

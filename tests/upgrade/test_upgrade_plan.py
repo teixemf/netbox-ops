@@ -57,12 +57,20 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual([s.netbox_version for s in plan.stages], ['4.6.2'])
         self.assertEqual(plan.stages[0].kind, 'netbox')
         self.assertEqual(plan.stages[0].plugin_versions, (('sample-plugin', '1.0.0'),))
-        self.assertIn('version-4.6/', plan.release_notes[0])
+        self.assertEqual(plan.release_notes, tuple(
+            f'https://netboxlabs.com/docs/netbox/release-notes/version-4.{minor}' for minor in (5, 6)
+        ))
         self.assertEqual(plan.status, 'needs_confirmation')
 
     def test_patch_only_notes_link_present(self):
         plan = self.build(target_netbox='4.5.2')
-        self.assertIn('version-4.5/', plan.release_notes[0])
+        self.assertEqual(plan.release_notes, ('https://netboxlabs.com/docs/netbox/release-notes/version-4.5',))
+
+    def test_release_notes_skip_unobserved_minors_outside_reviewed_range(self):
+        plan = self.build(target_netbox='4.12.0', available_tags=('v4.9.0', 'v4.12.0'))
+        self.assertEqual(plan.release_notes, tuple(
+            f'https://netboxlabs.com/docs/netbox/release-notes/version-4.{minor}' for minor in (5, 6, 7, 9, 12)
+        ))
 
     def test_no_selection_is_not_executable(self):
         plan = self.build()
