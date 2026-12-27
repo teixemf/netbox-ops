@@ -34,4 +34,4 @@
 ## Validation
 
 - For documentation-only changes, review the diff, links and whitespace. For Python changes, use the commands in [the test guide](tests/README.md) and the [CI-pinned Ruff](.github/workflows/tests.yml). Start with affected tests and broaden checks for shared code, packaging or operational risks. Report checks run and any gaps.
-- Follow [CI test selection](docs/CI_TEST_SELECTION.md) and the [coverage policy](docs/CI_COVERAGE_POLICY.md). Let ordinary CI run its configured checks. Reuse passing results for the same revision and scope. Reserve manual runs for missing or stale evidence or for required gates. Follow the [release policy](docs/RELEASING.md) for exact-revision validation before publication.
+- Follow [CI test selection](docs/CI_TEST_SELECTION.md) and the [coverage policy](docs/CI_COVERAGE_POLICY.md). Let ordinary CI run its configured checks. Reuse passing results for the same revision and scope. Reserve manual runs for missing or stale evidence or for required gates. Follow the [release policy](docs/RELEASING.md) for candidate validation and reuse of equivalent VM evidence before publication.
