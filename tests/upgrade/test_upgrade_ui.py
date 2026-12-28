@@ -1365,6 +1365,30 @@ class UpgradeTuiTests(InterfaceFixture):
                         if message.key == 'probe_missing_variable':
                             self.assertIn('NETBOX_DB_PASSWORD', lines[0][0])
 
+    def test_preliminary_ltree_issue_groups_probe_failure_with_service_observation(self):
+        from netbox_ops.upgrade_messages import UpgradeMessage, diagnostic_prefix
+
+        for language in LANGUAGES:
+            dashboard, menu = self._dashboard(language=language)
+            model = dashboard.model
+            model.context = replace(model.context, tags=('v4.7.3', 'v4.4.0'), cfg=self.cfg, postgres='16.16')
+            model.netbox_versions = ('4.7.3',)
+            model.select(None, '4.7.3')
+            context = UpgradeMessage('{name} / {context}', 'probe_context', name='netbox',
+                                     context=UpgradeMessage('migration', 'probe_migration'))
+            detail = diagnostic_prefix(context, UpgradeMessage('read-only database probe failed',
+                                                               'probe_database_failed'))
+            observation = LtreeObservation('{prefix}: {message}', 'prefix', prefix='netbox / service',
+                                           message='installed=True, usable=True', service_usable=True)
+            model._ltree_probe = Mock(return_value=LtreeEvidence('unknown', (observation, detail)))
+            dashboard.snapshot = model.evaluate(model.request())
+            self.assertTrue(model.accept(dashboard.snapshot))
+            groups = dashboard._issue_groups(dashboard._rows(), dashboard.snapshot, [])
+            self.assertFalse(any('installed=True' in title for (title, _), _, _ in groups))
+            group, = [group for group in groups if group[0][0] == menu.t('ut_ltree_migration_probe_short')]
+            self.assertIn((menu.t('ut_ltree_service_confirmed'), 'muted'), group[1])
+            self.assertIn((str(observation), 'muted'), group[2])
+
     def test_missing_ltree_summary_uses_one_failure_and_keeps_context(self):
         from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
 
@@ -2457,8 +2481,8 @@ class UpgradeTuiTests(InterfaceFixture):
             overview, folds, _ = dashboard._report(dashboard._rows()[0])
             self.assertTrue(any(menu.t('upgrade_msg_probe_authentication') in line and style == 'failure'
                                 for line, style in overview))
-            status = menu.t('upgrade_ltree_unknown')
-            ltree, = [index for index, (line, _) in enumerate(overview) if f'ltree: {status}' in line]
+            ltree, = [index for index, (line, _) in enumerate(overview)
+                      if 'ltree:' in line and menu.t('upgrade_msg_probe_authentication') in line]
             self.assertIn(menu.t('upgrade_msg_probe_authentication'), str(folds[ltree]))
             self.assertFalse(dashboard._enabled('ltree'))
             self.assertFalse(dashboard._enabled('execute'))
