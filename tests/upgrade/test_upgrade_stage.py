@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from netbox_ops.migration_environment import ServiceCredentials
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_git import PinnedStage
 from netbox_ops.upgrade_stage import run_stage
@@ -47,6 +48,40 @@ class StageTests(unittest.TestCase):
         self.assertEqual(calls[1].args[0][0], str(self.old.python))
         self.assertEqual(calls[2].args[0][-2:], ['migrate', '--check'])
         self.systemd.start.assert_not_called()
+
+    def test_real_bash_scopes_literal_credentials_to_manage_commands(self):
+        root = self.old.root
+        services = ServiceCredentials()
+        secret = 'a b=$(touch unintended) "$HOME" ; *'
+        services.observe({'NETBOX_DB_PASSWORD': secret, 'PYTHONPATH': 'unsafe'})
+        (root / 'upgrade.sh').write_text("""
+set -eu
+cd "$(dirname "$0")"
+test -z "${NETBOX_DB_PASSWORD-}"
+python3 -c 'import os; assert "NETBOX_DB_PASSWORD" not in os.environ'
+python3 netbox/manage.py migrate
+python3 netbox/manage.py collectstatic
+test -z "${NETBOX_DB_PASSWORD-}"
+""")
+        (root / 'netbox').mkdir()
+        (root / 'netbox/manage.py').write_text(
+            'import os,sys,pathlib\n'
+            'assert "PYTHONPATH" not in os.environ\n'
+            'pathlib.Path(sys.argv[1]).write_text(os.environ["NETBOX_DB_PASSWORD"])\n')
+
+        def runner(command, **kwargs):
+            self.assertNotIn(secret, repr(command))
+            if command[0] == '/bin/bash':
+                self.assertNotIn('NETBOX_DB_PASSWORD', kwargs['env'])
+                return subprocess.run(command, **kwargs)
+            self.assertEqual(kwargs['env']['NETBOX_DB_PASSWORD'], secret)
+            return SimpleNamespace(returncode=0)
+
+        run_stage(self.old, self.stage, systemd=self.systemd, services=services, runner=runner,
+                  inspector=self.inspector, checkout=self.checkout, base_python=self.base_python)
+        self.assertFalse((root / 'unintended').exists())
+        for name in ('migrate', 'collectstatic'):
+            self.assertEqual((root / name).read_text(), secret)
 
     def test_missing_base_python_blocks_checkout(self):
         self.base_python.side_effect = UpgradeExecutionError('base Python unavailable')

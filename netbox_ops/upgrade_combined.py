@@ -18,7 +18,7 @@ from typing import Callable
 
 from .config import Configuration
 from .migration_environment import (
-    clean_tool_environment, isolated_dependency_environment, run_isolated_discovery,
+    ServiceCredentials, clean_tool_environment, isolated_dependency_environment, run_isolated_discovery,
     trusted_discovery_executable,
 )
 from .plugin_compatibility import (
@@ -370,6 +370,7 @@ def recheck_combined_stage(
 def run_combined_stage(
     live: GitNetBoxInstallation, plan: UpgradePlan, prepared: CombinedStage,
     base_python: Path, *, systemd: SystemdServices,
+    services: ServiceCredentials | None = None,
     stage_runner: Callable = run_stage, inventory_reader: Callable = inventory_plugins,
     runner: Callable = run_managed,
 ) -> tuple[GitNetBoxInstallation, tuple[tuple[str, str | None], ...]]:
@@ -409,7 +410,8 @@ def run_combined_stage(
                     'PIP_CONFIG_FILE': os.devnull, 'PIP_NO_INDEX': '1',
                     'PIP_FIND_LINKS': str(prepared.wheelhouse), 'PIP_NO_CACHE_DIR': '1'}
 
-        final = stage_runner(live, prepared.pinned, systemd=systemd, prepare_script=prepare_script)
+        options = {'services': services} if services is not None else {}
+        final = stage_runner(live, prepared.pinned, systemd=systemd, prepare_script=prepare_script, **options)
     require_quiesced_writers(systemd)
     env = upgrade_environment(base_python)
     _command([str(final.python), '-I', '-m', 'pip', '--isolated', 'check'],
@@ -424,4 +426,6 @@ def run_combined_stage(
             or inventory.enabled != plan.source.inventory.enabled
             or any(installed.get(name) != version for name, version in prepared.pins.expected)):
         raise UpgradeExecutionError('Combined stage installed versions differ from approved pins')
+    if services is not None:
+        env = env | services.selected()
     return final, read_plugin_registry(final, env, systemd=systemd, runner=runner)

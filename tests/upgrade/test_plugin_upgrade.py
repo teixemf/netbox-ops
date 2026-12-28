@@ -15,7 +15,7 @@ from netbox_ops.plugin_compatibility import (
     DependencyPreflight, PluginCompatibility, PluginReview,
 )
 from netbox_ops.plugin_inventory import InstalledPackage, PluginInventory
-from netbox_ops.migration_environment import MigrationEnvironmentBinding
+from netbox_ops.migration_environment import MigrationEnvironmentBinding, ServiceCredentials
 from netbox_ops.plugin_upgrade import (
     _apply_requirements, preflight_plugin_upgrade, prepare_plugin_upgrade,
     run_plugin_stage,
@@ -318,6 +318,15 @@ class PluginStageTests(_PluginFixture):
         self.assertEqual(commands[5][-2:], ['migrate', '--check'])
         self.assertTrue(all(cmd[0] == str(self.installation.python) for cmd in commands))
         self.systemd.start.assert_not_called()
+
+    def test_automatic_service_credentials_never_reach_pip(self):
+        services = ServiceCredentials()
+        services.observe({'NETBOX_DB_PASSWORD': 'service-only', 'PATH': 'untrusted'})
+        self.run_stage(services=services)
+        for index, call in enumerate(self.runner.call_args_list):
+            self.assertEqual(call.kwargs['env'].get('NETBOX_DB_PASSWORD'),
+                             None if index < 2 else 'service-only')
+            self.assertNotIn('untrusted', repr(call))
 
     def test_bound_stage_requires_matching_migration_context(self):
         self.plan = replace(self.plan, migration_environment_binding=MigrationEnvironmentBinding(bytes(32)))

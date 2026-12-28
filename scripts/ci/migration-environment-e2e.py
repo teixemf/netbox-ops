@@ -625,6 +625,21 @@ def exercise(mode, *, rocky=False):
     sys.addaudithook(audit_subprocess)
     PHASE = 'data and media sentinels'
     runtimes = service_runtimes(cfg, values)
+    if mode == 'external' and not rocky:
+        from netbox_ops.migration_environment import ServiceCredentials
+        from netbox_ops.upgrade_discovery import inspect_git_installation
+        from netbox_ops.upgrade_runtime import probe_ltree, verify_service_credentials
+
+        PHASE = 'automatic service credentials'
+        automatic = replace(cfg, migration_environment=None)
+        services = ServiceCredentials()
+        observed = probe_ltree(automatic, inspect_git_installation(isolated=True), services=services)
+        require(observed.status == 'installed' and services.selected() == values,
+                'live service credentials verify migration ltree without a separate source')
+        verify_service_credentials(automatic, services)
+        no_leak(repr((services, observed)).encode())
+        MILESTONES.append('automatic service credentials matched running units and EnvironmentFile')
+        PHASE = 'data and media sentinels'
     django_sentinel(runtimes[0], create=True)
     media_path = create_media_sentinel(cfg, runtimes[0])
     verify_media_sentinel(media_path, runtimes[0])

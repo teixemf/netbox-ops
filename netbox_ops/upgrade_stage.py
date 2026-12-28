@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Callable
 
+from .migration_environment import ServiceCredentials
 from .upgrade_checkout import checkout_pinned_stage
 from .upgrade_discovery import GitNetBoxInstallation, inspect_git_installation
 from .upgrade_execution import UpgradeExecutionError
@@ -64,9 +65,27 @@ def resolve_base_python(
     return selected
 
 
+# Upstream invokes python3 netbox/manage.py in the activated venv. Read
+# literal NUL-delimited entries once, close the input before sourcing the
+# pinned script and export only in a manage.py subshell. Neither pip nor
+# the documentation builder inherits credentials. Never eval the values.
+_SERVICE_SCRIPT = """
+mapfile -d '' -t nbo_credentials || exit 1
+exec </dev/null
+python3() (
+    if [[ "$1" == netbox/manage.py ]]; then
+        export -- "${nbo_credentials[@]}" || exit 1
+    fi
+    exec python3 "$@"
+)
+source "$0"
+"""
+
+
 def run_stage(
     installation: GitNetBoxInstallation, stage: PinnedStage, *,
     systemd: SystemdServices, runner: Callable = run_managed,
+    services: ServiceCredentials | None = None,
     inspector: Callable = inspect_git_installation,
     checkout: Callable = checkout_pinned_stage,
     base_python: Callable = resolve_base_python,
@@ -101,11 +120,21 @@ def run_stage(
         ('migration check', [str(live.python), str(root / 'netbox/manage.py'),
                              'migrate', '--check'], 120),
     )
+    credentials = services.selected() if services is not None else {}
     for label, command, timeout in commands:
         require_quiesced_writers(systemd)
-        run_checked('netbox.' + label, command, runner=runner, timeout=timeout,
-                    cwd=root, env=env, stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        options = dict(runner=runner, timeout=timeout, cwd=root,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if credentials and label == 'upgrade script':
+            with os.fdopen(os.memfd_create('netbox-ops'), 'w+b') as stream:
+                for key, value in credentials.items():
+                    stream.write(f'{key}={value}\0'.encode('utf-8'))
+                stream.seek(0)
+                run_checked('netbox.' + label, ['/bin/bash', '-c', _SERVICE_SCRIPT, str(script)],
+                            env=env, stdin=stream, **options)
+        else:
+            run_checked('netbox.' + label, command, env=env | credentials,
+                        stdin=subprocess.DEVNULL, **options)
     require_quiesced_writers(systemd)
     final = inspector(root)
     if (final.root != root or final.commit != stage.commit

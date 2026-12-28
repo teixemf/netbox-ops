@@ -213,19 +213,41 @@ recovery point and pending marker; do not restart writers automatically or
 assume restoring the old requirements is sufficient after database migrations.
 
 
+### Automatic service credentials
+
+For NetBox and PostgreSQL on the same host, leave
+`upgrade.migration_environment` absent. NetBox can load its credentials
+internally or receive them from systemd. The default works for NetBox,
+plugin-only and combined upgrades. No binding key or second password file
+is required.
+
+The read-only probes use the effective environments of `netbox` and
+`netbox-rq`. Only nonempty `NETBOX_DB_PASSWORD`, `NETBOX_SECRET_KEY` and
+`NETBOX_REDIS_PASSWORD` are selected for migration commands. Both services
+must agree. Before maintenance, netbox-ops verifies that the resolved
+systemd settings (including EnvironmentFile and drop-ins) supply those
+same values with the services stopped. If they differ, reconcile the units
+and their running environments, then rediscover. Exporting a password in
+the operator's shell does not supply it to migrations.
+
+Values stay in memory for the operation. The pinned upstream script reads
+them through anonymous input and exports them only for its
+`python3 netbox/manage.py` calls. Dependency tools and the documentation
+builder run without them. Keep NetBox and plugin code trusted. Database
+identity, ltree, backup and approval checks still apply.
+
 ### Optional migration credentials
 
-Leave `upgrade.migration_environment` absent if NetBox already loads its
-credentials internally. Existing installations then need no source or binding
-key and keep their current upgrade behavior. With this policy configured,
-**upgrades are limited to plugins**. NetBox core and combined
-upgrades are blocked. The separate [ltree review](#postgresql-ltree) still
-requires its own explicit approval for installation.
+For a separate migration source, explicitly configuring
+`upgrade.migration_environment` overrides automatic selection and limits
+upgrades to plugins. Core and combined upgrades remain blocked with this
+override. The separate [ltree review](#postgresql-ltree) still requires
+explicit approval for installation.
 
 1. Identify which variables the NetBox configuration reads during migrations.
    Keep the service environment working independently. You can reuse a
    compatible systemd EnvironmentFile or maintain a dedicated source.
-   netbox-ops does not copy service or caller variables, create the source,
+   With this override netbox-ops does not copy service or caller variables, create the source,
    change its permissions or configure the services.
 2. Add the following reference to the existing root-managed
    `/etc/netbox-ops/config.json`, preserving other settings. Replace the
