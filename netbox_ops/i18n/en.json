@@ -1123,6 +1123,7 @@
   "upgrade_msg_migration_config_changed": "migration environment configuration changed or unavailable",
   "upgrade_msg_migration_unresolved": "Migration environment must be explicitly resolved",
   "upgrade_msg_migration_core_unsupported": "Core and combined upgrades with external credentials are not supported",
+  "upgrade_msg_migration_service_changed": "NetBox service credentials differ or changed during upgrade",
   "upgrade_msg_migration_verified": "Migration environment verified",
   "upgrade_msg_migration_ltree_unverified": "PostgreSQL ltree prerequisites or database identity unverified",
   "upgrade_msg_migration_execution_pending": "Migration environment execution is not yet enabled",

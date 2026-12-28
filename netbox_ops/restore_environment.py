@@ -156,7 +156,7 @@ def _paths(properties: dict[str, str]) -> tuple[Path, Path]:
     return python, manage.parent
 
 
-def netbox_runtime(cfg: Configuration, runner=subprocess.run) -> NetBoxRuntime:
+def netbox_runtime(cfg: Configuration, runner=subprocess.run, *, configured_only: bool = False) -> NetBoxRuntime:
     unit = cfg.units.get('netbox')
     if not unit:
         raise RuntimeErrorSafe('NetBox service is not configured')
@@ -177,7 +177,7 @@ def netbox_runtime(cfg: Configuration, runner=subprocess.run) -> NetBoxRuntime:
         raise RuntimeErrorSafe('NetBox service must have a non-root service user')
     python, cwd = _paths(properties)
     pid = properties.get('MainPID', '')
-    environment = (_running_service_environment(pid) if pid.isdigit() and int(pid) > 0
+    environment = (_running_service_environment(pid) if not configured_only and pid.isdigit() and int(pid) > 0
                    else _stopped_service_environment(properties))
     return NetBoxRuntime(username, python, cwd, environment)
 

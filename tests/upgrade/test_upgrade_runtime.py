@@ -17,11 +17,11 @@ from netbox_ops.config import Configuration, migration_configuration_identity
 from netbox_ops.upgrade_execution import UpgradeExecutionError, validate_netbox_only_pins
 from netbox_ops.migration_environment import (
     MigrationEnvironmentPolicy, MigrationEnvironmentSnapshot, MigrationEnvironmentError,
-    MigrationEnvironmentReason,
+    MigrationEnvironmentReason, ServiceCredentials,
 )
 from netbox_ops.upgrade_runtime import (
     LtreeObservation, MigrationExecutionContext, _diagnostic_probe, _probe_failure, observe_backup_ltree,
-    probe_ltree, validate_upgrade_runtime,
+    probe_ltree, validate_upgrade_runtime, verify_service_credentials,
 )
 
 
@@ -251,6 +251,58 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(result, replace(result, server_version_num=None))
                 self.assertEqual(self.runner.call_count, 4)
                 administrative.assert_not_called()
+
+    def test_service_values_are_selected_for_both_migration_probes_only(self):
+        self.runtime.environment.update(NETBOX_DB_PASSWORD='service-only', NETBOX_SECRET_KEY='synthetic',
+                                        PYTHONPATH='untrusted', NETBOX_REDIS_PASSWORD='')
+        with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'caller-only'}):
+            self.verify()
+            row = ['netbox|5432|1234.5', '160016', 'role', 'role', 'public',
+                   'public', 'public', True, True, True, True, True, '127.0.0.1']
+            self.runner.return_value = SimpleNamespace(returncode=0, stdout=json.dumps(row))
+            evidence = probe_ltree(self.cfg, self.installation, runner=self.runner,
+                                   discover=self.discover, sql=self.sql)
+        self.assertEqual(evidence.status, 'installed')
+        self.assertNotIn('service-only', repr(evidence))
+        self.assertEqual(self.runner.call_count, 8)
+        for call in self.runner.call_args_list[1::2]:
+            env = call.kwargs['env']
+            self.assertEqual(env['NETBOX_DB_PASSWORD'], 'service-only')
+            self.assertEqual(env['NETBOX_SECRET_KEY'], 'synthetic')
+            self.assertFalse({'SECRET', 'PYTHONPATH', 'NETBOX_REDIS_PASSWORD'} & env.keys())
+
+    def test_restart_configuration_must_match_before_stopping_writers(self):
+        services = ServiceCredentials()
+        services.observe({'NETBOX_DB_PASSWORD': 'service-only'})
+        self.runtime.environment.update(services.selected())
+        with patch('netbox_ops.upgrade_runtime.netbox_runtime', return_value=self.runtime) as discover:
+            verify_service_credentials(self.cfg, services)
+            self.assertEqual([call.args[0].units['netbox'] for call in discover.call_args_list],
+                             ['netbox.service', 'netbox-rq.service'])
+            self.assertTrue(all(call.kwargs['configured_only'] for call in discover.call_args_list))
+            del self.runtime.environment['NETBOX_DB_PASSWORD']
+            with self.assertRaisesRegex(UpgradeExecutionError, 'service credentials differ'):
+                verify_service_credentials(self.cfg, services)
+
+    def test_service_mismatch_or_rotation_blocks_without_exposing_values(self):
+        self.runtime.environment['NETBOX_DB_PASSWORD'] = 'service-only'
+        other = SimpleNamespace(**vars(self.runtime))
+        other.environment = {'NETBOX_DB_PASSWORD': 'other-only'}
+        self.discover.side_effect = [self.runtime, other]
+        with self.assertRaisesRegex(UpgradeExecutionError, 'service credentials differ') as caught:
+            self.verify()
+        self.assertNotIn('service-only', str(caught.exception))
+        services = ServiceCredentials()
+        services.observe(self.runtime.environment)
+        self.assertNotIn('service-only', repr(services))
+        with self.assertRaises(TypeError):
+            pickle.dumps(services)
+        self.discover.side_effect = [other]
+        evidence = probe_ltree(self.cfg, self.installation, runner=self.runner,
+                               discover=self.discover, sql=self.sql, services=services)
+        self.assertTrue(evidence.migration_configuration_failed)
+        self.assertEqual(evidence.status, 'unknown')
+        self.assertNotIn('other-only', repr(evidence))
 
     def test_explicit_snapshot_only_used_for_migration_context(self):
         snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'synthetic-secret'}, bytes(32))

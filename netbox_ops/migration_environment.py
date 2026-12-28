@@ -1,9 +1,8 @@
-"""Opt-in migration credential primitives; no service or upgrade actions.
+"""Migration credential selection for application commands.
 
-Only explicitly approved names from a trusted root-managed source may be
-overlaid on a clean application subprocess environment. This module does
-not read the caller environment, execute configuration, or provision keys
-during resolution. Runtime integration must bind the revision to approval.
+Automatic selection compares supported names across local services.
+An explicit root-managed source instead binds its revision to approval.
+Neither path imports caller variables or executes configuration.
 """
 from __future__ import annotations
 
@@ -42,6 +41,7 @@ class MigrationEnvironmentReason(str, Enum):
     KEY_UNSAFE = 'migration environment binding key unsafe or unavailable'
     KEY_ROOT_REQUIRED = 'root required to initialize migration environment binding key'
     INVALID_SNAPSHOT = 'invalid migration environment snapshot'
+    SERVICE_CHANGED = 'NetBox service credentials differ or changed during upgrade'
     CONFIG_CHANGED = 'migration environment configuration changed or unavailable'
 
 
@@ -314,6 +314,31 @@ def clean_upgrade_environment(base_python: Path) -> dict[str, str]:
         **clean_tool_environment(), 'PYTHON': str(base_python),
         'PIP_NO_INPUT': '1', 'GIT_TERMINAL_PROMPT': '0',
     }
+
+
+class ServiceCredentials:
+    """Pin only supported application values for one probe or locked operation."""
+
+    __slots__ = ('_values',)
+
+    def __init__(self):
+        self._values = None
+
+    def observe(self, environment: Mapping[str, str]) -> None:
+        values = {key: environment[key] for key in CREDENTIAL_NAMES if environment.get(key)}
+        if any(not value.isprintable() or len(value.encode('utf-8')) > MAX_VALUE_BYTES
+               for value in values.values()):
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_SNAPSHOT)
+        if self._values is None:
+            self._values = MappingProxyType(values)
+        elif self._values != values:
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.SERVICE_CHANGED)
+
+    def selected(self) -> dict[str, str]:
+        return dict(self._values or {})
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError('service credentials cannot be serialized')
 
 
 class MigrationEnvironmentBinding:

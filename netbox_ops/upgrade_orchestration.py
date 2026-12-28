@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import Callable
 
 from .config import Configuration
-from .migration_environment import MigrationEnvironmentBinding
+from .migration_environment import MigrationEnvironmentBinding, ServiceCredentials
 from .services import ExclusiveLock, SystemdServices, write_audit
 from .upgrade_execution import (
     ExecutionApproval, UpgradeExecutionError, validate_execution_approval,
@@ -23,7 +23,7 @@ from .plugin_upgrade import preflight_plugin_upgrade, run_plugin_stage
 from .upgrade_maintenance import begin_maintenance, finish_maintenance
 from .upgrade_plan import UpgradePlan
 from .upgrade_recovery import UpgradeRecovery, _capture_quiesced_recovery, _private_directory
-from .upgrade_runtime import MigrationExecutionContext, probe_ltree, validate_upgrade_runtime
+from .upgrade_runtime import MigrationExecutionContext, probe_ltree, validate_upgrade_runtime, verify_service_credentials
 from .upgrade_services import (
     require_quiesced_writers, start_upgrade_writers, stop_upgrade_writers,
 )
@@ -163,20 +163,23 @@ def _execute_upgrade(
             prepared = preflight_plugin_upgrade(
                 plan, approval, wheelhouse=Path(wheel_root) / 'plugins', download=download_stage_wheels,
             )
+        services = ServiceCredentials()
         if migration is None:
             base_python = resolve_base_python(live)
-            validate_upgrade_runtime(cfg, live, base_python, plan.source.inventory.enabled)
+            validate_upgrade_runtime(cfg, live, base_python, plan.source.inventory.enabled, services=services)
 
         def revalidate_migration() -> None:
             if migration is not None:
                 migration.revalidate()
+            else:
+                verify_service_credentials(cfg, services)
 
         def verify_ltree(index: int, *, after_migration: bool = False) -> None:
             planned = plan.stages[index]
             if tuple(map(int, planned.netbox_version.split('.')[:2])) < (4, 7):
                 return
             review = plan.dependency_reviews[index]
-            evidence = (probe_ltree(cfg, live) if migration is None
+            evidence = (probe_ltree(cfg, live, services=services) if migration is None
                         else migration.ltree_evidence())
             allowed = ('installed',) if after_migration or review.ltree == 'installed' or operation == 'plugins' else ('installed', 'available')
             if evidence.status not in allowed or evidence.identity != review.ltree_identity:
@@ -233,7 +236,8 @@ def _execute_upgrade(
                                               systemd=systemd, migration=migration)
                     revalidate_migration()
                 else:
-                    loaded = run_plugin_stage(live, plan, prepared, base_python, systemd=systemd)
+                    loaded = run_plugin_stage(live, plan, prepared, base_python, systemd=systemd,
+                                              services=services)
                 verify_ltree(0, after_migration=True)
                 if {name for name, _ in loaded} != {name for name, _ in baseline.plugins}:
                     raise UpgradeExecutionError('Configured plugin registry changed during installation')
@@ -248,7 +252,7 @@ def _execute_upgrade(
                 report('stage', completed)
                 phase = f'stage {index} preflight'
                 require_quiesced_writers(systemd)
-                validate_upgrade_runtime(cfg, live, base_python, plan.source.inventory.enabled)
+                validate_upgrade_runtime(cfg, live, base_python, plan.source.inventory.enabled, services=services)
                 verify_ltree(index - 1)
                 recheck_combined_stage(
                     cfg, live, planned, combined[index - 1], approval,
@@ -259,7 +263,7 @@ def _execute_upgrade(
                 phase = f'stage {index} checkout and upgrade script'
                 # Git objects and the offline wheelhouse are already prepared.
                 live, loaded = run_combined_stage(
-                    live, plan, combined[index - 1], base_python, systemd=systemd,
+                    live, plan, combined[index - 1], base_python, systemd=systemd, services=services,
                 )
                 verify_ltree(index - 1, after_migration=True)
                 if {name for name, _ in loaded} != {name for name, _ in baseline.plugins}:

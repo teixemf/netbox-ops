@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
+from .migration_environment import ServiceCredentials
 from .upgrade_messages import UpgradeMessage, join_diagnostics
 from .plugin_compatibility import PYPI_INDEX, isolated_dependency_preflight
 from .plugin_inventory import configured_plugin_packages, inventory_plugins, normalize_name, resolve_plugin_package
@@ -446,6 +447,7 @@ def run_plugin_stage(
     base_python: Path, *, systemd: SystemdServices, runner: Callable = run_managed,
     inspector: Callable = inspect_git_installation, inventory_reader: Callable = inventory_plugins,
     migration: MigrationExecutionContext | None = None,
+    services: ServiceCredentials | None = None,
 ) -> tuple[tuple[str, str | None], ...]:
     """Install exact pins in the existing venv, then migrate and collect static files.
 
@@ -463,9 +465,9 @@ def run_plugin_stage(
             migration.revalidate()
 
     def application_env():
-        # Legacy stages retain their original environment. Opt-in stages
-        # construct a fresh mapping only for the application command.
-        return env if migration is None else migration.application_environment()
+        if migration is not None:
+            return migration.application_environment()
+        return env if services is None else env | services.selected()
 
     options = {'isolated': True} if migration is not None else {}
     require_quiesced_writers(systemd)

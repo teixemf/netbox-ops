@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from netbox_ops.plugin_compatibility import DependencyPreflight, PluginCompatibility, PluginReview
 from netbox_ops.plugin_inventory import InstalledPackage, PluginInventory
+from netbox_ops.migration_environment import ServiceCredentials
 from netbox_ops.upgrade_combined import (
     _build_ldap_wheel, _stop_ldap_builder, download_stage_wheels, prepare_combined_stages,
     recheck_combined_stage, run_combined_stage,
@@ -375,8 +376,11 @@ class CombinedStageTests(unittest.TestCase):
         runner = Mock(return_value=SimpleNamespace(
             returncode=0, stdout='{"example_plugin":"1.5.0","other_plugin":"2.0.0"}',
         ))
+        services = ServiceCredentials()
+        services.observe({'NETBOX_DB_PASSWORD': 'service-only'})
         with patch('netbox_ops.upgrade_combined._apply_requirements') as apply:
             def stage_runner(live, pinned, **kwargs):
+                self.assertIs(kwargs['services'], services)
                 self.assertEqual(pinned, prepared.pinned)
                 env = kwargs['prepare_script'](final)
                 apply.assert_called_once_with(self.root, prepared.pins)
@@ -391,12 +395,14 @@ class CombinedStageTests(unittest.TestCase):
                 return final
             result, loaded = run_combined_stage(
                 self.install, self.plan, prepared, Path('/usr/bin/python3.12'),
-                systemd=systemd, stage_runner=stage_runner, inventory_reader=reader,
+                systemd=systemd, stage_runner=stage_runner, inventory_reader=reader, services=services,
                 runner=runner,
             )
         self.assertEqual(result, final)
         self.assertEqual(loaded, (('example_plugin', '1.5.0'), ('other_plugin', '2.0.0')))
         self.assertEqual(runner.call_args_list[0].args[0][-1], 'check')
+        self.assertNotIn('NETBOX_DB_PASSWORD', runner.call_args_list[0].kwargs['env'])
+        self.assertEqual(runner.call_args_list[-1].kwargs['env']['NETBOX_DB_PASSWORD'], 'service-only')
 
     def test_changed_plugin_before_stage_blocks_checkout(self):
         prepared = self.prepare()[0]
