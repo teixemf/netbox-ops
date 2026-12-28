@@ -128,6 +128,13 @@ def build_parser() -> argparse.ArgumentParser:
                 selector.add_argument('--plugins', choices=('all',), help='Select all discovered plugins.')
                 cmd.add_argument('--netbox-version', help='Target stable NetBox release; defaults to newest.')
 
+    optional = top.add_parser('optional-dependencies', help='Manage the Git Data Source dependency.')
+    optional_actions = optional.add_subparsers(dest='action', required=True)
+    optional_actions.add_parser('status', help='Read Git dependency status.')
+    for operation in ('install', 'remove'):
+        command = optional_actions.add_parser(operation, help='Preview changes to the Git dependency.')
+        command.add_argument('--approve-plan', help='Apply only the exact reviewed fingerprint.')
+
     top.add_parser('platform', help='Show OS family, systemd units and PostgreSQL tools (read-only).')
     self_upgrade = top.add_parser('self-upgrade', help='Inspect and upgrade netbox-ops releases.')
     self_actions = self_upgrade.add_subparsers(dest='action')
@@ -297,6 +304,9 @@ def perform_backup_action(group: str, action: str, cfg: Configuration,
 
 def dispatch(args: argparse.Namespace, t: Translator) -> int:
     action = getattr(args, 'action', '')
+    if args.command == 'optional-dependencies':
+        from .optional_dependency_ui import run_cli
+        return run_cli(action, load_config(args.config), t, getattr(args, 'approve_plan', None))
     if args.command == 'upgrade':
         from .upgrade_ui import run_cli
         try:
@@ -467,6 +477,9 @@ def interactive_menu(t: Translator, config_path: Path = CONFIG_PATH) -> int:
                         perform_backup_action('backup', kind, cfg, t)
                 elif option == '4':
                     perform_backup_action('backup', 'list', cfg, t)
+            elif group == 'optional-dependencies':
+                from .optional_dependency_ui import text_menu
+                text_menu(cfg, t)
             elif group == 'upgrade':
                 from .upgrade_ui import run_cli
                 from shlex import split

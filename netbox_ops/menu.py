@@ -17,10 +17,11 @@ _SELF_UPGRADE = ('self-upgrade', '', 'menu_13')
 MENU_ACTIONS = tuple(
     (str(index), *entry) for index, entry in enumerate(
         (*_COMMON_ACTIONS, *(('upgrade', action, label) for action, label in UPGRADE_ACTIONS),
-         _SELF_UPGRADE), 1)
+         _SELF_UPGRADE, ('optional-dependencies', 'status', 'optional_title')), 1)
 )
 TUI_MENU_ACTIONS = tuple(
     (str(index), *entry) for index, entry in enumerate(
         (*_COMMON_ACTIONS[:2], ('upgrade', 'menu', 'tui_main_upgrade'),
-         ('self-upgrade', '', 'tui_main_self_upgrade'), ('tls', 'update', 'tls_menu')), 1)
+         ('self-upgrade', '', 'tui_main_self_upgrade'), ('tls', 'update', 'tls_menu'),
+         ('optional-dependencies', 'status', 'optional_title')), 1)
 )

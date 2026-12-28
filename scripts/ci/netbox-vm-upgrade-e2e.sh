@@ -165,6 +165,48 @@ if [[ -n "$migration_case" ]]; then
   python3 -I /opt/netbox-ops/scripts/ci/migration-environment-e2e.py "$migration_case"
   exit 0
 fi
+# Exercise the optional Git dependency against the real NetBox environment,
+# DB and a local repository, then retain it through the ordinary core upgrade.
+if [[ "$scenario" == netbox ]]; then
+  cp "$root/local_requirements.txt" "$scratch/local-before-git"
+  git_repo=$(mktemp -d /tmp/netbox-ops-git-ci.XXXXXX)
+  chmod 755 "$git_repo"
+  git -C "$git_repo" init --quiet -b main
+  printf 'Git Data Source CI fixture\n' > "$git_repo/fixture.txt"
+  git -C "$git_repo" add fixture.txt
+  git -C "$git_repo" -c user.name='CI fixture' -c user.email='ci@example.invalid' commit --quiet -m fixture
+  chown -R netbox:netbox "$git_repo"
+  git_apply() {
+    local action=$1 fingerprint
+    fingerprint=$("${cli[@]}" optional-dependencies "$action" |
+      sed -n 's/^Plan fingerprint: \([0-9a-f]\{64\}\)$/\1/p')
+    [[ "$fingerprint" =~ ^[0-9a-f]{64}$ ]]
+    "${cli[@]}" optional-dependencies "$action" --approve-plan "$fingerprint"
+    [[ ! -e "$marker" ]]
+  }
+  systemctl stop netbox-rq netbox
+  git_apply install
+  "${cli[@]}" optional-dependencies status | grep -Fq 'Git backend imports: Yes'
+  "${cli[@]}" optional-dependencies install | grep -Fq 'No changes required.'
+  (cd "$root/netbox" && runuser -u netbox -- "$root/venv/bin/python" manage.py shell -c \
+    "from core.models import DataSource; source=DataSource.objects.create(name='Optional Git CI',type='git',source_url='$git_repo'); source.sync(); assert source.datafiles.filter(path='fixture.txt').exists(); source.enabled=False; source.save()")
+  if "${cli[@]}" optional-dependencies remove > "$scratch/optional-blocked" 2>&1; then
+    echo 'FAIL: removal allowed with a disabled Git Data Source' >&2
+    exit 1
+  fi
+  grep -Fq 'Git Data Sources are configured' "$scratch/optional-blocked"
+  (cd "$root/netbox" && runuser -u netbox -- "$root/venv/bin/python" manage.py shell -c \
+    "from core.models import DataSource; DataSource.objects.get(name='Optional Git CI').delete()")
+  git_apply remove
+  cmp "$scratch/local-before-git" "$root/local_requirements.txt"
+  "${cli[@]}" optional-dependencies remove | grep -Fq 'No changes required.'
+  git_apply install
+  grep -E '^dulwich==[0-9]' "$root/local_requirements.txt" > "$scratch/git-pin"
+  rm -rf -- "$git_repo"
+  systemctl start netbox netbox-rq
+  wait_health "$old"
+  echo 'PASS: Git sync, protected removal, install/remove/reinstall and requirements preservation'
+fi
 printf 'Source fixture: %s; NetBox %s; revision %s\n' "$fixture" "$old" "$(git -C "$root" rev-parse HEAD)"
 if [[ "$scenario" == cross-minor ]]; then
   printf 'Source dependency list SHA256: %s\n' "$("$root/venv/bin/python" -m pip list --format=freeze | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
@@ -664,4 +706,14 @@ archive = directory / record['archive']
 assert BackupManager(replace(cfg, backup_directory=directory)).verify('combined', archive)['netbox_version'] == old
 print('PASS: verified protected recovery archive, revision, pins and configuration')
 PY
+if [[ "$scenario" == netbox ]]; then
+  grep -Fxq "$(cat "$scratch/git-pin")" "$root/local_requirements.txt"
+  "${cli[@]}" optional-dependencies status | grep -Fq 'Git backend imports: Yes'
+  systemctl stop netbox-rq netbox
+  git_apply remove
+  cmp "$scratch/local-before-git" "$root/local_requirements.txt"
+  systemctl start netbox netbox-rq
+  wait_health "$target"
+  echo 'PASS: Git dependency persisted through upgrade and was safely removed'
+fi
 echo "PASS: $scenario real upgrade scenario"

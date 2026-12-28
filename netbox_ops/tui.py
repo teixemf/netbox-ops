@@ -1326,6 +1326,9 @@ class CursesMenu:
                     elif data == ('services', 'manage'):
                         self.stdscr.timeout(-1)
                         self._manage()
+                    elif data == ('optional-dependencies', 'status'):
+                        self.stdscr.timeout(-1)
+                        self._optional_dependencies()
                     elif data == ('tls', 'update'):
                         self.stdscr.timeout(-1)
                         self._tls_update()
@@ -1353,6 +1356,15 @@ class CursesMenu:
 
     def _invalidate_upgrade_session(self):
         self._upgrade_epoch += 1
+
+    def _optional_dependencies(self):
+        from .optional_dependency_ui import run_tui
+        try:
+            cfg = load_config(self.config_path)
+        except (ConfigError, OSError):
+            self._show_lines(self.t('optional_title'), [(self.t('optional_inspection_failed'), 'failure')])
+            return
+        run_tui(self, cfg)
 
     def _tls_update(self):
         from contextvars import copy_context

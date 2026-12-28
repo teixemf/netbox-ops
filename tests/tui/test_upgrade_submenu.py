@@ -15,6 +15,7 @@ class UpgradeDashboardRoutingTests(unittest.TestCase):
             ('3', 'updates', 'check'), ('4', 'upgrade', 'netbox'),
             ('5', 'upgrade', 'plugins'), ('6', 'upgrade', 'stack'),
             ('7', 'self-upgrade', ''),
+            ('8', 'optional-dependencies', 'status'),
         ])
         self.assertEqual(TUI_MENU_ACTIONS[2][:3], ('3', 'upgrade', 'menu'))
         self.assertEqual(TUI_MENU_ACTIONS[3][:3], ('4', 'self-upgrade', ''))
