@@ -428,7 +428,7 @@ def summary_lines(plan: UpgradePlan, t: Translator, *, details: bool = False,
         if plan.release_notes:
             lines.append(t('upgrade_release_review_range', current=plan.current_netbox, target=plan.target_netbox))
             lines.extend(plan.release_notes)
-        if any(state != 'not-required' for state in reviews.values()):
+        if any(state in ('permission', 'available') for state in reviews.values()):
             lines.append(DATABASE_UPGRADE_GUIDE)
         lines.extend(map(present, plan.safeguards))
     lines.append(t('upgrade_fingerprint', fingerprint=plan.fingerprint))

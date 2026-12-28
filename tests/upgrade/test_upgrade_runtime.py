@@ -267,6 +267,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(self.runner.call_count, 8)
         for call in self.runner.call_args_list[1::2]:
             env = call.kwargs['env']
+            self.assertEqual(env['HOME'], '/')
             self.assertEqual(env['NETBOX_DB_PASSWORD'], 'service-only')
             self.assertEqual(env['NETBOX_SECRET_KEY'], 'synthetic')
             self.assertFalse({'SECRET', 'PYTHONPATH', 'NETBOX_REDIS_PASSWORD'} & env.keys())
@@ -358,6 +359,11 @@ class RuntimeTests(unittest.TestCase):
             ("raise KeyError('NETBOX_DB_PASSWORD')", 'probe_database_failed'),
             ("import os; os.environ['UNAPPROVED_SECRET_NAME']", 'probe_database_failed'),
             ("raise RuntimeError('synthetic-secret')", 'probe_database_failed'),
+            ("raise PermissionError('synthetic-secret')", 'probe_file_access'),
+            ("import os; os.environ['NETBOX_PRIVATE_TEST']", 'probe_configuration'),
+            ("class OperationalError(Exception): pass\nraise OperationalError('synthetic-secret')",
+             'probe_connection'),
+            ("class Failure(Exception): sqlstate='42501'\nraise Failure()", 'probe_query_denied'),
             ("class Failure(Exception):\n sqlstate='28P01'\nraise Failure('synthetic-secret')",
              'probe_authentication'),
         )

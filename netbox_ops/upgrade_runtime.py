@@ -89,10 +89,15 @@ def verify_service_credentials(cfg: Configuration, services: ServiceCredentials)
 
 def _application_environment(base_python: Path, snapshot: MigrationEnvironmentSnapshot | None,
                              services: ServiceCredentials, environment: dict[str, str]) -> dict[str, str]:
-    if snapshot is not None:
-        return snapshot.application_environment(base_python)
-    services.observe(environment)
-    return upgrade_environment(base_python) | services.selected()
+    if snapshot is None:
+        services.observe(environment)
+        application = upgrade_environment(base_python) | services.selected()
+    else:
+        application = snapshot.application_environment(base_python)
+    # Both probes drop privileges. libpq consults HOME for .postgresql
+    # certificates even with an explicit password. Avoid root's private home.
+    application['HOME'] = '/'
+    return application
 
 
 def _diagnostic_probe(script: str) -> str:
@@ -112,10 +117,20 @@ except Exception as exc:
         if exc is None or id(exc) in visited:
             break
         visited.add(id(exc))
+        if isinstance(exc, PermissionError):
+            diagnostic['reason'] = 'file_access'
+        elif getattr(exc, 'sqlstate', None) == '42501':
+            diagnostic['reason'] = 'query_denied'
+        elif type(exc).__name__ == 'OperationalError':
+            diagnostic['reason'] = 'connection'
+        elif type(exc).__name__ == 'ImproperlyConfigured':
+            diagnostic['reason'] = 'configuration'
         if isinstance(exc, KeyError):
             for frame, _line in traceback.walk_tb(exc.__traceback__):
                 if frame.f_code is type(os.environ).__getitem__.__code__:
                     name = frame.f_locals.get('key')
+                    if isinstance(name, str) and name.startswith('NETBOX_') and name not in allowed:
+                        diagnostic = {'status': 'unknown', 'reason': 'configuration'}
                     if isinstance(name, str) and name in allowed and name not in os.environ:
                         diagnostic = {'status': 'unknown', 'reason': 'missing_variable', 'variable': name}
                         break
@@ -143,6 +158,14 @@ def _probe_failure(result) -> UpgradeMessage:
                     and isinstance(value['variable'], str) and value['variable'] in CREDENTIAL_NAMES):
                 return UpgradeMessage('required environment variable missing: {variable}',
                                       'probe_missing_variable', variable=value['variable'])
+            for reason, message in (
+                ('connection', 'PostgreSQL connection failed. Check the host, port and TLS settings.'),
+                ('file_access', 'Access denied reading local configuration or certificates.'),
+                ('query_denied', 'PostgreSQL denied the read-only query. Check the database role.'),
+                ('configuration', 'NetBox configuration failed to load. Check the required service variables.'),
+            ):
+                if value == {'status': 'unknown', 'reason': reason}:
+                    return UpgradeMessage(message, 'probe_' + reason)
             if value == {'status': 'unknown', 'reason': 'authentication'}:
                 return UpgradeMessage('database authentication failed', 'probe_authentication')
     return UpgradeMessage('read-only database probe failed', 'probe_database_failed')
@@ -226,7 +249,7 @@ def validate_upgrade_runtime(
                 )
                 if result.returncode:
                     failure = _probe_failure(result)
-                    if failure.key in ('probe_missing_variable', 'probe_authentication'):
+                    if failure.key != 'probe_database_failed':
                         raise _ClassifiedProbeFailure(failure)
                     raise ValueError
                 if result.stdout.strip() != expected:
@@ -556,8 +579,7 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
                     failure = _probe_failure(result)
                     return LtreeEvidence(
                         'unknown', (*details, diagnostic_prefix(prefix, failure)), identity,
-                        migration_configuration_failed=(migration and failure.key in
-                                                        ('probe_missing_variable', 'probe_authentication')),
+                        migration_configuration_failed=(migration and failure.key != 'probe_database_failed'),
                     )
                 if not isinstance(result.stdout, str) or len(result.stdout) > 16384:
                     return LtreeEvidence('unknown', (*details, diagnostic_prefix(prefix, UpgradeMessage(
