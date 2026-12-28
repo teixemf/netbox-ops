@@ -18,7 +18,7 @@ GOOD_SYSTEMD_RESPONSE = '\n'.join([
 class CliParserTests(unittest.TestCase):
     def test_every_menu_action_has_cli_parser(self):
         parser = build_parser()
-        self.assertEqual(len(MENU_ACTIONS), 7)
+        self.assertEqual(len(MENU_ACTIONS), 8)
         for _, group, action, _ in MENU_ACTIONS:
             argv = [group] + ([action] if action else [])
             if group == 'restore':
