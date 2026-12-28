@@ -122,6 +122,11 @@ except Exception as exc:
         elif getattr(exc, 'sqlstate', None) == '42501':
             diagnostic['reason'] = 'query_denied'
         elif type(exc).__name__ == 'OperationalError':
+            # libpq can reject the connection before a SQLSTATE is available.
+            # Only a fixed classification may leave this process.
+            if 'password authentication failed for user' in str(exc):
+                diagnostic['reason'] = 'authentication'
+                break
             diagnostic['reason'] = 'connection'
         elif type(exc).__name__ == 'ImproperlyConfigured':
             diagnostic['reason'] = 'configuration'

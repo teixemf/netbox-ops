@@ -363,6 +363,9 @@ class RuntimeTests(unittest.TestCase):
             ("import os; os.environ['NETBOX_PRIVATE_TEST']", 'probe_configuration'),
             ("class OperationalError(Exception): pass\nraise OperationalError('synthetic-secret')",
              'probe_connection'),
+            ("class OperationalError(Exception): pass\n"
+             "raise OperationalError('password authentication failed for user synthetic-secret')",
+             'probe_authentication'),
             ("class Failure(Exception): sqlstate='42501'\nraise Failure()", 'probe_query_denied'),
             ("class Failure(Exception):\n sqlstate='28P01'\nraise Failure('synthetic-secret')",
              'probe_authentication'),
