@@ -1365,6 +1365,41 @@ class UpgradeTuiTests(InterfaceFixture):
                         if message.key == 'probe_missing_variable':
                             self.assertIn('NETBOX_DB_PASSWORD', lines[0][0])
 
+    def test_details_links_keep_the_complete_destination_and_skip_plain_terminals(self):
+        from netbox_ops.upgrade_dashboard import _draw_links
+        from netbox_ops.upgrade_ui import DATABASE_UPGRADE_GUIDE
+
+        links = [(3, 11, 'https://netboxlabs.com', DATABASE_UPGRADE_GUIDE)]
+        with patch('sys.stdout') as output, patch.dict(os.environ, {'TERM': 'dumb'}):
+            output.isatty.return_value = True
+            _draw_links(links)
+            output.write.assert_not_called()
+            os.environ['TERM'] = 'xterm-256color'
+            _draw_links(links)
+            data = output.write.call_args.args[0]
+            self.assertIn('\x1b]8;;' + DATABASE_UPGRADE_GUIDE + '\x1b\\https://netboxlabs.com\x1b]8;;\x1b\\', data)
+
+    def test_arrow_only_details_scroll_and_return_with_full_links(self):
+        from netbox_ops.upgrade_ui import DATABASE_UPGRADE_GUIDE
+        from netbox_ops.upgrade_dashboard import _documentation_url
+
+        for language in LANGUAGES:
+            for size in ((16, 50), (36, 140)):
+                keys = [curses.KEY_DOWN, curses.KEY_RIGHT] + [curses.KEY_DOWN] * 41 + [curses.KEY_LEFT] * 3
+                dashboard, menu = self._dashboard(keys, dimensions=size, language=language)
+                evidence = [(str(i), '') for i in range(40)] + [(DATABASE_UPGRADE_GUIDE, 'muted')]
+                with patch('netbox_ops.upgrade_dashboard._draw_links') as draw:
+                    dashboard._show_details([('First', ''), ('Second', '')], {0: [], 1: evidence}, 0)
+                frames = menu.stdscr.frames
+                self.assertIn(menu.t('ut_details_arrows'), str(frames[0]))
+                self.assertIn('39', str(frames[-3]))
+                self.assertIn('[-]', str(frames[-2]))
+                self.assertIn('[+]', str(frames[-1]))
+                self.assertTrue(any(link[-1] == DATABASE_UPGRADE_GUIDE
+                                    for call in draw.call_args_list for link in call.args[0]))
+        self.assertIsNone(_documentation_url('https://example.invalid'))
+        self.assertIsNone(_documentation_url(DATABASE_UPGRADE_GUIDE + '\x1b[2J'))
+
     def test_preliminary_ltree_issue_groups_probe_failure_with_service_observation(self):
         from netbox_ops.upgrade_messages import UpgradeMessage, diagnostic_prefix
 
@@ -1388,6 +1423,7 @@ class UpgradeTuiTests(InterfaceFixture):
             group, = [group for group in groups if group[0][0] == menu.t('ut_ltree_migration_probe_short')]
             self.assertIn((menu.t('ut_ltree_service_confirmed'), 'muted'), group[1])
             self.assertIn((str(observation), 'muted'), group[2])
+            self.assertNotIn('verify-database-permissions', str(group))
 
     def test_missing_ltree_summary_uses_one_failure_and_keeps_context(self):
         from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation

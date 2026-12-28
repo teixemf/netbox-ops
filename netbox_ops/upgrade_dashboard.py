@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import curses
+import os
+import re
+import sys
 from collections import OrderedDict
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextvars import copy_context
@@ -43,6 +46,26 @@ _MOVE = (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_HOME, curses.KEY_END,
 _ACTIONS = ('suggest', 'reset', 'refresh', 'review')
 _STYLES = {'supported': 'success', 'warning': 'warning', 'conflict': 'failure', 'unchecked': 'muted'}
 _MAX_PICKER_CONTINUATIONS = 3
+
+
+def _documentation_url(text):
+    url = text.strip()
+    if url in (DATABASE_UPGRADE_GUIDE, REQUIREMENTS_SOURCE) or re.fullmatch(
+            r'https://netboxlabs[.]com/docs/netbox/release-notes/version-[0-9]+[.][0-9]+', url):
+        return url
+    return None
+
+
+def _draw_links(links):
+    # Curses counts escape sequences as cells. Overlay only the already
+    # wrapped ASCII URL fragments after refresh, restoring cursor position.
+    if not links or not sys.stdout.isatty() or os.environ.get('TERM', 'dumb') in ('dumb', 'linux'):
+        return
+    output = ['\x1b7']
+    for y, x, fragment, url in links:
+        output.append(f'\x1b[{y + 1};{x + 1}H\x1b]8;;{url}\x1b\\{fragment}\x1b]8;;\x1b\\')
+    sys.stdout.write(''.join(output) + '\x1b8')
+    sys.stdout.flush()
 
 
 def _calculate_validation(context, operation, target, pins):
@@ -662,7 +685,9 @@ class UpgradeDashboard:
             if cause := ltree_causes.get(review.ltree):
                 ltree_findings.add((scope, cause))
             style = 'warning' if review.ltree == 'available' and core_stage else 'failure'
-            yield (f'{scope} · ltree: {status}', style), guidance, [*technical, (DATABASE_UPGRADE_GUIDE, 'muted')]
+            if review.ltree in ('permission', 'available'):
+                technical.append((DATABASE_UPGRADE_GUIDE, 'muted'))
+            yield (f'{scope} · ltree: {status}', style), guidance, technical
 
         for blocker in plan.blockers:
             if (blocker not in ltree_probe_blockers and ltree_key(blocker) not in ltree_findings
@@ -1251,7 +1276,8 @@ class UpgradeDashboard:
                         if action:
                             technical.append((REQUIREMENTS_SOURCE, 'muted'))
                         if kind in (LTREE_PREREQUISITE, 'ltree_diagnostic'):
-                            technical.append((DATABASE_UPGRADE_GUIDE, 'muted'))
+                            if component.assessment.ltree and component.assessment.ltree.status in ('permission', 'available'):
+                                technical.append((DATABASE_UPGRADE_GUIDE, 'muted'))
                             if kind == 'ltree_diagnostic' and component.assessment.ltree is not None:
                                 ltree = component.assessment.ltree
                                 technical[:0] = [(self._message(detail), 'muted') for detail in ltree.details
@@ -1317,40 +1343,55 @@ class UpgradeDashboard:
         opened = set()
         offset = 0
         anchor = None
+        child = 0
         while True:
-            hint = self._key_hint('quit', 'back', 'rows_move', 'page', 'expand', priority=('expand',))
+            hint = self.t('ut_details_arrows')
             frame = menu._frame(self.t('ut_plan_title'), hint)
             if frame:
                 h, w = frame
                 height = h - 6
                 content = []
                 starts = {}
+                ends = {}
+                parent = None
                 pending = []
                 for index, line in enumerate(lines):
                     if pending and (index in folds or line[1] == 'section'):
                         content.extend(pending)
+                        ends[parent] = len(content)
                         pending = []
                     starts[index] = len(content)
                     expanded = index in opened
                     marker = ('▸ ' if index == focus else '  ') + ('[-]' if expanded else '[+]')
                     wrapped = menu._wrap_report_lines([line], w - 12, compact=True)
                     for n, (value, style) in enumerate(wrapped):
-                        content.append((marker if index in folds and not n else '', value, style))
+                        content.append((marker if index in folds and not n else '', value, style, None))
                     if expanded:
                         # Keep the path and recovery advice adjacent to the finding.
-                        evidence = []
+                        parent = index
                         for text, style in folds[index]:
                             if style.startswith('check_') and len(text) > w - 16:
                                 text = ' '.join(text.split())
-                            evidence.append((text, style))
-                        pending = [('', '  ' + value, style) for value, style in
-                                   menu._wrap_report_lines(evidence, w - 14, compact=True)]
+                            url = _documentation_url(text)
+                            for value, role in menu._wrap_report_lines([(text, style)], w - 14, compact=True):
+                                pending.append(('', '  ' + value, role, url))
                 content.extend(pending)
+                if pending:
+                    ends[parent] = len(content)
+                child = min(child, max(0, ends.get(focus, starts[focus] + 1) - starts[focus] - 1))
+                cursor = starts[focus] + child
                 if anchor is not None:
-                    offset = starts[focus] - min(height - 1, anchor)
+                    offset = cursor - min(height - 1, max(0, anchor))
                     anchor = None
                 offset = max(0, min(offset, max(0, len(content) - height)))
-                for y, (prefix, value, style) in enumerate(content[offset:offset + height], 3):
+                links = []
+                for y, (prefix, value, style, url) in enumerate(content[offset:offset + height], 3):
+                    if child and offset + y - 3 == cursor:
+                        prefix = '▸'
+                    elif child and prefix.startswith('▸'):
+                        prefix = ' ' + prefix[1:]
+                    if url:
+                        links.append((y, 9 + len(value) - len(value.lstrip()), value.strip(), url))
                     if prefix:
                         menu._put(y, 3, prefix, 'selected' if prefix.startswith('▸') else 'muted')
                     if style.startswith('check_'):
@@ -1360,27 +1401,56 @@ class UpgradeDashboard:
                 if len(content) > height:
                     menu._put(h - 3, 3, f'{offset + 1}-{offset + height}/{len(content)}', 'muted')
                 menu.stdscr.refresh()
+                _draw_links(links)
             key = menu.stdscr.getch()
             menu._check_quit(key)
             if key in (27, 3):
                 return
             if not frame:
                 continue
-            position = starts[focus] - offset
+            position = cursor - offset
             if key == curses.KEY_RESIZE:
                 anchor = position
+            elif key == curses.KEY_LEFT:
+                if child:
+                    child = 0
+                elif focus in opened:
+                    opened.remove(focus)
+                else:
+                    return
+                anchor = min(position, height // 2)
+            elif key == curses.KEY_RIGHT:
+                opened.add(focus)
+                anchor = min(position, height // 2)
             elif key in _ENTER:
+                child = 0
                 if 0 <= position < height:
                     opened.symmetric_difference_update({focus})
                     anchor = min(position, height // 2)
                 else:
                     anchor = 0
             elif key in (curses.KEY_NPAGE, curses.KEY_PPAGE):
+                child = 0
                 delta = height - 1 if key == curses.KEY_NPAGE else 1 - height
                 offset = max(0, min(offset + delta, len(content) - height))
                 focus = next((i for i in targets if offset <= starts[i] < offset + height), focus)
             elif key in _MOVE:
+                if key == curses.KEY_DOWN and cursor + 1 < ends.get(focus, 0):
+                    child += 1
+                    if position >= height - 1:
+                        anchor = height - 1
+                    continue
+                if key == curses.KEY_UP and child:
+                    child -= 1
+                    if position <= 0:
+                        anchor = 0
+                    continue
+                child = 0
                 focus = targets[move_selection(targets.index(focus), key, len(targets))]
+                if key == curses.KEY_UP and focus in ends:
+                    child = ends[focus] - starts[focus] - 1
+                    anchor = 1
+                    continue
                 if key == curses.KEY_HOME:
                     offset = 0
                 elif starts[focus] < offset or starts[focus] >= offset + height:
