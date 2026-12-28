@@ -59,6 +59,12 @@ visible when it fits, with a compact warning and scrollable full text on
 short screens. Resize clamps the review viewport. The normal keyboard footer
 remains separate from the input panel.
 
+Optional features use the same scrollable review and exact confirmation
+panel, with the short localized `YES` / `SIM` challenge. The reviewed
+fingerprint remains internal to the TUI; the CLI exposes it for exact-plan
+automation. The confirmed operation reports preparation, service stop, change,
+verification, service restoration and, if necessary, automatic recovery.
+
 ## Unified NetBox and plugin upgrades
 
 The main Upgrade NetBox entry opens a version-target dashboard. NetBox and

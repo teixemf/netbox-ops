@@ -18,26 +18,23 @@ def status_lines(snapshot, t):
     ]
 
 
-def plan_lines(review, t):
+def plan_lines(review, t, *, fingerprint=False):
     lines = status_lines(review.snapshot, t)
     lines.append((t('optional_plan_action', action=t('optional_' + review.action)), 'section'))
     if not review.changed:
         return lines + [(t('optional_no_change'), 'success')]
-    if review.requirements != review.snapshot.local:
-        lines.append((t('optional_change_requirements'), 'normal'))
-        if review.action == 'install':
-            version = review.snapshot.version or next(v for n, v, _ in review.wheels if n == backend.PACKAGE)
-            lines.append((f'+ dulwich=={version}', 'normal'))
-        else:
-            lines.append((f'- {review.snapshot.declaration}', 'normal'))
     for name, version, _ in review.wheels:
         lines.append((f'+ {name}=={version}', 'normal'))
     if review.action == 'remove' and review.snapshot.version:
-        lines.append((f'- dulwich=={review.snapshot.version} (venv)', 'normal'))
+        lines.append((f'- dulwich=={review.snapshot.version}', 'normal'))
+    if review.requirements != review.snapshot.local:
+        lines.append((t('optional_change_requirements'), 'normal'))
     if review.action == 'remove':
         lines.append((t('optional_custom_code'), 'warning'))
-    return lines + [(t('optional_stop_writers'), 'warning'),
-                    (t('optional_fingerprint', fingerprint=review.fingerprint), 'normal')]
+    lines.append((t('optional_stop_writers'), 'warning'))
+    if fingerprint:
+        lines.append((t('optional_fingerprint', fingerprint=review.fingerprint), 'normal'))
+    return lines
 
 
 def _error(exc, t):
@@ -55,14 +52,14 @@ def run_cli(action, cfg, t, approval=None):
             lines = status_lines(backend.inspect(), t)
         else:
             review = backend.plan(action, cfg)
-            lines = plan_lines(review, t)
+            lines = plan_lines(review, t, fingerprint=True)
         for line, _ in lines:
             print(line)
         if action != 'status' and review.changed:
             if approval is None:
                 print(t('optional_cli_approve', action=action, fingerprint=review.fingerprint))
                 return 0
-            changed = backend.execute(review, cfg, approval)
+            changed = backend.execute(review, cfg, approval, progress=lambda stage: print(t(stage), flush=True))
             print(t('optional_success' if changed else 'optional_no_change'))
         elif action != 'status' and approval is not None and approval != review.fingerprint:
             raise backend.OptionalDependencyError('optional_stale')
@@ -85,9 +82,10 @@ def text_menu(cfg, t):
         for line, _ in plan_lines(review, t):
             print(line)
         if review.changed:
-            token = action.upper() + ' GIT'
+            token = t('optional_confirm_token')
             if input(t('tui_confirm_token', token=token) + ' ').strip() == token:
-                changed = backend.execute(review, cfg, review.fingerprint)
+                changed = backend.execute(review, cfg, review.fingerprint,
+                                          progress=lambda stage: print(t(stage), flush=True))
                 print(t('optional_success' if changed else 'optional_no_change'))
     except (EOFError, KeyboardInterrupt):
         return
@@ -115,12 +113,20 @@ def run_tui(menu, cfg):
             if not review.changed:
                 menu._show_lines(title, lines)
                 continue
-            if not menu._confirm_token(title, t('optional_confirm'), action.upper() + ' GIT',
+            if not menu._confirm_token(title, t('optional_confirm'), t('optional_confirm_token'),
                                        summary=[(t('optional_confirm'), 'warning'), *lines]):
                 continue
             try:
-                changed = backend.execute(review, cfg, review.fingerprint)
+                def progress(stage):
+                    frame = menu._frame(title, t('tui_quit_blocked'))
+                    if frame:
+                        for row, line in enumerate(menu._confirmation_wrap(t(stage), frame[1] - 6), 3):
+                            menu._put(row, 3, line, 'section')
+                        menu.stdscr.refresh()
+
+                changed = backend.execute(review, cfg, review.fingerprint, progress=progress)
             finally:
+                menu._flush_input()
                 menu._invalidate_upgrade_session()
             menu._show_lines(title, [(t('optional_success' if changed else 'optional_no_change'), 'success')])
         except Exception as exc:
