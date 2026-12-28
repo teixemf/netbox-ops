@@ -128,11 +128,11 @@ def build_parser() -> argparse.ArgumentParser:
                 selector.add_argument('--plugins', choices=('all',), help='Select all discovered plugins.')
                 cmd.add_argument('--netbox-version', help='Target stable NetBox release; defaults to newest.')
 
-    optional = top.add_parser('optional-dependencies', help='Manage the Git Data Source dependency.')
+    optional = top.add_parser('optional-features', aliases=['optional-dependencies'], help='Manage optional NetBox features.')
     optional_actions = optional.add_subparsers(dest='action', required=True)
-    optional_actions.add_parser('status', help='Read Git dependency status.')
+    optional_actions.add_parser('status', help='Read Git feature status.')
     for operation in ('install', 'remove'):
-        command = optional_actions.add_parser(operation, help='Preview changes to the Git dependency.')
+        command = optional_actions.add_parser(operation, help='Preview changes to the Git feature.')
         command.add_argument('--approve-plan', help='Apply only the exact reviewed fingerprint.')
 
     top.add_parser('platform', help='Show OS family, systemd units and PostgreSQL tools (read-only).')
@@ -304,7 +304,7 @@ def perform_backup_action(group: str, action: str, cfg: Configuration,
 
 def dispatch(args: argparse.Namespace, t: Translator) -> int:
     action = getattr(args, 'action', '')
-    if args.command == 'optional-dependencies':
+    if args.command in ('optional-features', 'optional-dependencies'):
         from .optional_dependency_ui import run_cli
         return run_cli(action, load_config(args.config), t, getattr(args, 'approve_plan', None))
     if args.command == 'upgrade':

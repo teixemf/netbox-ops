@@ -19,10 +19,10 @@ from .migration_environment import isolated_dependency_environment, run_isolated
 from .plugin_inventory import normalize_name, _read_regular, _installed_packages
 from .plugin_upgrade import _parse
 from .restore_environment import netbox_runtime
-from .services import ExclusiveLock, SystemdServices, upgrade_recovery_pending, write_audit
+from .services import ExclusiveLock, SystemdServices, order_services, upgrade_recovery_pending, write_audit
 from .upgrade_discovery import GitNetBoxInstallation, inspect_git_installation
 from .upgrade_maintenance import begin_maintenance, finish_maintenance
-from .upgrade_process import run_managed, upgrade_signals
+from .upgrade_process import check_cancelled, run_managed, upgrade_signals
 from .upgrade_services import require_quiesced_writers
 
 PACKAGE = 'dulwich'
@@ -65,6 +65,7 @@ class Plan:
     snapshot: Snapshot
     requirements: bytes | None
     wheels: tuple[tuple[str, str, str], ...] = ()
+    rollback_wheels: tuple[tuple[str, str, str], ...] = ()
 
     @property
     def changed(self):
@@ -80,7 +81,7 @@ class Plan:
                 None if source.local is None else hashlib.sha256(source.local).hexdigest(),
                 source.packages, source.consumers, source.importable,
                 None if self.requirements is None else hashlib.sha256(self.requirements).hexdigest(),
-                self.wheels)
+                self.wheels, self.rollback_wheels)
         return hashlib.sha256(json.dumps(data).encode()).hexdigest()
 
 
@@ -233,7 +234,7 @@ def _verify_no_sources(cfg: Configuration, installation):
         raise OptionalDependencyError('optional_sources_unknown') from None
 
 
-def _resolve(snapshot, requirement):
+def _resolve(snapshot, requirement, *, rollback=False):
     """Resolve wheels with every already-installed distribution constrained.
 
     No upgrades, downgrades, source builds or unreviewed download locations.
@@ -244,7 +245,8 @@ def _resolve(snapshot, requirement):
         constraints.write_text(''.join(f'{name}=={version}\n' for name, version in snapshot.packages))
         report = folder / 'report.json'
         _pip(snapshot.installation, 'install', '--dry-run', '--report', str(report),
-             '--only-binary=:all:', '--index-url', _INDEX, '-c', str(constraints), requirement)
+             '--only-binary=:all:', '--index-url', _INDEX, '-c', str(constraints),
+             *(['--ignore-installed', '--no-deps'] if rollback else []), requirement)
         try:
             if report.stat().st_size > _LIMIT:
                 raise ValueError
@@ -258,12 +260,13 @@ def _resolve(snapshot, requirement):
                 url = urlsplit(entry['download_info']['url'])
                 digest = entry['download_info']['archive_info']['hashes']['sha256']
                 if (not _NAME.fullmatch(name) or not _VERSION.fullmatch(version)
-                        or name in dict(snapshot.packages) or name in wheels
+                        or (name in dict(snapshot.packages) and not rollback) or name in wheels
                         or url.scheme != 'https' or url.netloc != 'files.pythonhosted.org'
                         or not url.path.endswith('.whl') or not re.fullmatch(r'[0-9a-f]{64}', digest)):
                     raise ValueError
                 wheels[name] = (name, version, digest)
-            if PACKAGE not in wheels:
+            if PACKAGE not in wheels or (rollback and (set(wheels) != {PACKAGE}
+                    or wheels[PACKAGE][1] != snapshot.version)):
                 raise ValueError
             return tuple(sorted(wheels.values()))
         except (OSError, KeyError, TypeError, ValueError):
@@ -305,7 +308,11 @@ def plan(action: str, cfg: Configuration) -> Plan:
     _verify_no_sources(cfg, snapshot.installation)
     if PACKAGE in entries:
         del lines[entries[PACKAGE][0]]
-    return Plan(action, snapshot, ''.join(lines).encode() if snapshot.local is not None else None)
+    if snapshot.version and not snapshot.importable:
+        raise OptionalDependencyError('optional_existing_conflict')
+    rollback = _resolve(snapshot, f'{PACKAGE}=={snapshot.version}', rollback=True) if snapshot.version else ()
+    return Plan(action, snapshot, ''.join(lines).encode() if snapshot.local is not None else None,
+                rollback_wheels=rollback)
 
 
 def _publish(plan):
@@ -314,6 +321,10 @@ def _publish(plan):
     if _read_requirements(root, path.name) != plan.snapshot.local:
         raise OptionalDependencyError('optional_stale')
     if plan.requirements == plan.snapshot.local:
+        return
+    if plan.requirements is None:
+        path.unlink()
+        _sync_directory(root)
         return
     info = path.stat() if plan.snapshot.local is not None else None
     fd, temporary = tempfile.mkstemp(prefix='.netbox-ops-optional-', dir=root)
@@ -326,73 +337,182 @@ def _publish(plan):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
-        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _sync_directory(root)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
 
 
-def execute(review: Plan, cfg: Configuration, approval: str) -> bool:
-    """Apply only the exact reviewed plan under the existing operation lock.
+def _sync_directory(root):
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
-    The operator must stop both writers first via the service manager. No service
-    changes are implicit, and a pending marker blocks starts on partial failure.
-    """
+
+_WRITERS = ('netbox', 'netbox-rq')
+
+
+def _active_writers(systemd):
+    states = systemd.status(_WRITERS)
+    if (len(states) != len(_WRITERS) or {s.name for s in states} != set(_WRITERS)
+            or any(s.loaded != 'loaded' or s.active not in ('active', 'inactive') for s in states)):
+        raise OptionalDependencyError('optional_service_state')
+    return {s.name for s in states if s.active == 'active'}
+
+
+def _stop_writers(systemd, *, recovery=False):
+    # A failed start may leave a unit in the failed state. Explicitly stop
+    # both units in recovery before touching the venv again.
+    active = set(_WRITERS) if recovery else _active_writers(systemd)
+    if active:
+        systemd.stop(order_services('stop', active))
+    require_quiesced_writers(systemd)
+
+
+def _restore_writers(systemd, original):
+    active = _active_writers(systemd)
+    if active - original:
+        systemd.stop(order_services('stop', active - original))
+    if original - active:
+        systemd.start(order_services('start', original - active))
+    if _active_writers(systemd) != original:
+        raise OptionalDependencyError('optional_service_state')
+
+
+def _stage_wheels(installation, folder, wheels):
+    if not wheels:
+        return None
+    pins = folder / 'wheels.txt'
+    pins.write_text(''.join(f'{n}=={v} --hash=sha256:{h}\n' for n, v, h in wheels))
+    _pip(installation, 'download', '--only-binary=:all:', '--no-deps',
+         '--require-hashes', '--index-url', _INDEX, '--dest', str(folder),
+         '-r', str(pins), timeout=600)
+    return pins
+
+
+def _install_wheels(installation, pins, *, rollback=False):
+    _pip(installation, 'install', '--only-binary=:all:', '--no-deps',
+         '--require-hashes', '--no-index', '--find-links', str(pins.parent),
+         *(['--force-reinstall'] if rollback else []), '-r', str(pins), timeout=600)
+
+
+def _verify(installation, packages, importable):
+    _pip(installation, 'check')
+    actual, _ = _metadata(installation)
+    if dict(actual) != dict(packages) or _can_import(installation) != importable:
+        raise OptionalDependencyError('optional_verification_failed')
+
+
+def _rollback(review, pins):
+    snapshot = review.snapshot
+    installation = snapshot.installation
+    if review.wheels:
+        # Only distributions absent in the original reviewed environment.
+        _pip(installation, 'uninstall', '--yes', *(n for n, _, _ in review.wheels))
+    elif review.action == 'remove' and snapshot.version:
+        _install_wheels(installation, pins, rollback=True)
+    _verify(installation, snapshot.packages, snapshot.importable)
+    current = _read_requirements(installation.root, 'local_requirements.txt')
+    if current != snapshot.local:
+        if current != review.requirements:
+            raise OptionalDependencyError('optional_stale')
+        _publish(replace(review, snapshot=replace(snapshot, local=current), requirements=snapshot.local))
+    if _read_requirements(installation.root, 'local_requirements.txt') != snapshot.local:
+        raise OptionalDependencyError('optional_verification_failed')
+
+
+def _finish_verified_maintenance():
+    try:
+        finish_maintenance()
+    except Exception:
+        raise OptionalDependencyError('optional_marker_cleanup_failed') from None
+
+
+def execute(review: Plan, cfg: Configuration, approval: str, *, progress=lambda stage: None) -> bool:
+    """Apply the exact reviewed plan, restoring the original writers on success or verified rollback."""
+    def report(stage):
+        # A terminal resize or closed output pipe must not interrupt recovery.
+        try:
+            progress(stage)
+        except Exception:
+            pass
+
     if os.geteuid() != 0:
         raise OptionalDependencyError('root_required_actions')
     if approval != review.fingerprint:
         raise OptionalDependencyError('optional_stale')
-    with ExclusiveLock(), upgrade_signals():
+    with ExclusiveLock(), upgrade_signals() as cancellation:
         if upgrade_recovery_pending():
             raise OptionalDependencyError('optional_recovery_pending')
+        report('optional_progress_prepare')
         fresh = plan(review.action, cfg)
         if fresh.fingerprint != approval:
             raise OptionalDependencyError('optional_stale')
         if not fresh.changed:
             return False
         installation = fresh.snapshot.installation
-        systemd = SystemdServices(cfg)
-        try:
-            require_quiesced_writers(systemd)
-        except Exception:
-            raise OptionalDependencyError('optional_stop_writers') from None
-        if fresh.action == 'remove':
-            _verify_no_sources(cfg, installation)
+        systemd = SystemdServices(cfg, isolated=True)
         _pip(installation, 'check')
-        write_audit(f'optional git {fresh.action} begin {approval}')
-        begin_maintenance()
-        try:
-            require_quiesced_writers(systemd)
-            if fresh.wheels:
-                with tempfile.TemporaryDirectory(prefix='netbox-ops-optional-') as folder:
-                    pins = Path(folder) / 'wheels.txt'
-                    pins.write_text(''.join(f'{n}=={v} --hash=sha256:{h}\n' for n, v, h in fresh.wheels))
-                    _pip(installation, 'install', '--only-binary=:all:', '--no-deps',
-                         '--require-hashes', '--index-url', _INDEX, '-r', str(pins), timeout=600)
-            elif fresh.action == 'remove' and fresh.snapshot.version:
-                _pip(installation, 'uninstall', '--yes', PACKAGE)
-            _pip(installation, 'check')
-            actual, _ = _metadata(installation)
-            expected = dict(fresh.snapshot.packages)
-            expected.update((n, v) for n, v, _ in fresh.wheels)
-            if fresh.action == 'remove':
-                expected.pop(PACKAGE, None)
-            if dict(actual) != expected or _can_import(installation) != (fresh.action == 'install'):
-                raise OptionalDependencyError('optional_verification_failed')
-            require_quiesced_writers(systemd)
-            _publish(fresh)
-            if _read_requirements(installation.root, 'local_requirements.txt') != fresh.requirements:
-                raise OptionalDependencyError('optional_verification_failed')
-            write_audit(f'optional git {fresh.action} verified {approval}')
-            finish_maintenance()
-        except BaseException:
-            # Never clear the marker, restart services, or claim rollback.
+        with tempfile.TemporaryDirectory(prefix='netbox-ops-optional-') as folder:
+            pins = _stage_wheels(installation, Path(folder), fresh.wheels or fresh.rollback_wheels)
+            original = _active_writers(systemd)
+            check_cancelled()
+            write_audit(f'optional git {fresh.action} begin {approval}; active writers: {sorted(original)}')
+            begin_maintenance()
+            mutating = False
             try:
-                write_audit(f'optional git {fresh.action} incomplete {approval}')
-            finally:
-                raise OptionalDependencyError('optional_partial_failure') from None
+                report('optional_progress_stop')
+                _stop_writers(systemd)
+                if fresh.action == 'remove':
+                    _verify_no_sources(cfg, installation)
+                check_cancelled()
+                require_quiesced_writers(systemd)
+                report('optional_progress_apply')
+                mutating = True
+                if fresh.wheels:
+                    _install_wheels(installation, pins)
+                elif fresh.action == 'remove' and fresh.snapshot.version:
+                    _pip(installation, 'uninstall', '--yes', PACKAGE)
+                expected = dict(fresh.snapshot.packages)
+                expected.update((n, v) for n, v, _ in fresh.wheels)
+                if fresh.action == 'remove':
+                    expected.pop(PACKAGE, None)
+                report('optional_progress_verify')
+                _verify(installation, expected, fresh.action == 'install')
+                require_quiesced_writers(systemd)
+                _publish(fresh)
+                if _read_requirements(installation.root, 'local_requirements.txt') != fresh.requirements:
+                    raise OptionalDependencyError('optional_verification_failed')
+                check_cancelled()
+                report('optional_progress_restore')
+                _restore_writers(systemd, original)
+                write_audit(f'optional git {fresh.action} verified {approval}')
+            except BaseException as exc:
+                # A cancelled mutation still needs recovery; a second signal can
+                # interrupt it, in which case the persistent marker is retained.
+                cancellation.requested = False
+                try:
+                    report('optional_progress_rollback')
+                    if mutating:
+                        _stop_writers(systemd, recovery=True)
+                        _rollback(fresh, pins)
+                        require_quiesced_writers(systemd)
+                    _restore_writers(systemd, original)
+                    write_audit(f'optional git {fresh.action} rolled back {approval}')
+                except BaseException:
+                    try:
+                        _stop_writers(systemd, recovery=True)
+                    except BaseException:
+                        pass
+                    try:
+                        write_audit(f'optional git {fresh.action} incomplete {approval}')
+                    finally:
+                        raise OptionalDependencyError('optional_partial_failure') from None
+                _finish_verified_maintenance()
+                if not mutating and isinstance(exc, OptionalDependencyError):
+                    raise exc
+                raise OptionalDependencyError('optional_rolled_back') from None
+            _finish_verified_maintenance()
         return True

@@ -16,9 +16,9 @@ It brings common administration tasks into one terminal-based tool, designed for
 
 - Review and execute guarded NetBox, plugin-only and combined upgrade plans, including dependency preflight, exact plugin pins and verified recovery backups.
 - Browse official netbox-ops releases, review compatibility and install verified self-upgrade steps with transactional recovery.
-- Review, install and safely remove the optional Git Data Source dependency (dulwich) in the NetBox virtual environment.
+- Review, install and safely remove optional Git Data Source support, with automatic service maintenance and recovery.
 
-See [NetBox upgrades](docs/NETBOX_UPGRADE.md), [optional dependencies](docs/OPTIONAL_DEPENDENCIES.md) and [self-upgrade and recovery](docs/SELF_UPGRADE_RECOVERY.md) for requirements and limitations. These guides are available in the GitHub repository.
+See [NetBox upgrades](docs/NETBOX_UPGRADE.md), [optional features](docs/OPTIONAL_DEPENDENCIES.md) and [self-upgrade and recovery](docs/SELF_UPGRADE_RECOVERY.md) for requirements and limitations. These guides are available in the GitHub repository.
 
 ## Requirements
 
@@ -66,7 +66,7 @@ sudo netbox-ops backup combined
 
 New `combined` backups contain the PostgreSQL database and NetBox media files, not the entire NetBox installation. The CLI also supports separate `db` and `media` backups. Older `full` archives remain listed, verifiable, and restorable without conversion; new combined archives use the `.combined.tar.gz` extension and `kind=combined` metadata. Historical archives keep their original `.full.tar.gz` filename and `kind=full` metadata. Use `backup verify --kind full --file PATH` or `restore full --file PATH` for an older archive. Both `restore full` and `restore combined` support `--only db`, `--only media`, or `--only all`. Restores still require the existing safety checks and explicit confirmations.
 
-In the TUI main menu, select `3` (Upgrade NetBox) to discover installed inventory and available targets, then open unified NetBox and plugin upgrade management. Use the arrow keys and Enter to choose exact target versions; Tab opens the operation bar. Suggestions and preliminary compatibility are read-only. Validate the full plan before Review and execute becomes available. Select `4` for netbox-ops self-upgrade, `5` for [Nginx TLS certificate rotation](docs/NGINX_TLS.md) on RHEL 9 or `6` for [optional Git dependencies](docs/OPTIONAL_DEPENDENCIES.md). The CLI commands and text-mode menu are unchanged.
+In the TUI main menu, select `3` (Upgrade NetBox) to discover installed inventory and available targets, then open unified NetBox and plugin upgrade management. Use the arrow keys and Enter to choose exact target versions; Tab opens the operation bar. Suggestions and preliminary compatibility are read-only. Validate the full plan before Review and execute becomes available. Select `4` for netbox-ops self-upgrade, `5` for [Nginx TLS certificate rotation](docs/NGINX_TLS.md) on RHEL 9 or `6` for [optional features (Git)](docs/OPTIONAL_DEPENDENCIES.md). The CLI and text-mode menu provide the same optional-feature workflow.
 
 In the TUI Backups screen, use the arrow keys to preview a backup, Space to mark it, and Tab to focus the operations. Press `I` to read the full filename and details, or `B` for storage and inventory counts on a narrow terminal. Neither changes marks or executes an operation.
 

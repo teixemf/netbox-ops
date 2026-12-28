@@ -178,34 +178,43 @@ if [[ "$scenario" == netbox ]]; then
   chown -R netbox:netbox "$git_repo"
   git_apply() {
     local action=$1 fingerprint
-    fingerprint=$("${cli[@]}" optional-dependencies "$action" |
+    fingerprint=$("${cli[@]}" optional-features "$action" |
       sed -n 's/^Plan fingerprint: \([0-9a-f]\{64\}\)$/\1/p')
     [[ "$fingerprint" =~ ^[0-9a-f]{64}$ ]]
-    "${cli[@]}" optional-dependencies "$action" --approve-plan "$fingerprint"
+    "${cli[@]}" optional-features "$action" --approve-plan "$fingerprint"
     [[ ! -e "$marker" ]]
   }
-  systemctl stop netbox-rq netbox
+  systemctl is-active --quiet netbox
+  systemctl is-active --quiet netbox-rq
   git_apply install
-  "${cli[@]}" optional-dependencies status | grep -Fq 'Git backend imports: Yes'
-  "${cli[@]}" optional-dependencies install | grep -Fq 'No changes required.'
+  systemctl is-active --quiet netbox
+  systemctl is-active --quiet netbox-rq
+  "${cli[@]}" optional-features status | grep -Fq 'Git backend imports: Yes'
+  "${cli[@]}" optional-features install | grep -Fq 'No changes required.'
   (cd "$root/netbox" && runuser -u netbox -- "$root/venv/bin/python" manage.py shell -c \
     "from core.models import DataSource; source=DataSource.objects.create(name='Optional Git CI',type='git',source_url='$git_repo'); source.sync(); assert source.datafiles.filter(path='fixture.txt').exists(); source.enabled=False; source.save()")
-  if "${cli[@]}" optional-dependencies remove > "$scratch/optional-blocked" 2>&1; then
+  if "${cli[@]}" optional-features remove > "$scratch/optional-blocked" 2>&1; then
     echo 'FAIL: removal allowed with a disabled Git Data Source' >&2
     exit 1
   fi
   grep -Fq 'Git Data Sources are configured' "$scratch/optional-blocked"
   (cd "$root/netbox" && runuser -u netbox -- "$root/venv/bin/python" manage.py shell -c \
     "from core.models import DataSource; DataSource.objects.get(name='Optional Git CI').delete()")
+  systemctl stop netbox-rq
   git_apply remove
+  systemctl is-active --quiet netbox
+  [[ $(systemctl show -p ActiveState --value netbox-rq) == inactive ]]
   cmp "$scratch/local-before-git" "$root/local_requirements.txt"
-  "${cli[@]}" optional-dependencies remove | grep -Fq 'No changes required.'
+  "${cli[@]}" optional-features remove | grep -Fq 'No changes required.'
+  systemctl stop netbox
   git_apply install
+  [[ $(systemctl show -p ActiveState --value netbox) == inactive ]]
+  [[ $(systemctl show -p ActiveState --value netbox-rq) == inactive ]]
   grep -E '^dulwich==[0-9]' "$root/local_requirements.txt" > "$scratch/git-pin"
   rm -rf -- "$git_repo"
   systemctl start netbox netbox-rq
   wait_health "$old"
-  echo 'PASS: Git sync, protected removal, install/remove/reinstall and requirements preservation'
+  echo 'PASS: Git sync, protected removal, automatic service-state restoration and requirements preservation'
 fi
 printf 'Source fixture: %s; NetBox %s; revision %s\n' "$fixture" "$old" "$(git -C "$root" rev-parse HEAD)"
 if [[ "$scenario" == cross-minor ]]; then
@@ -708,11 +717,11 @@ print('PASS: verified protected recovery archive, revision, pins and configurati
 PY
 if [[ "$scenario" == netbox ]]; then
   grep -Fxq "$(cat "$scratch/git-pin")" "$root/local_requirements.txt"
-  "${cli[@]}" optional-dependencies status | grep -Fq 'Git backend imports: Yes'
-  systemctl stop netbox-rq netbox
+  "${cli[@]}" optional-features status | grep -Fq 'Git backend imports: Yes'
   git_apply remove
   cmp "$scratch/local-before-git" "$root/local_requirements.txt"
-  systemctl start netbox netbox-rq
+  systemctl is-active --quiet netbox
+  systemctl is-active --quiet netbox-rq
   wait_health "$target"
   echo 'PASS: Git dependency persisted through upgrade and was safely removed'
 fi
