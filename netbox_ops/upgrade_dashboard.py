@@ -590,6 +590,12 @@ class UpgradeDashboard:
         name = self._message(item.name)
         return f'[{status}]  {name}  {item.installed or "?"} / {required}  ·  NetBox {stage}', 'status_' + style
 
+    def _ltree_service_confirmation(self, details):
+        if any(isinstance(detail, LtreeObservation) and dict(detail.params).get('service_usable')
+               for detail in details):
+            return [(self.t('ut_ltree_service_confirmed'), 'muted')]
+        return []
+
     def _exact_issues(self, checks=()):
         plan, t = self.plan, self.t
 
@@ -633,6 +639,7 @@ class UpgradeDashboard:
             'available': 'preflight_extension_plugins', 'unknown': 'preflight_extension_unknown',
         }
         ltree_findings = set()
+        ltree_probe_blockers = set()
         admin_review = self._ltree_action_review()
         core_stages = {stage.netbox_version for stage in plan.stages if stage.kind == 'netbox'}
         for review in plan.dependency_reviews:
@@ -642,6 +649,13 @@ class UpgradeDashboard:
             core_stage = review.version in core_stages
             status = t('upgrade_ltree_' + review.ltree)
             guidance = [(ltree_guidance(review.ltree, t, core=core_stage), 'muted')]
+            if review.ltree == 'unknown':
+                guidance[:0] = self._ltree_service_confirmation(review.ltree_details)
+                for detail in review.ltree_details:
+                    if isinstance(detail, UpgradeMessage) and not isinstance(detail, LtreeObservation):
+                        ltree_probe_blockers.add(f'{scope}: {detail}')
+                        if detail.key in ('prefix', 'probe_missing_variable', 'probe_authentication'):
+                            status = self._message(detail)
             if review is admin_review:
                 guidance.append((t('ut_ltree_review_from_plan'), 'title'))
             technical = [(self._message(detail), 'muted') for detail in review.ltree_details]
@@ -651,7 +665,8 @@ class UpgradeDashboard:
             yield (f'{scope} · ltree: {status}', style), guidance, [*technical, (DATABASE_UPGRADE_GUIDE, 'muted')]
 
         for blocker in plan.blockers:
-            if ltree_key(blocker) not in ltree_findings and runtime_key(blocker) not in runtime_findings:
+            if (blocker not in ltree_probe_blockers and ltree_key(blocker) not in ltree_findings
+                    and runtime_key(blocker) not in runtime_findings):
                 yield (self._message(blocker), 'failure'), (), checks
         pins = self._correctable_pins()
         for review in plan.dependency_reviews:
@@ -848,8 +863,6 @@ class UpgradeDashboard:
                            else 'ut_ltree_probe_failed_short')
                     return [(self.t(key), style)]
             lines = [(self.t('ut_ltree_diagnostic', stage=row.target, detail=self._message(detail)), style)]
-            if probe_failed:
-                lines.append((self.t('ut_ltree_check_dba'), 'muted'))
             return lines
         if self._evidence_kind(item) == 'ltree_observation':
             style = 'muted'
@@ -1228,7 +1241,7 @@ class UpgradeDashboard:
                         continue
                     reported.append(item)
                     kind = self._evidence_kind(item)
-                    if local and (getattr(kind, 'key', None) in local or kind == 'ltree_observation'):
+                    if kind == 'ltree_observation' or (local and getattr(kind, 'key', None) in local):
                         continue
                     prefix = '' if component is aggregate else self._name(component.component) + ' · '
                     finding = self._finding_lines(component, item, prefix=prefix, include_source=False)
@@ -1240,9 +1253,14 @@ class UpgradeDashboard:
                         if kind in (LTREE_PREREQUISITE, 'ltree_diagnostic'):
                             technical.append((DATABASE_UPGRADE_GUIDE, 'muted'))
                             if kind == 'ltree_diagnostic' and component.assessment.ltree is not None:
-                                if component.assessment.ltree.status == 'unknown':
+                                ltree = component.assessment.ltree
+                                technical[:0] = [(self._message(detail), 'muted') for detail in ltree.details
+                                                 if isinstance(detail, LtreeObservation)]
+                                if ltree.status == 'unknown':
                                     action = ltree_guidance('unknown', t, core=False)
                         guidance = finding[1:]
+                        if kind == 'ltree_diagnostic' and component.assessment.ltree is not None:
+                            guidance = self._ltree_service_confirmation(component.assessment.ltree.details) + guidance
                         if action:
                             guidance.append((action, 'muted'))
                         if not guidance and kind not in (LTREE_PREREQUISITE, 'ltree_diagnostic'):

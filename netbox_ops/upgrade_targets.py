@@ -641,7 +641,7 @@ class TargetModel:
         if ltree is not None:
             for detail in ltree.details:
                 evidence.append(_evidence('PostgreSQL ltree', detail,
-                                          'supports' if ltree.status == 'installed' else 'unknown',
+                                          'supports' if isinstance(detail, LtreeObservation) else 'unknown',
                                           kind='ltree_observation' if isinstance(detail, LtreeObservation) else 'ltree_diagnostic'))
         if target != self.installed.netbox or self.runtime_changed:
             python_stages = [self._stage_python(stage, (), incomplete_inventory=False) for stage in path]

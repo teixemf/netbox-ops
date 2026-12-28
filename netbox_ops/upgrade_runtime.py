@@ -578,7 +578,8 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
                 observation = (f'PostgreSQL={fields[0]}, role={fields[1]}, session={fields[2]}, '
                                f'schema={fields[3]}, search_path={fields[4]}, extension_schema={fields[5]}, '
                                f'installed={installed}, usable={usable}, available={available}, install_allowed={permitted}')
-                details.append(LtreeObservation('{prefix}: {message}', 'prefix', prefix=prefix, message=observation))
+                details.append(LtreeObservation('{prefix}: {message}', 'prefix', prefix=prefix, message=observation,
+                                                service_usable=not migration and installed and usable))
                 versions.add(int(version) if re.fullmatch(r'[0-9]{5,6}', version) else None)
                 rows.append((migration, schema, installed, usable, available, permitted, usage, address))
     except MigrationEnvironmentError as exc:
