@@ -4,7 +4,7 @@ The CI selector maps changed paths to the existing unit, PostgreSQL, packaging a
 
 Known upgrade and self-upgrade modules are listed explicitly. Review dependencies when adding a module or changing its responsibility; a familiar filename prefix alone is not evidence of safe reduced testing. The CLI, menu definitions and translation runtime affect all VM suites. The NetBox upgrade VM exercises the shared curses interface. TLS certificate handling has dedicated Python tests and no VM scenario.
 
-For English catalog edits, compare the base and HEAD values by key, including additions and removals. TLS keys (`tls_`, `nbo_stage_tls_`) select unit tests and upgrade UI keys (`ut_`) also select the NetBox upgrade VM. Any other changed key retains all VM suites. An unreadable or invalid comparison selects the full scope. Portuguese catalog changes retain unit coverage. Keep the release gates independent of this selector.
+For English catalog edits, compare the base and HEAD values by key, including additions and removals. TLS keys (`tls_`, `nbo_stage_tls_`) select unit tests while upgrade UI (`ut_`) and optional feature (`optional_`) keys also select the NetBox upgrade VM. The optional feature interface module (`netbox_ops/optional_dependency_ui.py`) selects unit tests and the NetBox upgrade VM, which exercises the shared CLI interface. Any other changed key retains all VM suites. An unreadable or invalid comparison selects the full scope. Portuguese catalog changes retain unit coverage. Keep the release gates independent of this selector.
 
 ## Efficiency evidence
 

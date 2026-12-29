@@ -133,7 +133,8 @@ class TestScope(unittest.TestCase):
                'netbox_ops/tls_upload.py', 'tests/test_nginx_tls.py']
         self.assertEqual(scope.select(tls), {'unit'})
         for path in ('netbox_ops/tui.py', 'netbox_ops/upgrade_dashboard.py',
-                     'netbox_ops/plugin_upgrade_paths.py', 'scripts/ci/cross_minor_metadata.py',
+                     'netbox_ops/plugin_upgrade_paths.py', 'netbox_ops/optional_dependency_ui.py',
+                     'scripts/ci/cross_minor_metadata.py',
                      'scripts/ci/migration-environment-e2e.py'):
             with self.subTest(path=path):
                 self.assertEqual(scope.select(tls + [path]), {'unit', 'netbox'})
@@ -145,6 +146,7 @@ class TestScope(unittest.TestCase):
         for after, expected in (
             (b'{"tls_new":"new"}', {'unit'}),
             (b'{"ut_title":"new"}', {'unit', 'netbox'}),
+            (b'{"optional_loading_status":"new"}', {'unit', 'netbox'}),
             (b'{"tls_new":"new","shared":"new"}', scope.VMS | {'unit'}),
         ):
             with self.subTest(after=after), patch.object(

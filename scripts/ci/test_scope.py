@@ -95,7 +95,7 @@ def file_scope(path: str) -> frozenset[str]:
         return VMS | {'unit', 'package'}
     if path in {'netbox_ops/backups.py', 'netbox_ops/restore_environment.py'}:
         return frozenset({'unit', 'postgres', 'netbox', 'baseline'})
-    if path in NETBOX_UPGRADE_PATHS or path == 'netbox_ops/tui.py':
+    if path in NETBOX_UPGRADE_PATHS or path in {'netbox_ops/tui.py', 'netbox_ops/optional_dependency_ui.py'}:
         return frozenset({'unit', 'netbox'})
     if path in {'netbox_ops/cli.py', 'netbox_ops/menu.py'}:
         return VMS | {'unit'}
@@ -111,7 +111,7 @@ def file_scope(path: str) -> frozenset[str]:
 
 
 def english_scope(base: str) -> frozenset[str]:
-    """Only narrow changes confined to the TLS or upgrade UI catalog keys."""
+    """Only narrow changes confined to TLS, upgrade UI or optional-feature catalog keys."""
     path = 'netbox_ops/i18n/en.json'
     before, after = (
         json.loads(subprocess.check_output(['git', 'show', f'{rev}:{path}']))
@@ -124,7 +124,7 @@ def english_scope(base: str) -> frozenset[str]:
     for key in before.keys() | after.keys():
         if before.get(key) == after.get(key):
             continue
-        if key.startswith('ut_'):
+        if key.startswith(('ut_', 'optional_')):
             suites.add('netbox')
         elif not key.startswith(('tls_', 'nbo_stage_tls_')):
             return file_scope(path)
