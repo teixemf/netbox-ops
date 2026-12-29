@@ -361,13 +361,28 @@ class UITests(unittest.TestCase):
             self.assertNotIn(review.fingerprint, lines)
 
     def test_tui_cancel_never_applies(self):
-        review = dep.Plan('remove', snapshot(b'dulwich\n', True), b'')
-        menu = MagicMock(t=Translator('pt'))
-        menu._choose.side_effect = [1, None]
-        menu._confirm_token.return_value = False
-        with patch.object(ui.os, 'geteuid', return_value=0), patch.object(dep, 'inspect', return_value=review.snapshot), \
-                patch.object(dep, 'plan', return_value=review), patch.object(dep, 'execute') as execute:
-            ui.run_tui(menu, CFG)
-        execute.assert_not_called()
-        self.assertEqual(menu._confirm_token.call_args.args[2], 'SIM')
-        self.assertNotIn(review.fingerprint, str(menu._confirm_token.call_args))
+        cases = (
+            ('en', 0, 'YES', dep.Plan('install', snapshot(), b'dulwich==0.24.1\n', (WHEEL,))),
+            ('pt', 1, 'SIM', dep.Plan('remove', snapshot(b'dulwich\n', True), b'')),
+        )
+        for language, choice, token, review in cases:
+            with self.subTest(action=review.action):
+                t = Translator(language)
+                menu = MagicMock(t=t)
+                menu._choose.side_effect = [choice, None]
+                menu._confirm_token.return_value = False
+                menu._progress_job.side_effect = lambda title, worker, *, waiting: worker(None)
+                with patch.object(ui.os, 'geteuid', return_value=0), \
+                        patch.object(dep, 'inspect', return_value=review.snapshot), \
+                        patch.object(dep, 'plan', return_value=review) as plan, \
+                        patch.object(dep, 'execute') as execute:
+                    ui.run_tui(menu, CFG)
+                plan.assert_called_once_with(review.action, CFG)
+                execute.assert_not_called()
+                self.assertEqual([call.kwargs['waiting'] for call in menu._progress_job.call_args_list], [
+                    t('optional_loading_status'),
+                    t('optional_loading_plan', action=t('optional_' + review.action)),
+                    t('optional_loading_status'),
+                ])
+                self.assertEqual(menu._confirm_token.call_args.args[2], token)
+                self.assertNotIn(review.fingerprint, str(menu._confirm_token.call_args))

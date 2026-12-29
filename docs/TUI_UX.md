@@ -60,8 +60,10 @@ short screens. Resize clamps the review viewport. The normal keyboard footer
 remains separate from the input panel.
 
 Optional features use the same scrollable review and exact confirmation
-panel, with the short localized `YES` / `SIM` challenge. The reviewed
-fingerprint remains internal to the TUI; the CLI exposes it for exact-plan
+panel, with the short localized `YES` / `SIM` challenge. While status and
+plan checks run, show a localized waiting message and keep redrawing on
+terminal resize. The reviewed fingerprint remains internal to the TUI; the
+CLI exposes it for exact-plan
 automation. The confirmed operation reports preparation, service stop, change,
 verification, service restoration and, if necessary, automatic recovery.
 

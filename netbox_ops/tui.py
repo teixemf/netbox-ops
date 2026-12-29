@@ -1675,17 +1675,13 @@ class CursesMenu:
                 else:
                     selected.add(name)
 
-    def _upgrade_job(self, title: str, worker, *, error_key: str = 'upgrade_discovery_error'):
-        """Keep curses in the UI thread and show actual backend stage progress."""
+    def _progress_job(self, title: str, worker, *, waiting: str | None = None):
+        """Run a worker while the UI thread redraws its waiting or progress screen."""
         from contextvars import copy_context
-        from .upgrade_diagnostics import discovery_error_rows, execution_error_rows
-        from .upgrade_discovery import UpgradeDiscoveryError
-        from .upgrade_execution import UpgradeExecutionError
-        from .upgrade_process import UpgradeInterrupted, upgrade_signals
+        from .upgrade_process import upgrade_signals
         events = queue.SimpleQueue()
         phase, done, total = 'preflight', 0, 0
         tick = 0
-        diagnostics = []
         self.stdscr.timeout(150)
         try:
             with upgrade_signals(), concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -1696,13 +1692,30 @@ class CursesMenu:
                         phase, done, total = events.get_nowait()
                     frame = self._frame(title, self.t('tui_quit_blocked'))
                     if frame:
-                        self._put(4, 3, self.t('upgrade_progress', phase=self.t('upgrade_phase_' + phase),
-                                              done=done, total=total))
-                        self._put(6, 3, ('|', '/', '-', '/')[tick % 4])
+                        if waiting is None:
+                            lines = [self.t('upgrade_progress', phase=self.t('upgrade_phase_' + phase),
+                                            done=done, total=total)]
+                        else:
+                            lines = self._confirmation_wrap(waiting, frame[1] - 6)
+                        for row, line in enumerate(lines, 4):
+                            self._put(row, 3, line)
+                        self._put(5 + len(lines), 3, ('|', '/', '-', '/')[tick % 4])
                         self.stdscr.refresh()
                     tick += 1
                     self.stdscr.getch()
                 return future.result()
+        finally:
+            self.stdscr.timeout(-1)
+            self._flush_input()
+
+    def _upgrade_job(self, title: str, worker, *, error_key: str = 'upgrade_discovery_error'):
+        from .upgrade_diagnostics import discovery_error_rows, execution_error_rows
+        from .upgrade_discovery import UpgradeDiscoveryError
+        from .upgrade_execution import UpgradeExecutionError
+        from .upgrade_process import UpgradeInterrupted
+
+        try:
+            return self._progress_job(title, worker)
         except UpgradeInterrupted:
             diagnostics = [(self.t('upgrade_cancelled'), 'failure')]
         except UpgradeDiscoveryError as exc:
@@ -1711,9 +1724,6 @@ class CursesMenu:
             diagnostics = execution_error_rows(exc, self.t)
         except Exception:
             diagnostics = [(self.t(error_key), 'failure')]
-        finally:
-            self.stdscr.timeout(-1)
-            self._flush_input()
         self._show_lines(title, diagnostics)
         return None
 

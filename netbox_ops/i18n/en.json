@@ -1275,6 +1275,8 @@
   "optional_no": "No",
   "optional_install": "Install Git support",
   "optional_remove": "Remove Git support",
+  "optional_loading_status": "Checking Git support in NetBox…",
+  "optional_loading_plan": "Preparing plan: {action}…",
   "optional_plan_action": "Plan: {action}",
   "optional_no_change": "No changes required.",
   "optional_change_requirements": "Update local_requirements.txt automatically.",
