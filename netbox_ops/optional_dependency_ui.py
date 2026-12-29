@@ -101,14 +101,16 @@ def run_tui(menu, cfg):
         return
     while True:
         try:
-            snapshot = backend.inspect()
+            snapshot = menu._progress_job(title, lambda _: backend.inspect(),
+                                          waiting=t('optional_loading_status'))
             selection = menu._choose(
                 title, [(t('optional_install'), 'action'), (t('optional_remove'), 'action')],
                 t('tui_back_hint'), overview=status_lines(snapshot, t), numeric_shortcuts=True)
             if selection not in (0, 1):
                 return
             action = ('install', 'remove')[selection]
-            review = backend.plan(action, cfg)
+            review = menu._progress_job(title, lambda _: backend.plan(action, cfg),
+                                        waiting=t('optional_loading_plan', action=t('optional_' + action)))
             lines = plan_lines(review, t)
             if not review.changed:
                 menu._show_lines(title, lines)
