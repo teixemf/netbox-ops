@@ -1421,9 +1421,23 @@ class UpgradeTuiTests(InterfaceFixture):
             groups = dashboard._issue_groups(dashboard._rows(), dashboard.snapshot, [])
             self.assertFalse(any('installed=True' in title for (title, _), _, _ in groups))
             group, = [group for group in groups if group[0][0] == menu.t('ut_ltree_migration_probe_short')]
-            self.assertIn((menu.t('ut_ltree_service_confirmed'), 'muted'), group[1])
+            self.assertFalse(group[1])
+            self.assertIn((menu.t('ut_ltree_service_confirmed'), 'muted'), group[2])
             self.assertIn((str(observation), 'muted'), group[2])
             self.assertNotIn('verify-database-permissions', str(group))
+            missing = UpgradeMessage('Migration environment is missing {variable}', 'probe_unsupported_variable',
+                                     variable='NETBOX_DB_HOST')
+            model._ltree_evidence = None
+            model._ltree_probe.return_value = LtreeEvidence('unknown', (observation, diagnostic_prefix(context, missing)))
+            model._invalidate()
+            dashboard.snapshot = model.evaluate(model.request())
+            self.assertTrue(model.accept(dashboard.snapshot))
+            lines, folds, _ = dashboard._report(dashboard._rows()[0])
+            index, = [i for i, (line, _) in enumerate(lines) if 'NETBOX_DB_HOST' in line]
+            self.assertNotIn(menu.t('ut_ltree_service_confirmed'), str(lines))
+            self.assertIn(menu.t('ut_ltree_service_confirmed'), str(folds[index]))
+            self.assertNotIn(lines[index][0], str(folds[index]))
+
 
     def test_missing_ltree_summary_uses_one_failure_and_keeps_context(self):
         from netbox_ops.upgrade_runtime import LtreeEvidence, LtreeObservation
@@ -2519,7 +2533,7 @@ class UpgradeTuiTests(InterfaceFixture):
                                 for line, style in overview))
             ltree, = [index for index, (line, _) in enumerate(overview)
                       if 'ltree:' in line and menu.t('upgrade_msg_probe_authentication') in line]
-            self.assertIn(menu.t('upgrade_msg_probe_authentication'), str(folds[ltree]))
+            self.assertNotIn(menu.t('upgrade_msg_probe_authentication'), str(folds[ltree]))
             self.assertFalse(dashboard._enabled('ltree'))
             self.assertFalse(dashboard._enabled('execute'))
 
