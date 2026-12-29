@@ -360,7 +360,7 @@ class RuntimeTests(unittest.TestCase):
             ("import os; os.environ['UNAPPROVED_SECRET_NAME']", 'probe_database_failed'),
             ("raise RuntimeError('synthetic-secret')", 'probe_database_failed'),
             ("raise PermissionError('synthetic-secret')", 'probe_file_access'),
-            ("import os; os.environ['NETBOX_PRIVATE_TEST']", 'probe_configuration'),
+            ("import os; os.environ['NETBOX_PRIVATE_TEST']", 'probe_unsupported_variable'),
             ("class OperationalError(Exception): pass\nraise OperationalError('synthetic-secret')",
              'probe_connection'),
             ("class OperationalError(Exception): pass\n"

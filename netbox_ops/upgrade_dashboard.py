@@ -681,12 +681,16 @@ class UpgradeDashboard:
                             status = self._message(detail)
             if review is admin_review:
                 guidance.append((t('ut_ltree_review_from_plan'), 'title'))
-            technical = [(self._message(detail), 'muted') for detail in review.ltree_details]
+            technical = [(self._message(detail), 'muted') for detail in review.ltree_details
+                         if self._message(detail) != status]
             if cause := ltree_causes.get(review.ltree):
                 ltree_findings.add((scope, cause))
             style = 'warning' if review.ltree == 'available' and core_stage else 'failure'
             if review.ltree in ('permission', 'available'):
                 technical.append((DATABASE_UPGRADE_GUIDE, 'muted'))
+            if review.ltree == 'unknown':
+                technical = [*guidance, *technical]
+                guidance = []
             yield (f'{scope} · ltree: {status}', style), guidance, technical
 
         for blocker in plan.blockers:
@@ -880,7 +884,7 @@ class UpgradeDashboard:
                 parts = dict(detail.params)
                 message, context = parts['message'], parts['prefix']
                 probe_failed = getattr(message, 'key', None) == 'probe_database_failed'
-                if getattr(message, 'key', None) in ('probe_missing_variable', 'probe_authentication'):
+                if getattr(message, 'key', None) in ('probe_missing_variable', 'probe_unsupported_variable', 'probe_authentication'):
                     return [(self._message(detail), style)]
                 if probe_failed and not include_source:
                     role = dict(context.params).get('context') if isinstance(context, UpgradeMessage) else None
@@ -1291,6 +1295,9 @@ class UpgradeDashboard:
                             guidance.append((action, 'muted'))
                         if not guidance and kind not in (LTREE_PREREQUISITE, 'ltree_diagnostic'):
                             guidance.append((t('ut_see_targets'), 'muted'))
+                        if kind == 'ltree_diagnostic':
+                            technical = [*guidance, *(line for line in technical if line[0] != finding[0][0])]
+                            guidance = []
                         issue(finding[0], technical, guidance)
         paths = (self.plan.plugin_paths if self._plan_matches() else
                  [component.plugin_path for component in rows if component.plugin_path])

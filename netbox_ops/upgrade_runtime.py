@@ -105,6 +105,7 @@ def _diagnostic_probe(script: str) -> str:
     return """
 import json
 import os
+import re
 import sys
 import traceback
 try:
@@ -134,12 +135,12 @@ except Exception as exc:
             for frame, _line in traceback.walk_tb(exc.__traceback__):
                 if frame.f_code is type(os.environ).__getitem__.__code__:
                     name = frame.f_locals.get('key')
-                    if isinstance(name, str) and name.startswith('NETBOX_') and name not in allowed:
-                        diagnostic = {'status': 'unknown', 'reason': 'configuration'}
-                    if isinstance(name, str) and name in allowed and name not in os.environ:
-                        diagnostic = {'status': 'unknown', 'reason': 'missing_variable', 'variable': name}
+                    if (isinstance(name, str) and name not in os.environ
+                            and (name in allowed or re.fullmatch(r'NETBOX_[A-Z0-9_]{1,63}', name))):
+                        reason = 'missing_variable' if name in allowed else 'unsupported_variable'
+                        diagnostic = {'status': 'unknown', 'reason': reason, 'variable': name}
                         break
-        if diagnostic['reason'] == 'missing_variable':
+        if diagnostic['reason'] in ('missing_variable', 'unsupported_variable'):
             break
         if getattr(exc, 'sqlstate', None) in ('28P01', '28000'):
             diagnostic = {'status': 'unknown', 'reason': 'authentication'}
@@ -163,6 +164,14 @@ def _probe_failure(result) -> UpgradeMessage:
                     and isinstance(value['variable'], str) and value['variable'] in CREDENTIAL_NAMES):
                 return UpgradeMessage('required environment variable missing: {variable}',
                                       'probe_missing_variable', variable=value['variable'])
+            if (set(value) == {'status', 'reason', 'variable'}
+                    and value['reason'] == 'unsupported_variable'
+                    and isinstance(value['variable'], str)
+                    and re.fullmatch(r'NETBOX_[A-Z0-9_]{1,63}', value['variable'])
+                    and value['variable'] not in CREDENTIAL_NAMES):
+                return UpgradeMessage(
+                    'Migration environment is missing {variable}. NetBox Ops does not copy this variable from the service.',
+                    'probe_unsupported_variable', variable=value['variable'])
             for reason, message in (
                 ('connection', 'PostgreSQL connection failed. Check the host, port and TLS settings.'),
                 ('file_access', 'Access denied reading local configuration or certificates.'),
@@ -170,7 +179,7 @@ def _probe_failure(result) -> UpgradeMessage:
                 ('configuration', 'NetBox configuration failed to load. Check the required service variables.'),
             ):
                 if value == {'status': 'unknown', 'reason': reason}:
-                    return UpgradeMessage(message, 'probe_' + reason)
+                    return UpgradeMessage(message, 'probe_settings_load' if reason == 'configuration' else 'probe_' + reason)
             if value == {'status': 'unknown', 'reason': 'authentication'}:
                 return UpgradeMessage('database authentication failed', 'probe_authentication')
     return UpgradeMessage('read-only database probe failed', 'probe_database_failed')
