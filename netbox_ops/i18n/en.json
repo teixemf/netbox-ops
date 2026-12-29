@@ -178,7 +178,7 @@
   "tui_action_unavailable": "Action unavailable for current service state.",
   "tui_confirm_token": "Type exactly {token} to confirm.",
   "tui_log_count_title": "Log entry count",
-  "tui_log_count_info": "Enter a number from 1 to 500.",
+  "tui_log_count_info": "Enter a number from 1 to {maximum}.",
   "tui_log_count_prompt": "Lines: ",
   "action_enable": "Enable at boot",
   "action_disable": "Disable at boot",

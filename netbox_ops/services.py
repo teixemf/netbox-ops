@@ -21,6 +21,7 @@ LOCK_PATH = Path('/run/lock/netbox-ops.lock')
 LOG_DIR = Path('/var/log/netbox-ops')
 LOG_PATH = LOG_DIR / 'operations.log'
 UPGRADE_PENDING_PATH = Path('/var/lib/netbox-ops/upgrade.pending')
+MAX_LOG_LINES = 10_000
 NETBOX_WRITERS = frozenset({'netbox', 'netbox-rq'})
 
 
@@ -131,8 +132,8 @@ class SystemdServices:
         """Return up to `lines` recent journal records without opening a pager."""
         if name not in self.config.units:
             raise ServiceError(f'Unknown service: {name}')
-        if type(lines) is not int or not 1 <= lines <= 500:
-            raise ServiceError('Log lines must be between 1 and 500')
+        if type(lines) is not int or not 1 <= lines <= MAX_LOG_LINES:
+            raise ServiceError(f'Log lines must be between 1 and {MAX_LOG_LINES}')
         result = self._run(['journalctl', '--no-pager', '--quiet',
                             '--output=short-iso', '--unit', self.config.units[name],
                             '--lines', str(lines)], timeout=30)

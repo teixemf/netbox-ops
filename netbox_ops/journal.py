@@ -11,7 +11,7 @@ import os
 import subprocess
 from typing import Callable
 
-from .services import ServiceError, SystemdServices
+from .services import MAX_LOG_LINES, ServiceError, SystemdServices
 from .config import SERVICE_NAMES
 
 
@@ -25,7 +25,7 @@ class JournalPanel:
         self.popen = popen
         self.name: str | None = None
         self.live = False
-        self.lines: deque[str] = deque(maxlen=500)
+        self.lines: deque[str] = deque(maxlen=MAX_LOG_LINES)
         self.sequence = 0
         self.error = ''
         self.loading = False
@@ -113,7 +113,7 @@ class JournalPanel:
                     self.error = str(exc)
             else:
                 if name == self.name and not self.live:
-                    self.lines = deque((self._sanitize(line) for line in lines), maxlen=500)
+                    self.lines = deque((self._sanitize(line) for line in lines), maxlen=MAX_LOG_LINES)
                     self.sequence = len(self.lines)
         if self._follow is None:
             return
