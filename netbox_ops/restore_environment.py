@@ -519,7 +519,7 @@ def run_application(runtime, arguments, *, environment=None, runner=run_managed,
             raise RuntimeErrorSafe('Cannot verify the read-only NetBox preflight paths')
         argv.append('--property=ProtectSystem=strict')
         argv.extend(f'--property=BindReadOnlyPaths={source}:{target}' for source, target in mounts)
-    argv.extend((str(runtime.python), '-I', '-S', '-c', _NATIVE_BOOTSTRAP, *args))
+    argv.extend(('--', str(runtime.python), '-I', '-S', '-c', _NATIVE_BOOTSTRAP, *args))
     if capture:
         # systemd forwards the actual descriptors into the non-root service.
         # Pipes avoid root-owned regular file descriptors rejected by SELinux.
@@ -537,6 +537,28 @@ def run_application(runtime, arguments, *, environment=None, runner=run_managed,
             _stop_credential_unit(unit)
     if result.returncode in (125, 243):
         raise RuntimeErrorSafe('Required systemd credential unavailable in the maintenance unit')
+    # systemd's service setup exit statuses describe the failed boundary
+    # without forwarding the unit's output or the invocation to the caller.
+    setup_phase = {
+        200: 'working directory', 203: 'executable', 208: 'standard input',
+        209: 'standard output', 216: 'group', 217: 'user', 222: 'standard error',
+        226: 'mount namespace', 227: 'no-new-privileges', 229: 'SELinux context',
+    }.get(result.returncode)
+    if setup_phase:
+        raise RuntimeErrorSafe(f'Cannot start the NetBox maintenance unit ({setup_phase})')
+    if result.returncode == 1:
+        error = result.stderr
+        if isinstance(error, bytes):
+            error = error.decode('utf-8', 'replace')
+        if error:
+            for marker, phase in (
+                ('Unknown assignment', 'unsupported transient unit property'),
+                ('Failed to connect to bus', 'system bus connection'),
+                ('Failed to start transient service unit', 'transient unit support'),
+                ('Failed to start transient service', 'transient unit support'),
+            ):
+                if marker in error:
+                    raise RuntimeErrorSafe(f'Cannot start the NetBox maintenance unit; verify {phase}')
     return result
 
 

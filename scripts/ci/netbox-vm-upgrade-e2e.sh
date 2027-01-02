@@ -593,9 +593,17 @@ def observe_execution(*args, **kwargs):
     try:
         return execute_plan(*args, **kwargs)
     except Exception as exc:
-        entries = traceback.extract_tb(exc.__traceback__)
-        location = ' > '.join(f'{Path(frame.filename).name}:{frame.lineno}' for frame in entries)
-        print(f'::error::Upgrade execution failed ({type(exc).__name__}, {location})')
+        error = exc
+        for _ in range(3):
+            if error is None:
+                break
+            entries = traceback.extract_tb(error.__traceback__)
+            location = ' > '.join(f'{Path(frame.filename).name}:{frame.lineno}' for frame in entries)
+            detail = ''
+            if type(error).__module__ == 'netbox_ops.restore_environment' and type(error).__name__ == 'RuntimeErrorSafe':
+                detail = f' {error}'
+            print(f'::error::Upgrade execution failed ({type(error).__name__}, {location}).{detail}')
+            error = error.__cause__ or error.__context__
         raise
 
 with patch('netbox_ops.upgrade_ui.execute_plan', side_effect=observe_execution):

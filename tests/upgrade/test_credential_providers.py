@@ -138,6 +138,24 @@ class ApplicationTransportTests(unittest.TestCase):
         stop.assert_called_once()
         self.assertIn('--unit=' + stop.call_args.args[0], native.call_args.args[0])
 
+    def test_native_credential_setup_diagnostics_are_redacted(self):
+        credential = NativeCredential('LoadCredential', 'db', Path('/etc/key'), (10,))
+        runtime = replace(self.runtime, credentials=(credential,))
+        for status, stderr, label in (
+            (208, self.canary, 'standard input'),
+            (226, self.canary, 'mount namespace'),
+            (1, 'Failed to start transient service unit: ' + self.canary, 'transient unit support'),
+        ):
+            with (self.subTest(status=status),
+                  patch('netbox_ops.restore_environment._source', return_value=((10,), None)),
+                  patch('netbox_ops.restore_environment.run_isolated_discovery',
+                        return_value=subprocess.CompletedProcess([], status, '', stderr)),
+                  patch('netbox_ops.restore_environment._stop_credential_unit') as stop):
+                with self.assertRaisesRegex(RuntimeErrorSafe, label) as error:
+                    run_application(runtime, ['-c', 'pass'])
+                self.assertNotIn(self.canary, str(error.exception))
+                stop.assert_called_once()
+
     def test_web_rq_mismatch_and_plan_rotation_never_serialize_credential_values(self):
         services = ServiceCredentials()
         services.observe_runtime('netbox', self.runtime)
