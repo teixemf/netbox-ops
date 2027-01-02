@@ -1,7 +1,6 @@
 """Combined upgrade tests with no network, migrations or service mutations."""
 import hashlib
 import io
-import os
 import subprocess
 import tarfile
 import tempfile
@@ -126,19 +125,18 @@ class CombinedStageTests(unittest.TestCase):
                     entry.type = tarfile.DIRTYPE
                     stream.addfile(entry)
 
-        actual_fstat, config_stat = os.fstat, config.stat()
+        actual_lstat = Path.lstat
 
-        def verify_fixture_config(fd):
-            info = actual_fstat(fd)
-            if os.path.samestat(info, config_stat):
+        def verify_fixture_config(path):
+            if path == config:
                 return SimpleNamespace(st_uid=0, st_mode=0o100644)
-            return info
+            return actual_lstat(path)
 
         with (patch('netbox_ops.upgrade_combined._run_git', side_effect=archive),
               patch('netbox_ops.upgrade_combined.run_checked') as command,
-              patch('netbox_ops.upgrade_combined.validate_upgrade_runtime'),
+              patch('netbox_ops.upgrade_combined.validate_upgrade_runtime') as validate,
               patch('netbox_ops.upgrade_combined.static_destination'),
-              patch('netbox_ops.upgrade_combined.os.fstat', side_effect=verify_fixture_config)):
+              patch.object(Path, 'lstat', autospec=True, side_effect=verify_fixture_config)):
             verify_combined_credential_preview(cfg, self.plan, (stage,), Path('/usr/bin/python3'), services, b'key')
 
         self.assertEqual(command.call_count, 4)
@@ -148,6 +146,13 @@ class CombinedStageTests(unittest.TestCase):
         self.assertEqual(pip.args[1][-2:], ['--upgrade', 'pip'])
         self.assertEqual(wheel.args[1][-1], 'wheel')
         self.assertEqual(install.args[1][-1], 'django==4.2.15')
+        original, candidate, _, configuration = validate.call_args.kwargs['mounts']
+        alias = original[1]
+        self.assertEqual(original[0], self.root / 'netbox')
+        self.assertEqual(alias.parent, self.root.parent)
+        self.assertLess(alias, candidate[1])
+        self.assertEqual(configuration, (alias / 'netbox/configuration.py', config))
+        self.assertFalse(alias.exists())
         for call in (pip, wheel, install):
             self.assertIn('--no-index', call.args[1])
             self.assertIn(str(stage.wheelhouse), call.args[1])

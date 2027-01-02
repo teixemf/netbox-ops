@@ -13,7 +13,6 @@ import tarfile
 import tempfile
 import zipfile
 from dataclasses import dataclass
-from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from typing import Callable
@@ -328,7 +327,7 @@ def verify_combined_credential_preview(cfg, plan, stages, base_python, services,
     """Rehearse each exact offline target with the service's paths and account.
 
     The private mount namespace substitutes the candidate code and venv. The
-    original configuration and standard local paths are mounted by descriptor,
+    original configuration and standard local paths are mounted read-only,
     so a credential in configuration.py never needs a plaintext preview copy.
     """
     live = plan.source.installation
@@ -339,7 +338,7 @@ def verify_combined_credential_preview(cfg, plan, stages, base_python, services,
             # Use the operation's private wheel staging filesystem. A full
             # NetBox virtualenv can exceed the host's /run tmpfs capacity.
             with (tempfile.TemporaryDirectory(prefix='nbo-target-', dir=stage.wheelhouse.parent) as temp,
-                  ExitStack() as stack):
+                  tempfile.TemporaryDirectory(prefix='.nbo-original-', dir=live.root.parent) as alias):
                 work = Path(temp)
                 archive, target = work / 'source.tar', work / 'target'
                 target.mkdir()
@@ -366,15 +365,18 @@ def verify_combined_credential_preview(cfg, plan, stages, base_python, services,
                     run_checked('wheel.prepare', [*install, *requirements], runner=runner, timeout=600,
                                 env=env, cwd=work, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                mounts = [(target / 'netbox', live.root / 'netbox'), (venv, live.root / 'venv')]
+                # systemd applies mounts in destination order and chases source
+                # symlinks, including /proc/*/fd links. Mount the original tree
+                # at an earlier sibling before the candidate shadows it.
+                original_tree = Path(alias)
+                mounts = [(live.root / 'netbox', original_tree),
+                          (target / 'netbox', live.root / 'netbox'), (venv, live.root / 'venv')]
                 for relative in ('netbox/netbox/configuration.py', 'netbox/netbox/ldap_config.py',
                                  'netbox/media', 'netbox/scripts', 'netbox/reports'):
                     original = live.root / relative
                     if not original.exists() and relative != 'netbox/netbox/configuration.py':
                         continue
-                    fd = os.open(original, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
-                    stack.callback(os.close, fd)
-                    info = os.fstat(fd)
+                    info = original.lstat()
                     preview = target / relative
                     if stat.S_ISDIR(info.st_mode):
                         preview.mkdir(exist_ok=True)
@@ -382,7 +384,7 @@ def verify_combined_credential_preview(cfg, plan, stages, base_python, services,
                         preview.touch(exist_ok=False)
                     else:
                         raise UpgradeExecutionError('Cannot safely mount a NetBox local path into the target rehearsal')
-                    mounts.append((Path(f'/proc/{os.getpid()}/fd/{fd}'), original))
+                    mounts.append((original_tree / Path(relative).relative_to('netbox'), original))
                 validate_upgrade_runtime(cfg, live, base_python, plan.source.inventory.enabled,
                                          services=services, credential_key=key, mounts=mounts)
                 static_destination(services.runtime(), live.root, services.selected(), mounts=mounts)
