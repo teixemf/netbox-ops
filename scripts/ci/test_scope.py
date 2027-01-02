@@ -75,7 +75,7 @@ def file_scope(path: str) -> frozenset[str]:
         return frozenset({'unit', VM_FIXTURES[path]})
     if path in SHARED_VM:
         return VMS | {'unit'}
-    if path == '.github/workflows/tests.yml':
+    if path in {'.github/workflows/tests.yml', 'scripts/ci/annotate-unittest.sh'}:
         return STANDARD
     if path.startswith('tests/integration/'):
         return frozenset({'unit', 'postgres'})

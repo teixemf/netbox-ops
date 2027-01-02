@@ -2,7 +2,7 @@
 # Only the CI host may launch this fixture in a disposable overlay.
 set -Eeuo pipefail
 # Report the failed fixture line without echoing commands or credentials.
-trap 'echo "FAIL: upgrade E2E fixture line $LINENO" >&2' ERR
+trap 'echo "::error::Upgrade E2E fixture failed at line $LINENO" >&2' ERR
 scenario=${1:?Missing scenario}
 source_version=${2:-4.4.10}
 fixture=${3:-fresh}

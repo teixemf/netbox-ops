@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run service and database backup smoke tests inside a disposable NetBox CI VM.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "::error::NetBox VM smoke fixture failed at line $LINENO" >&2' ERR
 
 fail() {
   echo "FAIL: $*" >&2

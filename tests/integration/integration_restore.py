@@ -448,14 +448,9 @@ class RealRestoreTests(unittest.TestCase):
                              _sql(DATABASE_IDENTITY_SQL, database=staged, cfg=self.cfg))
             return subprocess.CompletedProcess(arguments, 0, 'a' * 64)
 
-        def fixture_sql(query, **kwargs):
-            # The disposable cluster deliberately listens outside the normal
-            # production socket. All identity evidence still comes from PostgreSQL.
-            kwargs.pop('isolated', None)
-            return _sql(query, **kwargs)
-
-        with (patch('netbox_ops.backups._sql', side_effect=fixture_sql),
-              patch('netbox_ops.restore_environment.netbox_runtime', return_value=runtime),
+        # The harness exposes the same disposable cluster on the fixed socket
+        # used by restore validation and its separate fixture socket.
+        with (patch('netbox_ops.restore_environment.netbox_runtime', return_value=runtime),
               patch('netbox_ops.restore_environment.run_application', side_effect=verify)):
             self.manager.restore('db', source)
         self.assertEqual(len(observed), 2)

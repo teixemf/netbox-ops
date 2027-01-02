@@ -31,13 +31,14 @@ jobs:
       - name: Run unit and regression tests
         if: ${{ matrix.python != '3.12' && (needs.scope.result != 'success' || needs.scope.outputs.unit != 'false') }}
         run: |
+          set -o pipefail
           docker run --rm \
             --volume "$PWD:/workspace" \
             --workdir /workspace \
             python:${{ matrix.python }}-bookworm \
             bash -ec 'git config --global --add safe.directory /workspace
               bash -n install.sh upgrade.sh uninstall.sh
-              python -m unittest discover -s tests -p "test_*.py" -v'
+              python -m unittest discover -s tests -p "test_*.py" -v' 2>&1 | bash scripts/ci/annotate-unittest.sh
       - name: Run unit and regression tests with coverage
         if: ${{ matrix.python == '3.12' && (needs.scope.result != 'success' || needs.scope.outputs.unit != 'false') }}
         run: |
@@ -56,7 +57,7 @@ jobs:
               python -m coverage run --branch --source=netbox_ops -m unittest discover -s tests -p "test_*.py" -v
               python -m coverage report -m
               python -m coverage json -o /coverage/coverage.json
-              python -m coverage xml -o /coverage/coverage.xml'
+              python -m coverage xml -o /coverage/coverage.xml' 2>&1 | bash scripts/ci/annotate-unittest.sh
           {
             echo '### Full unit/regression coverage (Python 3.12)'
             python3 - "$report/coverage.json" <<'PY'
@@ -169,10 +170,11 @@ jobs:
       - name: Run real backup and restore tests
         if: ${{ needs.scope.result != 'success' || needs.scope.outputs.postgres != 'false' }}
         run: |
+          set -o pipefail
           docker run --rm \
             --volume "$PWD:/workspace:ro" \
             --workdir /workspace \
             "${{ matrix.image }}" \
             bash tests/integration/run_postgres.sh \
               python3 -m unittest discover -s tests/integration \
-              -p 'integration_*.py' -v
+              -p 'integration_*.py' -v 2>&1 | bash scripts/ci/annotate-unittest.sh

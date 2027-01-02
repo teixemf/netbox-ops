@@ -9,7 +9,7 @@ mode=${1:-}
 input_digest=${2:-}
 fail() {
   local status=${1:-}
-  printf 'FAIL: Rocky guest / %s%s\n' "$stage" "${status:+ status=$status}" >&3
+  printf '::error::Rocky guest failed at %s%s\n' "$stage" "${status:+ (status $status)}" >&3
   exit 1
 }
 exec 3>&1
