@@ -11,7 +11,7 @@ from . import __version__
 from .config import CONFIG_PATH, DEFAULT_RESTART, SERVICE_NAMES, ConfigError, Configuration, load_config
 from .i18n import LANGUAGES, Translator, detect_language
 from .menu import MENU_ACTIONS
-from .services import (CRITICAL_SERVICES, ExclusiveLock, ServiceError, SystemdServices,
+from .services import (CRITICAL_SERVICES, MAX_LOG_LINES, ExclusiveLock, ServiceError, SystemdServices,
                        challenge, order_services, perform_service_batch as perform_service_batch,
                        require_service_action_allowed, write_audit)
 
@@ -36,7 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help='Show one or more services; defaults to all.')
     logs = service_commands.add_parser('logs', help='Read recent journal records.')
     logs.add_argument('--service', choices=SERVICE_NAMES, required=True)
-    logs.add_argument('--lines', type=int, default=20, help='Number of records (1-500).')
+    logs.add_argument('--lines', type=int, default=20, help=f'Number of records (1-{MAX_LOG_LINES}).')
     for change in ('start', 'stop', 'enable', 'disable'):
         cmd = service_commands.add_parser(change, help=f'{change.title()} selected service(s).')
         cmd.add_argument('--service', choices=SERVICE_NAMES, action='append', required=True)

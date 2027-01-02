@@ -139,17 +139,17 @@ class NewServiceOperationsTests(unittest.TestCase):
     def test_service_logs_executes_bounded_journalctl(self):
         runner = MagicMock(return_value=subprocess.CompletedProcess([], 0, 'hello\x1b[31m\nnext\n', ''))
         manager = SystemdServices(Configuration(DEFAULT_UNITS), runner)
-        self.assertEqual(manager.logs('netbox', 50), ['hello [31m', 'next'])
+        self.assertEqual(manager.logs('netbox', 10_000), ['hello [31m', 'next'])
         call = runner.call_args.args[0]
         self.assertEqual(call[0], 'journalctl')
         self.assertEqual(call[call.index('--unit') + 1], 'netbox.service')
-        self.assertEqual(call[call.index('--lines') + 1], '50')
+        self.assertEqual(call[call.index('--lines') + 1], '10000')
         self.assertIn('--no-pager', call)
 
     def test_invalid_log_count_never_runs(self):
         runner = MagicMock()
         manager = SystemdServices(Configuration(DEFAULT_UNITS), runner)
-        for count in (0, 501, -1, '20', True):
+        for count in (0, 10_001, -1, '20', True):
             with self.subTest(count=count):
                 with self.assertRaises(ServiceError):
                     manager.logs('netbox', count)

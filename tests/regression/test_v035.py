@@ -215,6 +215,21 @@ class JournalUiTests(unittest.TestCase):
         viewport.horizontal(panel, 4, -8)
         self.assertEqual(viewport.column, 0)
 
+    def test_journal_preview_loads_more_than_500_records(self):
+        screen = FakeScreen([*map(ord, '10000'), 10], dimensions=(24, 80))
+        menu = CursesMenu(screen, Translator('en'))
+        count = menu._read_number(50)
+        self.assertEqual(count, 10_000)
+        systemd = MagicMock()
+        records = [f'record {number}' for number in range(10_000)]
+        systemd.logs.return_value = records
+        with JournalPanel(systemd, count=count) as panel:
+            panel.select('netbox')
+            panel._future.result(timeout=2)
+            panel.poll()
+            systemd.logs.assert_called_once_with('netbox', 10_000)
+            self.assertEqual(list(panel.lines), records)
+
     def test_live_follower_nonblocking_reads_and_closes(self):
         read_fd,write_fd=os.pipe()
         stream=os.fdopen(read_fd,'rb',buffering=0)
@@ -239,8 +254,9 @@ class JournalUiTests(unittest.TestCase):
             with JournalPanel(sd,popen=lambda *a,**k:child) as panel:
                 panel.select('netbox')
                 self.assertTrue(panel.set_live(True))
-                os.write(write_fd,b'2026-11-20 hello\n2026-11-20 world\n')
+                os.write(write_fd, b'2026-11-20 hello\n' + b'entry\n' * 600 + b'2026-11-20 world\n')
                 panel.poll()
+                self.assertEqual(len(panel.lines), 602)
                 self.assertIn('2026-11-20 hello',panel.lines)
                 self.assertIn('2026-11-20 world',panel.lines)
                 self.assertFalse(panel.set_live(False))
