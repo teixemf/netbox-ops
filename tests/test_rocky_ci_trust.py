@@ -527,9 +527,10 @@ class RoutingTests(unittest.TestCase):
                 def run(command, **kwargs):
                     action = command[1]
                     seen.append(configure.__globals__["PHASE"])
-                    self.assertEqual(kwargs, dict(check=True, capture_output=True, timeout=60, env=env))
+                    timeout = 120 if action == "stop" else 60
+                    self.assertEqual(kwargs, dict(check=True, capture_output=True, timeout=timeout, env=env))
                     if action == failing:
-                        raise subprocess.TimeoutExpired(command, 60, output=b"private")
+                        raise subprocess.TimeoutExpired(command, timeout, output=b"private")
                     return subprocess.CompletedProcess(command, 0, stdout=b"")
 
                 with (patch.dict(configure.__globals__, settings), patch.object(config, "CONFIG_PATH", policy),
