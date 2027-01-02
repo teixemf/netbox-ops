@@ -564,6 +564,7 @@ def stage_only(self):
 
 BaseDatabaseWrapper.ensure_connection = stage_only
 
+failure = 11
 try:
     if revision_key:
         plugin_material = configured_credential_material()
@@ -576,9 +577,11 @@ try:
         raise RuntimeError('NetBox database settings do not match the configured backup')
     db['NAME'] = stage
 
+    failure = 12
     import django
     django.setup()
 
+    failure = 13
     from django.db import connections
     with connections['default'].cursor() as cursor:
         cursor.execute(%r)
@@ -586,6 +589,7 @@ try:
         if (not identity.startswith(stage + '|')) or (expected and identity != expected):
             raise RuntimeError('Staged database connection verification failed')
 
+    failure = 14
     from django.db.migrations.executor import MigrationExecutor
     executor = MigrationExecutor(connections['default'])
     if executor.migration_plan(executor.loader.graph.leaf_nodes()):
@@ -594,12 +598,13 @@ try:
     from django.core.management import call_command
     call_command('migrate', check=True, interactive=False, verbosity=0,
                  stdout=io.StringIO(), stderr=io.StringIO())
+    failure = 15
     if revision_key:
         print(credential_revision(revision_key, settings, db, plugin_material))
-except SystemExit:
-    raise
+except SystemExit as error:
+    sys.exit(10 if error.code == 10 else failure)
 except BaseException:
-    sys.exit(11)
+    sys.exit(failure)
 """ % DATABASE_IDENTITY_SQL
 
 _RESTORE_CREDENTIAL_CHECK = APPLICATION_CREDENTIAL_REVISION + """
@@ -638,7 +643,11 @@ def check_staged_migrations(cfg: Configuration, database: str, runner=run_manage
             if result.returncode == 10:
                 raise RuntimeErrorSafe('Restored database has unapplied NetBox or plugin migrations')
             if result.returncode:
-                raise RuntimeErrorSafe('Cannot validate NetBox and plugin migrations on staged database')
+                phase = {
+                    11: 'settings loading', 12: 'application initialization', 13: 'database identity',
+                    14: 'migration graph', 15: 'credential consistency', 226: 'systemd mount namespace',
+                }.get(result.returncode, 'application command launch')
+                raise RuntimeErrorSafe(f'Cannot validate NetBox and plugin migrations on staged database ({phase})')
             services.observe_signature(result.stdout.strip())
     except MigrationEnvironmentError:
         raise RuntimeErrorSafe('NetBox web and RQ credential sources differ') from None

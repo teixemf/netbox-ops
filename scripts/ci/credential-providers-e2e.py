@@ -17,6 +17,7 @@ MARKER = Path('/run/netbox-ops-ci-e2e')
 STATE = Path('/etc/netbox-ops-ci-credential-providers')
 UNITS = ('netbox.service', 'netbox-rq.service')
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8'}
+PROVIDER = 'setup'
 
 
 def run(*command, check=True, input=None, timeout=300):
@@ -56,6 +57,7 @@ def combined_config(secret_expression):
 
 
 def exercise(mode):
+    global PROVIDER
     sys.path.insert(0, '/opt/netbox-ops')
     from netbox_ops.backups import _sql
     from netbox_ops.config import load_config
@@ -133,6 +135,7 @@ def exercise(mode):
         checking = True
         expected = _sql(DATABASE_IDENTITY_SQL, database=staged, cfg=cfg, isolated=True)
         for label, directives, configuration, expected_providers in cases:
+            PROVIDER = label
             print(f'Checking {label} credential delivery', flush=True)
             set_units(directives, dropins)
             CONFIG.write_bytes(source + configuration)
@@ -226,5 +229,9 @@ if __name__ == '__main__':
     except Exception as error:
         frames = traceback.extract_tb(error.__traceback__)
         location = ' > '.join(f'{Path(frame.filename).name}:{frame.lineno}' for frame in frames)
-        print(f'::error::Credential-provider VM fixture failed ({phase}, {type(error).__name__}, {location})')
+        detail = ''
+        if type(error).__module__ == 'netbox_ops.restore_environment' and type(error).__name__ == 'RuntimeErrorSafe':
+            detail = f' {error}'
+        print(f'::error::Credential-provider VM fixture failed ({phase}, {PROVIDER}, '
+              f'{type(error).__name__}, {location}).{detail}')
         sys.exit(1)

@@ -1,7 +1,9 @@
 """Combined upgrade tests with no network, migrations or service mutations."""
 import hashlib
 import io
+import os
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 import unittest
@@ -16,7 +18,7 @@ from netbox_ops.migration_environment import ServiceCredentials
 from netbox_ops.upgrade_combined import (
     _build_ldap_wheel, _stop_ldap_builder, download_stage_wheels, prepare_combined_stages,
     recheck_combined_stage, run_combined_stage,
-    probe_server_versions,
+    probe_server_versions, verify_combined_credential_preview,
 )
 from netbox_ops.restore_environment import NetBoxRuntime
 from netbox_ops.config import Configuration, DEFAULT_UNITS
@@ -105,6 +107,50 @@ class CombinedStageTests(unittest.TestCase):
         self.assertEqual(self.download.call_count, 2)
         self.assertNotEqual(stages[0].wheelhouse, stages[1].wheelhouse)
         self.assertEqual(self.git.call_args.args[1], ['show', 'c' * 40 + ':requirements.txt'])
+
+    def test_preview_uses_private_wheel_staging_and_offline_pip_bootstrap(self):
+        cfg = Configuration(DEFAULT_UNITS)
+        config = self.root / 'netbox/netbox/configuration.py'
+        config.parent.mkdir(parents=True)
+        config.touch()
+        stage = replace(self.prepare()[0], resolution=DependencyPreflight(
+            'passed', 'resolved', True, packages=(('django', '4.2.15'),),
+        ))
+        services = ServiceCredentials()
+        services.pin_runtime('netbox', NetBoxRuntime('netbox', self.install.python, self.root / 'netbox', {}))
+
+        def archive(root, args, **kwargs):
+            with tarfile.open(args[2].removeprefix('--output='), 'w') as stream:
+                for name in ('netbox', 'netbox/netbox'):
+                    entry = tarfile.TarInfo(name)
+                    entry.type = tarfile.DIRTYPE
+                    stream.addfile(entry)
+
+        actual_fstat, config_stat = os.fstat, config.stat()
+
+        def verify_fixture_config(fd):
+            info = actual_fstat(fd)
+            if os.path.samestat(info, config_stat):
+                return SimpleNamespace(st_uid=0, st_mode=0o100644)
+            return info
+
+        with (patch('netbox_ops.upgrade_combined._run_git', side_effect=archive),
+              patch('netbox_ops.upgrade_combined.run_checked') as command,
+              patch('netbox_ops.upgrade_combined.validate_upgrade_runtime'),
+              patch('netbox_ops.upgrade_combined.static_destination'),
+              patch('netbox_ops.upgrade_combined.os.fstat', side_effect=verify_fixture_config)):
+            verify_combined_credential_preview(cfg, self.plan, (stage,), Path('/usr/bin/python3'), services, b'key')
+
+        self.assertEqual(command.call_count, 4)
+        prepare, pip, wheel, install = command.call_args_list
+        self.assertEqual(prepare.kwargs['cwd'].parent, self.wheel_root)
+        self.assertFalse(prepare.kwargs['cwd'].exists())
+        self.assertEqual(pip.args[1][-2:], ['--upgrade', 'pip'])
+        self.assertEqual(wheel.args[1][-1], 'wheel')
+        self.assertEqual(install.args[1][-1], 'django==4.2.15')
+        for call in (pip, wheel, install):
+            self.assertIn('--no-index', call.args[1])
+            self.assertIn(str(stage.wheelhouse), call.args[1])
 
     def test_conflicting_intermediate_overlap_does_not_hide_final_review(self):
         raw = LOCAL + b'additional==1.0\n'

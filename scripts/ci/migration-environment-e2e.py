@@ -65,9 +65,9 @@ def require(condition, label):
         raise FixtureFailure(label)
 
 
-def run(*args, **kwargs):
+def run(*args, timeout=60, **kwargs):
     return subprocess.run(
-        args, check=True, capture_output=True, timeout=60,
+        args, check=True, capture_output=True, timeout=timeout,
         env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8'},
         **kwargs).stdout
 
@@ -156,7 +156,8 @@ def configure(mode, *, pre47=False):
         previous = PHASE
         if pre47:
             PHASE = f'pre-4.7 fixture configuration systemctl {action}'
-        run('/usr/bin/systemctl', action, *units)
+        # Allow systemd's standard 90-second stop deadline to elapse.
+        run('/usr/bin/systemctl', action, *units, timeout=120 if action == 'stop' else 60)
         if pre47:
             PHASE = previous
 

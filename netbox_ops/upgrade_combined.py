@@ -336,7 +336,10 @@ def verify_combined_credential_preview(cfg, plan, stages, base_python, services,
         raise UpgradeExecutionError('Cannot rehearse a NetBox upgrade without a verified service account')
     for stage in stages:
         try:
-            with tempfile.TemporaryDirectory(prefix='nbo-target-', dir='/run') as temp, ExitStack() as stack:
+            # Use the operation's private wheel staging filesystem. A full
+            # NetBox virtualenv can exceed the host's /run tmpfs capacity.
+            with (tempfile.TemporaryDirectory(prefix='nbo-target-', dir=stage.wheelhouse.parent) as temp,
+                  ExitStack() as stack):
                 work = Path(temp)
                 archive, target = work / 'source.tar', work / 'target'
                 target.mkdir()
@@ -353,11 +356,16 @@ def verify_combined_credential_preview(cfg, plan, stages, base_python, services,
                 pins = [f'{name}=={version}' for name, version in stage.resolution.packages]
                 if not pins:
                     raise UpgradeExecutionError('Cannot rehearse NetBox without the complete reviewed wheel set')
-                run_checked('wheel.prepare', [
+                install = [
                     str(venv / 'bin/python'), '-I', '-m', 'pip', '--isolated', 'install',
-                    '--no-index', '--find-links', str(stage.wheelhouse), '--only-binary=:all:', *pins,
-                ], runner=runner, timeout=600, env=env, cwd=work, stdin=subprocess.DEVNULL,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    '--no-index', '--find-links', str(stage.wheelhouse), '--only-binary=:all:',
+                    '--no-input', '--no-cache-dir', '--disable-pip-version-check',
+                ]
+                # Match the upstream script's offline pip and wheel bootstrap.
+                for requirements in (['--upgrade', 'pip'], ['wheel'], pins):
+                    run_checked('wheel.prepare', [*install, *requirements], runner=runner, timeout=600,
+                                env=env, cwd=work, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 mounts = [(target / 'netbox', live.root / 'netbox'), (venv, live.root / 'venv')]
                 for relative in ('netbox/netbox/configuration.py', 'netbox/netbox/ldap_config.py',
                                  'netbox/media', 'netbox/scripts', 'netbox/reports'):

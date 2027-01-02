@@ -110,7 +110,7 @@ class StagedMigrationTests(unittest.TestCase):
         def runner(argv, **kwargs):
             return subprocess.CompletedProcess(argv, 11, b'', b'password=SECRET_NEVER_LOG')
         with patch('netbox_ops.restore_environment.netbox_runtime', return_value=self.runtime):
-            with self.assertRaises(RuntimeErrorSafe) as failure:
+            with self.assertRaisesRegex(RuntimeErrorSafe, 'settings loading') as failure:
                 check_staged_migrations(self.cfg, self.stage, runner=runner)
         self.assertNotIn('SECRET_NEVER_LOG', str(failure.exception))
 
@@ -198,6 +198,13 @@ class StagedMigrationTests(unittest.TestCase):
                 capture_output=True, check=False,
             )
             self.assertEqual(pending.returncode, 10, pending.stderr)
+            mismatched = subprocess.run(
+                [sys.executable, '-c', DJANGO_STAGE_CHECK],
+                env={**environment, 'NBO_EXPECTED_IDENTITY': self.stage + '|9999|5678'},
+                capture_output=True, check=False,
+            )
+            self.assertEqual(mismatched.returncode, 13)
+            self.assertEqual((mismatched.stdout, mismatched.stderr), (b'', b''))
 
 
 if __name__ == '__main__':
