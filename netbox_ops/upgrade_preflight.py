@@ -10,7 +10,8 @@ from typing import Callable
 from .upgrade_messages import UpgradeMessage, diagnostic_error_message, diagnostic_prefix
 from .config import Configuration, migration_configuration_identity, reload_migration_configuration
 from .migration_environment import (
-    MigrationEnvironmentError, MigrationEnvironmentReason, resolve_migration_environment,
+    MigrationEnvironmentError, MigrationEnvironmentReason, ServiceCredentials, automatic_binding_key,
+    resolve_migration_environment,
 )
 from .plugin_compatibility import CompatibilityError, DependencyPreflight, isolated_dependency_preflight
 from .plugin_inventory import normalize_name
@@ -25,7 +26,8 @@ from .upgrade_recovery import _read_config
 from .upgrade_runtime import (
     LtreeEvidence, migration_environment_message, probe_ltree, validate_upgrade_runtime,
 )
-from .upgrade_stage import resolve_base_python
+from .upgrade_application import static_destination
+from .upgrade_stage import resolve_base_python, reviewed_upgrade_commands
 
 
 # Keep the plan and execution gates independent. Only disposable tests may
@@ -83,6 +85,7 @@ def _review_opt_in_environment(plan: UpgradePlan, cfg: Configuration, *, resolve
     blockers = list(plan.blockers)
     details = []
     binding = None
+    service_binding = None
     reviewed = plan
     observed = LtreeEvidence('not-required')
     if any(stage.kind != 'plugins' for stage in plan.stages):
@@ -97,10 +100,17 @@ def _review_opt_in_environment(plan: UpgradePlan, cfg: Configuration, *, resolve
                 raise UpgradeExecutionError(UpgradeMessage(
                     'Migration environment must be explicitly resolved', 'migration_unresolved'))
             base_python = base_resolver(plan.source.installation, isolated=True)
+            services = ServiceCredentials(fresh.application_environment_allow)
             identity = runtime(fresh, plan.source.installation, base_python,
-                               plan.source.inventory.enabled, snapshot=snapshot)
+                               plan.source.inventory.enabled, snapshot=snapshot, services=services)
             binding = snapshot.approval_binding(
                 migration_configuration_identity(fresh), identity, base_python)
+            if services.runtime() is not None:
+                from .migration_environment import CREDENTIAL_NAMES
+                application = {name: value for name, value in snapshot.application_environment(base_python).items()
+                               if name in CREDENTIAL_NAMES}
+                static_destination(services.runtime(), plan.source.installation.root, application)
+                service_binding = services.binding(snapshot.revision, identity, migration_configuration_identity(fresh))
             details.append(UpgradeMessage('Migration environment verified', 'migration_verified'))
             if tuple(map(int, plan.current_netbox.split('.')[:2])) >= (4, 7):
                 observed = ltree_probe(fresh, plan.source.installation, snapshot=snapshot,
@@ -127,6 +137,7 @@ def _review_opt_in_environment(plan: UpgradePlan, cfg: Configuration, *, resolve
                     'Migration environment execution is not yet enabled', 'migration_execution_pending'))
         except MigrationEnvironmentError as exc:
             binding = None
+            service_binding = None
             details = []
             blockers.append(migration_environment_message(exc))
         except UpgradeExecutionError as exc:
@@ -139,6 +150,7 @@ def _review_opt_in_environment(plan: UpgradePlan, cfg: Configuration, *, resolve
                 'Cannot verify migration environment', 'migration_review_failed'))
     draft = replace(reviewed, blockers=tuple(dict.fromkeys(blockers)),
                     migration_environment_binding=binding,
+                    service_credential_binding=service_binding,
                     migration_environment_details=tuple(details))
     return replace(draft, fingerprint=_fingerprint(draft))
 
@@ -150,7 +162,8 @@ def review_plan_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
                              ltree_probe: Callable = probe_ltree,
                              resolve_environment: Callable = resolve_migration_environment,
                              runtime_check: Callable = validate_upgrade_runtime,
-                             base_resolver: Callable = resolve_base_python) -> UpgradePlan:
+                             base_resolver: Callable = resolve_base_python,
+                             credential_review: Callable | None = None) -> UpgradePlan:
     """Resolve all core and local pins and expose changes before approval.
 
     Build a temporary wheelhouse if the wheel-only dry run cannot handle the
@@ -168,7 +181,43 @@ def review_plan_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
             plan, cfg, resolve=resolve_environment, runtime=runtime_check,
             base_resolver=base_resolver, ltree_probe=ltree_probe,
             review_dependencies=review_dependencies)
-    return review_dependencies(plan, cfg, ltree_probe)
+    if cfg is None:
+        return review_dependencies(plan, cfg, ltree_probe)
+    review_credentials = credential_review or _review_service_credentials
+    reviewed = review_credentials(plan, cfg, base_resolver, runtime_check)
+    if plan.can_execute and not reviewed.can_execute:
+        return reviewed
+    return review_dependencies(reviewed, cfg, ltree_probe)
+
+
+def _review_service_credentials(plan, cfg, base_resolver, runtime_check):
+    installation = plan.source.installation
+    services = ServiceCredentials(cfg.application_environment_allow)
+    try:
+        key = automatic_binding_key(provision=True)
+        base_python = base_resolver(installation, isolated=True)
+        identity = runtime_check(cfg, installation, base_python, plan.source.inventory.enabled,
+                                 services=services, credential_key=key)
+        static_destination(services.runtime(), installation.root, services.selected())
+        binding = services.binding(key, identity, migration_configuration_identity(cfg))
+        provider_keys = {
+            'Environment': 'environment', 'EnvironmentFile': 'environment_file',
+            'LoadCredential': 'native', 'LoadCredentialEncrypted': 'encrypted',
+        }
+        providers = services.runtime().providers
+        summary = [UpgradeMessage('Web, RQ, maintenance and PostgreSQL identity verified', 'credential_verified')]
+        for provider in providers:
+            summary.append(UpgradeMessage(provider, 'credential_' + provider_keys[provider]))
+        if len(set(providers) - {'Environment'}) > 1:
+            summary.append(UpgradeMessage('Hybrid credential delivery verified', 'credential_hybrid'))
+        if not providers:
+            summary.append(UpgradeMessage('Application-managed credentials', 'credential_application'))
+        draft = replace(plan, service_credential_binding=binding, migration_environment_details=tuple(summary))
+    except (UpgradeExecutionError, MigrationEnvironmentError) as exc:
+        diagnostic = (migration_environment_message(exc) if isinstance(exc, MigrationEnvironmentError)
+                      else diagnostic_error_message(exc))
+        draft = replace(plan, blockers=tuple(dict.fromkeys((*plan.blockers, diagnostic))))
+    return replace(draft, fingerprint=_fingerprint(draft))
 
 
 def _review_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
@@ -186,7 +235,8 @@ def _review_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
                 prefix = f'NetBox {stage.netbox_version}'
                 if pinned.version != stage.netbox_version:
                     raise UpgradeExecutionError(UpgradeMessage('Dependency review release mismatch', 'preflight_release_mismatch'))
-                core = (core_reader(pinned, Path(temp) / f'git-{index}') if stage.kind == 'netbox'
+                stage_scratch = Path(temp) / f'git-{index}'
+                core = (core_reader(pinned, stage_scratch) if stage.kind == 'netbox'
                         else _read_config(live.root, 'requirements.txt'))
                 if core is None:
                     raise UpgradeExecutionError(UpgradeMessage('NetBox core requirements are missing', 'preflight_core_missing'))
@@ -222,6 +272,10 @@ def _review_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
                 ltree = evidence.status
                 ltree_fields = dict(ltree_details=evidence.details, ltree_identity=evidence.identity,
                                     ltree_admin_port=evidence.admin_port)
+                if plan.service_credential_binding is not None and stage.kind == 'netbox':
+                    blob = _run_git(stage_scratch, ['rev-parse', '--verify', pinned.commit + ':upgrade.sh'])
+                    reviewed_upgrade_commands(blob)
+                    ltree_fields['upgrade_script_blob'] = blob
                 # A blocked requirements stage must not hide independent
                 # prerequisite checks or the remaining targets' evidence.
                 diagnostics = diagnose_local_requirements(plan, local, core, index)
@@ -250,7 +304,8 @@ def _review_dependencies(plan: UpgradePlan, cfg: Configuration | None, *,
                 scratch.mkdir(mode=0o700)
                 result = _review_resolution(
                     pins, live, scratch, resolver, download,
-                    isolated=cfg is not None and cfg.migration_environment is not None)
+                    isolated=cfg is not None and (cfg.migration_environment is not None
+                                                  or plan.service_credential_binding is not None))
                 if result.status == 'blocked':
                     blockers.append(diagnostic_prefix(prefix, UpgradeMessage('Python dependency resolution confirmed a conflict', 'preflight_conflict')))
                 elif result.status != 'passed' or not result.checked_core:

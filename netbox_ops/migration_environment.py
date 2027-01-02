@@ -24,11 +24,32 @@ CREDENTIAL_NAMES = frozenset({
     'NETBOX_DB_PASSWORD', 'NETBOX_SECRET_KEY', 'NETBOX_REDIS_PASSWORD',
 })
 BINDING_KEY_PATH = Path('/var/lib/netbox-ops/migration-environment.key')
+AUTOMATIC_BINDING_KEY_PATH = Path('/var/lib/netbox-ops/service-credentials.key')
 MAX_SOURCE_BYTES = 65536
 MAX_DECLARATIONS = 128
 MAX_VALUE_BYTES = 8192
 _KEY_BYTES = 32
 _NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,127}')
+_CONTROL_PREFIXES = (
+    'BASH', 'CARGO_', 'CREDENTIALS_', 'DJANGO_', 'DYLD_', 'GIT', 'LD_', 'MALLOC_', 'NBO_',
+    'NETBOX_CONFIG', 'NETBOX_INSTALL', 'NODE_', 'PERL', 'PG', 'PIP', 'PYTHON', 'PYENV', 'RUBY', 'SUDO_',
+    'SYSTEMD_', 'VIRTUAL_ENV', 'XDG_',
+)
+_CONTROL_NAMES = frozenset({
+    'BUNDLE', 'CC', 'CDPATH', 'CFLAGS', 'COMSPEC', 'CPPFLAGS', 'CXX', 'CXXFLAGS', 'ENV',
+    'GCONV_PATH', 'GLIBC_TUNABLES', 'HOME', 'LDFLAGS',
+    'IFS', 'LANG', 'LOCPATH', 'NETBOX_ROOT', 'NLSPATH', 'PATH', 'SHELL', 'SHELLOPTS', 'TZ', 'TZDIR',
+    'SSL_CERT_DIR', 'SSL_CERT_FILE', 'TMP', 'TMPDIR', 'USER', 'USERNAME',
+})
+
+
+def parse_application_allowlist(data: object) -> tuple[str, ...]:
+    if (not isinstance(data, list) or len(data) > MAX_DECLARATIONS
+            or any(not isinstance(name, str) or not re.fullmatch(r'[A-Z][A-Z0-9_]{0,127}', name)
+                   or name in _CONTROL_NAMES or name.startswith(_CONTROL_PREFIXES)
+                   for name in data) or len(set(data)) != len(data)):
+        raise ValueError('Invalid upgrade.application_environment_allow names')
+    return tuple(sorted(data))
 
 
 class MigrationEnvironmentReason(str, Enum):
@@ -269,6 +290,7 @@ def trusted_discovery_executable(command: str) -> str:
         'git': '/usr/bin/git', 'systemctl': '/usr/bin/systemctl',
         'journalctl': '/usr/bin/journalctl', 'pg_lsclusters': '/usr/bin/pg_lsclusters',
         'systemd-run': '/usr/bin/systemd-run',
+        'busctl': '/usr/bin/busctl',
     }
     try:
         path = Path(fixed.get(command, command))
@@ -319,14 +341,17 @@ def clean_upgrade_environment(base_python: Path) -> dict[str, str]:
 class ServiceCredentials:
     """Pin only supported application values for one probe or locked operation."""
 
-    __slots__ = ('_values',)
+    __slots__ = ('_values', '_names', '_runtimes', '_signature')
 
-    def __init__(self):
+    def __init__(self, names: tuple[str, ...] = ()):
         self._values = None
+        self._names = CREDENTIAL_NAMES.union(names)
+        self._runtimes = {}
+        self._signature = None
 
     def observe(self, environment: Mapping[str, str]) -> None:
-        values = {key: environment[key] for key in CREDENTIAL_NAMES if environment.get(key)}
-        if any(not value.isprintable() or len(value.encode('utf-8')) > MAX_VALUE_BYTES
+        values = {key: environment[key] for key in self._names if key in environment}
+        if any('\x00' in value or len(value.encode('utf-8')) > MAX_VALUE_BYTES
                for value in values.values()):
             raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_SNAPSHOT)
         if self._values is None:
@@ -336,6 +361,52 @@ class ServiceCredentials:
 
     def selected(self) -> dict[str, str]:
         return dict(self._values or {})
+
+    def observe_runtime(self, name, runtime) -> None:
+        self.observe(runtime.environment)
+        self.pin_runtime(name, runtime)
+
+    def pin_runtime(self, name, runtime) -> None:
+        previous = self._runtimes.get(name)
+        if (previous is not None and previous != runtime) or any(
+                item.credentials != runtime.credentials for item in self._runtimes.values()):
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.SERVICE_CHANGED)
+        self._runtimes[name] = runtime
+
+    def runtime(self, name='netbox'):
+        return self._runtimes.get(name)
+
+    def revision(self):
+        return tuple((name, runtime.revision, runtime.uid, runtime.gid, runtime.groups, runtime.home,
+                      str(runtime.python), str(runtime.working_directory), str(runtime.service_directory))
+                     for name, runtime in sorted(self._runtimes.items()))
+
+    def observe_signature(self, signature: str) -> None:
+        if not isinstance(signature, str) or not re.fullmatch(r'[0-9a-f]{64}', signature):
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_SNAPSHOT)
+        if self._signature is None:
+            self._signature = signature
+        elif not hmac.compare_digest(self._signature, signature):
+            raise MigrationEnvironmentError(MigrationEnvironmentReason.SERVICE_CHANGED)
+
+    def binding(self, key: bytes, identity: str, config: tuple) -> MigrationEnvironmentBinding:
+        payload = json.dumps([
+            config, identity, self.revision(), self.selected(), self._signature,
+            [(name, [(item.directive, item.name, str(item.source), item.revision)
+                      for item in runtime.credentials])
+             for name, runtime in sorted(self._runtimes.items())],
+        ], sort_keys=True).encode()
+        return MigrationEnvironmentBinding(hmac.digest(key, b'netbox-ops-service-approval-v1\x00' + payload, 'sha256'))
+
+
+def automatic_binding_key(*, provision: bool = False) -> bytes:
+    try:
+        return _read_key(AUTOMATIC_BINDING_KEY_PATH)
+    except MigrationEnvironmentError as exc:
+        if not provision or exc.reason is not MigrationEnvironmentReason.KEY_MISSING:
+            raise
+    initialize_binding_key(AUTOMATIC_BINDING_KEY_PATH)
+    return _read_key(AUTOMATIC_BINDING_KEY_PATH)
 
     def __reduce_ex__(self, protocol):
         raise TypeError('service credentials cannot be serialized')

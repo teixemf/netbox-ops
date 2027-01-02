@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
 
-from .migration_environment import CREDENTIAL_NAMES, run_isolated_discovery
+from .migration_environment import clean_tool_environment, run_isolated_discovery
 from .upgrade_messages import UpgradeMessage
 from .netbox_version import read_netbox_version
 
@@ -95,8 +95,8 @@ class Prerequisite:
 
 def _run(args: list[str], *, cwd: Path, runner: Callable = subprocess.run) -> str:
     # Disable optional index writes and fsmonitor hooks. No shell or network.
-    environment = {k: v for k, v in os.environ.items()
-                   if not k.startswith('GIT_') and k not in CREDENTIAL_NAMES}
+    environment = clean_tool_environment()
+    environment['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
     environment.update(GIT_OPTIONAL_LOCKS='0', GIT_CONFIG_NOSYSTEM='1',
                        GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1')
     try:

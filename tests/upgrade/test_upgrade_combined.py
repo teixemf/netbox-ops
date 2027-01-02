@@ -18,6 +18,7 @@ from netbox_ops.upgrade_combined import (
     recheck_combined_stage, run_combined_stage,
     probe_server_versions,
 )
+from netbox_ops.restore_environment import NetBoxRuntime
 from netbox_ops.config import Configuration, DEFAULT_UNITS
 from netbox_ops.migration_environment import MigrationEnvironmentPolicy
 from netbox_ops.upgrade_discovery import GitNetBoxInstallation
@@ -125,6 +126,7 @@ class CombinedStageTests(unittest.TestCase):
         reviewed = review_plan_dependencies(
             plan, Configuration(DEFAULT_UNITS), pin=Mock(return_value=self.stages),
             core_reader=core_reader, resolver=resolver, ltree_probe=ltree,
+            credential_review=lambda plan, *_: plan,
         )
         self.assertFalse(reviewed.can_execute)
         self.assertEqual([r.resolution.status for r in reviewed.dependency_reviews], ['not-run', 'passed'])
@@ -377,7 +379,9 @@ class CombinedStageTests(unittest.TestCase):
             returncode=0, stdout='{"example_plugin":"1.5.0","other_plugin":"2.0.0"}',
         ))
         services = ServiceCredentials()
-        services.observe({'NETBOX_DB_PASSWORD': 'service-only'})
+        services.observe_runtime('netbox', NetBoxRuntime(
+            'netbox', self.install.python, self.root / 'netbox', {'NETBOX_DB_PASSWORD': 'service-only'},
+            uid=1001, gid=1001, groups=(1001,)))
         with patch('netbox_ops.upgrade_combined._apply_requirements') as apply:
             def stage_runner(live, pinned, **kwargs):
                 self.assertIs(kwargs['services'], services)
@@ -439,7 +443,7 @@ class CombinedStageTests(unittest.TestCase):
     def test_opt_in_server_probe_isolates_only_systemd_discovery(self):
         cfg = replace(Configuration(DEFAULT_UNITS), migration_environment=MigrationEnvironmentPolicy(
             Path('/etc/netbox/credentials.env'), ('NETBOX_DB_PASSWORD',), Path('/etc/custom.json')))
-        runtime = SimpleNamespace(python=self.install.python, working_directory=self.root / 'netbox',
+        runtime = NetBoxRuntime(uid=1001, gid=1001, python=self.install.python, working_directory=self.root / 'netbox',
                                   username='netbox', environment={'NETBOX_DB_PASSWORD': 'service-canary'})
         runner = Mock(return_value=SimpleNamespace(returncode=0, stdout='["15.2", "7.2.1", "6.2.5"]'))
 
@@ -447,9 +451,7 @@ class CombinedStageTests(unittest.TestCase):
             runner(['systemctl', 'show', config.units['netbox']])
             return runtime
 
-        with patch('netbox_ops.upgrade_combined.pwd.getpwnam',
-                   return_value=SimpleNamespace(pw_uid=1001, pw_gid=1001, pw_name='netbox')), patch(
-                'netbox_ops.upgrade_combined.os.getgrouplist', return_value=[1001]), patch(
+        with patch(
                 'netbox_ops.migration_environment.trusted_discovery_executable',
                 return_value='/usr/bin/systemctl'):
             self.assertEqual(probe_server_versions(cfg, self.install, runner=runner, discover=discover),
@@ -457,20 +459,16 @@ class CombinedStageTests(unittest.TestCase):
         systemd, app = runner.call_args_list
         self.assertEqual(systemd.args[0][0], '/usr/bin/systemctl')
         self.assertEqual(set(systemd.kwargs['env']), {'PATH', 'HOME', 'LANG'})
-        self.assertEqual(app.kwargs['env'], runtime.environment)
+        self.assertEqual(app.kwargs['env']['NETBOX_DB_PASSWORD'], 'service-canary')
         self.assertEqual(app.kwargs['user'], 1001)
 
     def test_probe_uses_lowest_redis_version_and_nonroot_user(self):
-        runtime = SimpleNamespace(python=self.install.python,
+        runtime = NetBoxRuntime(uid=1001, gid=1001, python=self.install.python,
                                   working_directory=self.root / 'netbox',
-                                  username='netbox', environment={'SECRET': 'hidden'})
+                                  username='netbox', environment={})
         runner = Mock(return_value=SimpleNamespace(returncode=0, stdout='["15.2", "7.2.1", "6.2.5"]'))
-        with patch('netbox_ops.upgrade_combined.pwd.getpwnam',
-                   return_value=SimpleNamespace(pw_uid=1001, pw_gid=1001, pw_name='netbox')), patch(
-            'netbox_ops.upgrade_combined.os.getgrouplist', return_value=[1001],
-        ):
-            result = probe_server_versions(Mock(), self.install, runner=runner,
-                                           discover=Mock(return_value=runtime))
+        result = probe_server_versions(Mock(), self.install, runner=runner,
+                                       discover=Mock(return_value=runtime))
         self.assertEqual(result, ('15.2', '6.2.5'))
         self.assertEqual(runner.call_args.kwargs['user'], 1001)
 

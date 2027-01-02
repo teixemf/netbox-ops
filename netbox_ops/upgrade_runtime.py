@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
-import pwd
 import re
 import subprocess
 from dataclasses import dataclass, field, replace
@@ -23,24 +23,23 @@ from .migration_environment import (
     resolve_migration_environment, run_isolated_discovery,
 )
 from .platform import pg_binary
-from .restore_environment import RuntimeErrorSafe, netbox_runtime
+from .restore_environment import DATABASE_IDENTITY_SQL as _IDENTITY_SQL
+from .restore_environment import APPLICATION_CREDENTIAL_REVISION, RuntimeErrorSafe, netbox_runtime, run_application
+from .upgrade_process import run_managed
 from .upgrade_discovery import GitNetBoxInstallation
 from .upgrade_execution import UpgradeExecutionError
 
-# Compare the real database connection with the local postgres backup connection.
-# The identity is not logged and contains no password or connection string.
-_IDENTITY_SQL = (
-    "SELECT current_database() || '|' || current_setting('port') || '|' || "
-    "extract(epoch from pg_postmaster_start_time())::text"
-)
-
-_PROBE = """
+_PROBE = APPLICATION_CREDENTIAL_REVISION + """
 import json
 import os
 from pathlib import Path
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'netbox.settings')
+binding_key = os.environ.pop('NBO_CREDENTIAL_CHECK_KEY', '')
 from django.conf import settings
 from django.db import connections
+plugin_material = None
+if binding_key:
+    plugin_material = configured_credential_material()
 databases = settings.DATABASES
 if set(databases) != {'default'}:
     raise SystemExit(1)
@@ -54,8 +53,9 @@ if Path(settings.MEDIA_ROOT).resolve(strict=True) != Path(os.environ.pop('NBO_EX
 if sorted(settings.PLUGINS) != json.loads(os.environ.pop('NBO_EXPECTED_PLUGINS')):
     raise SystemExit(1)
 verify_role = os.environ.pop('NBO_VERIFY_MIGRATION_ROLE') == '1'
-if verify_role and (not db.get('USER') or not db.get('HOST')
-                    or str(db['HOST']).startswith('/')):
+require_tcp = os.environ.pop('NBO_MIGRATION_REQUIRES_TCP', '0') == '1'
+if verify_role and (not db.get('USER') or (require_tcp and (
+        not db.get('HOST') or str(db['HOST']).startswith('/')))):
     raise SystemExit(1)
 with connections['default'].cursor() as cursor:
     if verify_role:
@@ -63,7 +63,15 @@ with connections['default'].cursor() as cursor:
         if cursor.fetchone()[0] != db['USER']:
             raise SystemExit(1)
     cursor.execute(%r)
-    print(cursor.fetchone()[0])
+    identity = cursor.fetchone()[0]
+if binding_key:
+    from django_rq import get_connection
+    from django_redis import get_redis_connection
+    if not get_connection('default').ping() or not get_redis_connection('default').ping():
+        raise SystemExit(1)
+    print(json.dumps([identity, credential_revision(binding_key, settings, db, plugin_material)]))
+else:
+    print(identity)
 """ % _IDENTITY_SQL
 
 
@@ -74,30 +82,40 @@ def upgrade_environment(base_python: Path) -> dict[str, str]:
 
 def verify_service_credentials(cfg: Configuration, services: ServiceCredentials) -> None:
     """Check that the same values will be available with the writers stopped."""
-    if not services.selected():
-        return
     try:
         for name in ('netbox', 'netbox-rq'):
             unit = replace(cfg, units={**cfg.units, 'netbox': cfg.units[name]})
             runtime = netbox_runtime(unit, runner=partial(run_isolated_discovery, runner=subprocess.run),
                                      configured_only=True)
-            services.observe(runtime.environment)
+            services.observe_runtime(name, runtime)
     except (RuntimeErrorSafe, MigrationEnvironmentError):
         raise UpgradeExecutionError(UpgradeMessage(
             'NetBox service credentials differ or changed during upgrade', 'migration_service_changed')) from None
 
 
 def _application_environment(base_python: Path, snapshot: MigrationEnvironmentSnapshot | None,
-                             services: ServiceCredentials, environment: dict[str, str]) -> dict[str, str]:
+                             services: ServiceCredentials) -> dict[str, str]:
     if snapshot is None:
-        services.observe(environment)
-        application = upgrade_environment(base_python) | services.selected()
+        return services.selected()
+    environment = snapshot.application_environment(base_python)
+    return {name: environment[name] for name in CREDENTIAL_NAMES if name in environment}
+
+
+def _credential_error(error: RuntimeErrorSafe) -> UpgradeMessage:
+    reason = str(error)
+    if 'source is unavailable' in reason or 'credential unavailable' in reason:
+        key = 'credential_source_unavailable'
+    elif 'Unsafe NetBox credential source' in reason:
+        key = 'credential_source_unsafe'
+    elif 'systemd version' in reason:
+        key = 'credential_systemd_version'
+    elif 'changed' in reason:
+        key = 'credential_source_changed'
+    elif reason.startswith('Unsupported'):
+        key = 'credential_systemd_unsupported'
     else:
-        application = snapshot.application_environment(base_python)
-    # Both probes drop privileges. libpq consults HOME for .postgresql
-    # certificates even with an explicit password. Avoid root's private home.
-    application['HOME'] = '/'
-    return application
+        key = 'credential_runtime_unverified'
+    return UpgradeMessage(reason, key)
 
 
 def _diagnostic_probe(script: str) -> str:
@@ -200,9 +218,11 @@ class _ClassifiedProbeFailure(Exception):
 def validate_upgrade_runtime(
     cfg: Configuration, installation: GitNetBoxInstallation, base_python: Path,
     enabled_plugins: tuple[str, ...],
-    *, runner: Callable = subprocess.run, discover: Callable = netbox_runtime,
+    *, runner: Callable = run_managed, discover: Callable = netbox_runtime,
     sql: Callable = _sql, snapshot: MigrationEnvironmentSnapshot | None = None,
     services: ServiceCredentials | None = None,
+    credential_key: bytes | None = None,
+    mounts=(),
 ) -> str | None:
     """Verify both writers and the upgrade script will use the backed-up DB/media.
 
@@ -230,49 +250,52 @@ def validate_upgrade_runtime(
                 or media.is_relative_to(backup)):
             raise ValueError
         expected = sql(_IDENTITY_SQL, database=cfg.database, cfg=cfg,
-                       **({'isolated': True} if snapshot is not None else {}))
+                       **({'isolated': True} if snapshot is not None or credential_key else {}))
         if not expected.startswith(cfg.database + '|'):
             raise ValueError
-        services = services or ServiceCredentials()
+        services = services or ServiceCredentials(cfg.application_environment_allow)
         for name in ('netbox', 'netbox-rq'):
             service_cfg = replace(cfg, units={**cfg.units, 'netbox': cfg.units[name]})
-            runtime = discover(service_cfg, runner=partial(run_isolated_discovery, runner=runner))
+            runtime = discover(service_cfg, runner=partial(run_isolated_discovery, runner=subprocess.run if runner is run_managed else runner))
             if (runtime.python != installation.python
                     or runtime.working_directory != root / 'netbox'):
                 raise ValueError
-            account = (pwd.getpwuid(int(runtime.username)) if runtime.username.isdigit()
-                       else pwd.getpwnam(runtime.username))
-            if account.pw_uid == 0:
-                raise ValueError
-            # Probe the actual service environment and the restricted script
-            # environment as the non-root NetBox user. Never execute a
-            # root-owned helper with environment read from a service process.
-            application = _application_environment(base_python, snapshot, services, runtime.environment)
+            services.observe_runtime(name, runtime)
+            application = _application_environment(base_python, snapshot, services)
             verify_role = snapshot is not None or bool(services.selected())
             for migration, environment in ((False, runtime.environment), (True, application)):
                 env = dict(environment)
                 env['NBO_VERIFY_MIGRATION_ROLE'] = str(int(migration and verify_role))
+                env['NBO_MIGRATION_REQUIRES_TCP'] = str(int(migration and snapshot is not None))
                 env['NBO_EXPECTED_DB'] = cfg.database
                 env['NBO_EXPECTED_MEDIA'] = str(media)
                 env['NBO_EXPECTED_PLUGINS'] = json.dumps(sorted(enabled_plugins))
-                result = runner(
-                    [str(runtime.python), '-c', _diagnostic_probe(_PROBE)], cwd=runtime.working_directory,
-                    env=env, user=account.pw_uid, group=account.pw_gid,
-                    extra_groups=os.getgrouplist(account.pw_name, account.pw_gid),
-                    capture_output=True, text=True, timeout=60, check=False,
-                )
+                if credential_key is not None:
+                    env['NBO_CREDENTIAL_CHECK_KEY'] = hmac.digest(
+                        credential_key, b'netbox-ops-service-probe-v1', 'sha256',
+                    ).hex()
+                result = run_application(runtime, ['-c', _diagnostic_probe(_PROBE)],
+                                         environment=env, runner=runner, mounts=mounts)
                 if result.returncode:
                     failure = _probe_failure(result)
                     if failure.key != 'probe_database_failed':
                         raise _ClassifiedProbeFailure(failure)
                     raise ValueError
-                if result.stdout.strip() != expected:
+                identity = result.stdout.strip()
+                if credential_key is not None:
+                    identity, signature = json.loads(identity)
+                    services.observe_signature(signature)
+                if identity != expected:
                     raise ValueError
-        return hashlib.sha256(expected.encode()).hexdigest() if snapshot is not None else None
+        if snapshot is not None or credential_key is not None:
+            return hashlib.sha256(expected.encode()).hexdigest()
+        return None
     except MigrationEnvironmentError as exc:
         raise UpgradeExecutionError(migration_environment_message(exc)) from None
     except _ClassifiedProbeFailure as exc:
         raise UpgradeExecutionError(exc.args[0]) from None
+    except RuntimeErrorSafe as exc:
+        raise UpgradeExecutionError(_credential_error(exc)) from None
     except Exception:
         raise UpgradeExecutionError(
             'NetBox services, upgrade environment and local database/media backup targets '
@@ -321,10 +344,9 @@ if (set(settings.DATABASES) != {'default'}
     print(json.dumps({'status': 'mismatch'}))
 else:
     migration = os.environ.pop('NBO_MIGRATION_CONTEXT') == '1'
-    # Do not assume the root upgrade script can use a service account's
-    # peer/OS-user-dependent database authentication.
-    if migration and (not db.get('USER') or not db.get('HOST')
-                      or str(db['HOST']).startswith('/')):
+    require_tcp = os.environ.pop('NBO_MIGRATION_REQUIRES_TCP', '0') == '1'
+    if migration and (not db.get('USER') or (require_tcp and (
+            not db.get('HOST') or str(db['HOST']).startswith('/')))):
         print(json.dumps({'status': 'unknown'}))
     else:
         with transaction.atomic(using='default'):
@@ -473,15 +495,19 @@ class MigrationExecutionContext:
     This is not a substitute for the existing plan or recovery checks.
     """
 
-    __slots__ = ('_cfg', '_live', '_base', '_enabled', '_binding', '_snapshot', '_resolve', '_runtime')
+    __slots__ = ('_cfg', '_live', '_base', '_enabled', '_binding', '_snapshot', '_resolve', '_runtime',
+                 '_services', '_service_binding')
 
     def __init__(self, cfg: Configuration, live: GitNetBoxInstallation, base_python: Path,
                  enabled: tuple[str, ...], binding: MigrationEnvironmentBinding, *,
                  resolve: Callable = resolve_migration_environment,
-                 runtime: Callable = validate_upgrade_runtime):
+                 runtime: Callable = validate_upgrade_runtime,
+                 service_binding: MigrationEnvironmentBinding | None = None):
         self._cfg, self._live, self._base = cfg, live, base_python
         self._enabled, self._binding = enabled, binding
         self._resolve, self._runtime = resolve, runtime
+        self._services = ServiceCredentials(cfg.application_environment_allow)
+        self._service_binding = service_binding
         self._snapshot = self._checked_snapshot()
         self.revalidate()
 
@@ -502,11 +528,15 @@ class MigrationExecutionContext:
             raise UpgradeExecutionError('Migration environment changed after approval')
         try:
             identity = self._runtime(self._cfg, self._live, self._base, self._enabled,
-                                     snapshot=self._snapshot)
+                                     snapshot=self._snapshot, services=self._services)
             actual = self._snapshot.approval_binding(
                 migration_configuration_identity(self._cfg), identity, self._base)
             if (actual != self._binding
                     or not self._snapshot.matches_revision(self._checked_snapshot().revision)):
+                raise MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED)
+            if self._service_binding is not None and self._services.binding(
+                    self._snapshot.revision, identity, migration_configuration_identity(self._cfg),
+            ) != self._service_binding:
                 raise MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED)
         except (MigrationEnvironmentError, UpgradeExecutionError, OSError, ValueError, TypeError):
             raise UpgradeExecutionError('Migration environment changed after approval') from None
@@ -526,14 +556,17 @@ class MigrationExecutionContext:
 
     def application_environment(self) -> dict[str, str]:
         self.revalidate()
-        return self._snapshot.application_environment(self._base)
+        return _application_environment(self._base, self._snapshot, self._services)
+
+    def service_runtime(self):
+        return self._services.runtime()
 
     def __reduce_ex__(self, protocol):
         raise TypeError('migration execution context cannot be serialized')
 
 
 def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
-                runner: Callable = subprocess.run, discover: Callable = netbox_runtime,
+                runner: Callable = run_managed, discover: Callable = netbox_runtime,
                 sql: Callable = _sql, admin_probe: Callable = _ltree_admin_available,
                 snapshot: MigrationEnvironmentSnapshot | None = None,
                 base_python: Path | None = None,
@@ -562,31 +595,26 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
                 'Backup database identity does not match the configured database',
                 'probe_backup_identity'),))
         identity = hashlib.sha256(expected.encode()).hexdigest()
-        services = services or ServiceCredentials()
+        services = services or ServiceCredentials(cfg.application_environment_allow)
         for name in ('netbox', 'netbox-rq'):
             service_cfg = replace(cfg, units={**cfg.units, 'netbox': cfg.units[name]})
-            runtime = discover(service_cfg, runner=partial(run_isolated_discovery, runner=runner))
+            runtime = discover(service_cfg, runner=partial(run_isolated_discovery, runner=subprocess.run if runner is run_managed else runner))
             if runtime.python != live.python or runtime.working_directory != live.root / 'netbox':
                 return LtreeEvidence('mismatch', (*details, UpgradeMessage(
                     '{name}: service runtime differs from the inspected installation',
                     'probe_runtime_mismatch', name=name)), identity)
-            account = (pwd.getpwuid(int(runtime.username)) if runtime.username.isdigit()
-                       else pwd.getpwnam(runtime.username))
-            if account.pw_uid == 0:
+            if runtime.uid is None or runtime.uid == 0:
                 return LtreeEvidence('unknown', (*details, UpgradeMessage(
-                    '{name}: service runs as root; probe refused',
-                    'probe_root_refused', name=name)), identity)
-            application = _application_environment(base_python or live.python, snapshot, services, runtime.environment)
+                    '{name}: service runs as root; probe refused', 'probe_root_refused', name=name)), identity)
+            services.observe_runtime(name, runtime)
+            application = _application_environment(base_python or live.python, snapshot, services)
             for migration, environment in ((False, runtime.environment), (True, application)):
                 env = dict(environment)
                 env['NBO_EXPECTED_DB'] = cfg.database
                 env['NBO_MIGRATION_CONTEXT'] = str(int(migration))
-                result = runner(
-                    [str(runtime.python), '-c', _diagnostic_probe(_LTREE_PROBE)], cwd=runtime.working_directory,
-                    env=env, user=account.pw_uid, group=account.pw_gid,
-                    extra_groups=os.getgrouplist(account.pw_name, account.pw_gid),
-                    capture_output=True, text=True, timeout=30, check=False,
-                )
+                env['NBO_MIGRATION_REQUIRES_TCP'] = str(int(migration and snapshot is not None))
+                result = run_application(runtime, ['-c', _diagnostic_probe(_LTREE_PROBE)],
+                                         environment=env, runner=runner, timeout=30)
                 context = UpgradeMessage('migration', 'probe_migration') if migration else UpgradeMessage('service', 'probe_service')
                 prefix = UpgradeMessage('{name} / {context}', 'probe_context', name=name, context=context)
                 if result.returncode:
@@ -620,6 +648,9 @@ def probe_ltree(cfg: Configuration, live: GitNetBoxInstallation, *,
                 rows.append((migration, schema, installed, usable, available, permitted, usage, address))
     except MigrationEnvironmentError as exc:
         return LtreeEvidence('unknown', (*details, migration_environment_message(exc)), identity,
+                             migration_configuration_failed=True)
+    except RuntimeErrorSafe as exc:
+        return LtreeEvidence('unknown', (*details, _credential_error(exc)), identity,
                              migration_configuration_failed=True)
     except subprocess.TimeoutExpired:
         return LtreeEvidence('unknown', (*details, UpgradeMessage('Read-only database/runtime probe timed out', 'probe_timeout')), identity)

@@ -141,12 +141,14 @@ class Platform040Tests(unittest.TestCase):
     def test_pg_commands_use_pinned_binary_and_port(self):
         from netbox_ops.backups import _pg
         config = Configuration(DEFAULT_UNITS, pg_bin_directory=Path('/opt/pgsql-16/bin'), postgres_port=5434)
-        with patch('netbox_ops.backups.pg_binary', return_value='/opt/pgsql-16/bin/psql'), \
+        with patch('netbox_ops.backups._isolated_pg_binary', return_value='/opt/pgsql-16/bin/psql') as resolve, \
              patch('netbox_ops.backups._run', return_value='ok') as run:
             self.assertEqual(_pg('psql','-c','SELECT 1',cfg=config),'ok')
-        self.assertEqual(run.call_args.args[0],
-                         ['runuser','-u','postgres','--','/opt/pgsql-16/bin/psql',
-                          '--port','5434','-c','SELECT 1'])
+        resolve.assert_called_once_with('psql', config)
+        command = run.call_args.args[0]
+        self.assertEqual(command[:6], ['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/env', '-i'])
+        self.assertEqual(command[-7:], ['/opt/pgsql-16/bin/psql', '--username=postgres', '--no-password',
+                                        '--port', '5434', '-c', 'SELECT 1'])
 
     def test_readonly_platform_command(self):
         parser = build_parser()

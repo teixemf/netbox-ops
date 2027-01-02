@@ -10,7 +10,7 @@ from typing import Callable
 
 from .backups import observe_backup_postgres_version
 from .config import Configuration
-from .migration_environment import CREDENTIAL_NAMES, run_isolated_discovery
+from .migration_environment import clean_tool_environment, run_isolated_discovery
 from .i18n import Translator
 from .plugin_inventory import (
     PluginInventory, PluginInventoryError, inventory_plugins, normalize_name, resolve_plugin_package,
@@ -49,8 +49,8 @@ DATABASE_UPGRADE_GUIDE = 'https://netboxlabs.com/docs/netbox/installation/upgrad
 
 def official_tags(*, runner: Callable = subprocess.run, isolated: bool = False) -> tuple[str, ...]:
     """Discover stable releases without fetching or modifying the checkout."""
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith('GIT_') and k not in CREDENTIAL_NAMES}
+    env = clean_tool_environment()
+    env['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                GIT_TERMINAL_PROMPT='0')
     if isolated:
@@ -102,6 +102,7 @@ class UpgradeContext:
     release_failure: ReleaseCatalogueReason | None = None
     backup_postgres: str | None = None
     redis_binary: str | None = None
+    credential_providers: tuple[str, ...] | None = None
 
     @property
     def plugins(self) -> tuple[tuple[str, str | None], ...]:
@@ -152,6 +153,13 @@ class UpgradeContext:
         if include_local and self.can_observe_local_services:
             rows.extend(self.local_service_rows(t).values())
             rows.append((t('upgrade_inventory_servers_worktree'), 'warning'))
+        if self.credential_providers is not None:
+            if self.credential_providers:
+                rows.append((t('upgrade_credential_detected', providers=', '.join(self.credential_providers)), ''))
+            if self.postgres is not None and self.redis is not None:
+                rows.append((t('upgrade_credential_web_verified'), ''))
+            else:
+                rows.append((t('upgrade_msg_credential_runtime_unverified'), 'warning'))
         return rows
 
     @property
@@ -179,6 +187,7 @@ def discover_context(cfg: Configuration, *, releases: bool = True, read_only: bo
         reasons.append('plugins')
     context = UpgradeContext(installation, inventory, (), None, None, cfg, read_only, blockers)
     postgres = redis = backup_postgres = redis_binary = None
+    credential_providers = []
     if context.can_observe_local_services:
         backup_postgres = observe_backup_postgres_version(cfg)
         redis_binary = redis_binary_version(isolated=True)
@@ -186,7 +195,7 @@ def discover_context(cfg: Configuration, *, releases: bool = True, read_only: bo
         reasons.append('servers_skipped')
     else:
         try:
-            postgres, redis = probe_server_versions(cfg, installation)
+            postgres, redis = probe_server_versions(cfg, installation, report_providers=credential_providers.append)
         except UpgradeExecutionError:
             if not read_only:
                 raise UpgradeDiscoveryError('Cannot verify live server versions', reason='servers') from None
@@ -201,7 +210,8 @@ def discover_context(cfg: Configuration, *, releases: bool = True, read_only: bo
                 raise
             release_failure = exc.reason
     return replace(context, tags=tags, postgres=postgres, redis=redis, inventory_reasons=tuple(reasons),
-                   release_failure=release_failure, backup_postgres=backup_postgres, redis_binary=redis_binary)
+                   release_failure=release_failure, backup_postgres=backup_postgres, redis_binary=redis_binary,
+                   credential_providers=credential_providers[0] if credential_providers else None)
 
 
 def require_complete_inventory(context: UpgradeContext) -> PluginInventory:

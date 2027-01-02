@@ -2,6 +2,11 @@
 
 Notable changes to netbox-ops are listed below. The project is currently in early development.
 
+## Unreleased
+
+- Discover and verify the NetBox web and RQ credential context for staged restores, plugin upgrades, and compatible core and combined upgrades. Use native systemd delivery for supported credential files, including encrypted credentials, and keep application credentials out of dependency tools.
+- Recheck credential revisions at approval and maintenance boundaries. Rehearse target runtimes before stopping writers and collect static files as the NetBox service account.
+
 ## [0.6.1] — Upgrade reliability and user experience
 
 - Unified NetBox and plugin upgrades in an adaptive exact-target dashboard, with installed inventory, version suggestions, continuous version selection, clear compatibility reasons, readiness and contextual actions. Discovery uses a separate progress screen with component-specific diagnostics, full evidence, and explicit handling of incomplete retrieval versus completed compatibility findings; the dashboard operation bar follows the Services/Backups conventions, with concise change counts, content-sized prerequisite details and a stable global readiness summary. Full dependency validation and explicit approval remain mandatory.

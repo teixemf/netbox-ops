@@ -21,8 +21,13 @@ esac
 [[ $(cat /run/netbox-ops-ci-e2e) == netbox-ci-e2e ]]
 case "$(systemd-detect-virt --vm)" in qemu|kvm) ;; *) exit 1 ;; esac
 migration_case=''
+credential_case=''
 case "$scenario" in
   netbox|plugins|combined|cross-minor|failure) ;;
+  credentials-combined)
+    credential_case=retain-hybrid
+    scenario=combined
+    ;;
   migration-internal|migration-external|migration-hybrid|migration-rotate-stop|migration-rotate-backup)
     [[ "$fixture" == fresh ]]
     migration_case=${scenario#migration-}
@@ -159,6 +164,10 @@ wait_health() {
   return 1
 }
 wait_health "$old"
+if [[ -n "$credential_case" ]]; then
+  python3 -I -B /opt/netbox-ops/scripts/ci/credential-providers-e2e.py "$credential_case"
+  wait_health "$old"
+fi
 if [[ -n "$migration_case" ]]; then
   # The pinned real source fixture, but a separate disposable overlay
   # and a dedicated test-only in-process executor. Never patch product files.
@@ -726,3 +735,6 @@ if [[ "$scenario" == netbox ]]; then
   echo 'PASS: Git dependency persisted through upgrade and was safely removed'
 fi
 echo "PASS: $scenario real upgrade scenario"
+if [[ -n "$credential_case" ]]; then
+  python3 -I -B /opt/netbox-ops/scripts/ci/credential-providers-e2e.py verify-retained
+fi

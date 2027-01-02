@@ -357,6 +357,10 @@ assert cfg.migration_environment is None
 PY
 
 stage=real-migration-lifecycle
+if [[ "$mode" == external ]]; then
+  timeout --kill-after=10s 600 "$python" -I -B \
+    /opt/netbox-ops/scripts/ci/credential-providers-e2e.py native-only >&3
+fi
 (
   umask 022
   timeout --kill-after=10s 1200 "$python" -I -B \

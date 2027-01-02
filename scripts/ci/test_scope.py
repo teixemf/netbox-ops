@@ -17,6 +17,7 @@ VM_WORKFLOWS = {
 }
 VM_FIXTURES = {
     'scripts/ci/cross_minor_metadata.py': 'netbox',
+    'scripts/ci/credential-providers-e2e.py': 'netbox',
     'scripts/ci/migration-environment-e2e.py': 'netbox',
     'scripts/ci/netbox-vm-upgrade-e2e.sh': 'netbox',
     'scripts/ci/rocky_ci_trust.py': 'netbox',

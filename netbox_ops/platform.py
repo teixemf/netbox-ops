@@ -45,10 +45,7 @@ def detect_platform(os_release: Path = Path('/etc/os-release')) -> LinuxPlatform
 
 
 def _run(args: list[str], timeout: int = 3) -> subprocess.CompletedProcess[str] | None:
-    try:
-        return subprocess.run(args, capture_output=True, text=True, check=False, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    return isolated_platform_runner(args, timeout)
 
 
 def isolated_platform_runner(args: list[str], timeout: int = 3) -> subprocess.CompletedProcess[str] | None:

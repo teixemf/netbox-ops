@@ -29,7 +29,10 @@ from .netbox_version import read_netbox_version
 from .platform import pg_binary, PlatformError
 from .services import (ExclusiveLock, ServiceError, SystemdServices,
                        require_service_action_allowed, upgrade_recovery_pending, write_audit)
-from .restore_environment import RuntimeErrorSafe, check_staged_migrations
+from .restore_environment import (
+    DATABASE_IDENTITY_SQL, RestoreCredentialCheck, RuntimeErrorSafe, check_staged_migrations,
+    revalidate_restore_credentials,
+)
 
 FORMAT = 1
 KINDS = ('db', 'media', 'combined')
@@ -84,24 +87,22 @@ def _backup_filename_time(path: Path) -> dt.datetime | None:
 
 def _run(argv: list[str], *, timeout: int = 600, stdin=None, stdout=None,
          isolated: bool = False) -> str:
-    environment = {'env': clean_tool_environment()} if isolated else {}
     try:
         cp = subprocess.run(argv, stdin=stdin, stdout=stdout if stdout is not None else subprocess.PIPE,
-                            stderr=subprocess.PIPE, timeout=timeout, check=False, **environment)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+                            stderr=subprocess.DEVNULL, timeout=timeout, check=False, env=clean_tool_environment())
+    except (OSError, subprocess.TimeoutExpired):
         if isolated:
             raise BackupError('Isolated PostgreSQL client unavailable or timed out') from None
-        raise BackupError(f'{argv[0]}: {exc}') from exc
+        raise BackupError('PostgreSQL client unavailable or timed out') from None
     if cp.returncode:
         if isolated:
             raise BackupError('Isolated PostgreSQL client failed')
-        raise BackupError(f'{argv[0]} (exit {cp.returncode}): '
-                          f'{cp.stderr.decode("utf-8", "replace")[:1600]}')
+        raise BackupError(f'PostgreSQL client failed with exit status {cp.returncode}')
     return cp.stdout.decode('utf-8', 'replace').strip() if stdout is None else ''
 
 
 def _isolated_pg_binary(name: str, cfg: Configuration | None) -> str:
-    """Resolve the opt-in client's executable without caller PATH overrides."""
+    """Resolve the administrative client's executable without caller PATH overrides."""
     try:
         binary = Path(pg_binary(name, cfg.pg_bin_directory if cfg else None,
                                 search_path=clean_tool_environment()['PATH']))
@@ -122,24 +123,15 @@ def _isolated_pg_binary(name: str, cfg: Configuration | None) -> str:
 def _pg(*args: str, timeout: int = 600, stdin=None, stdout=None,
         cfg: Configuration | None = None, isolated: bool = False) -> str:
     options = ['--port', str(cfg.postgres_port)] if cfg and cfg.postgres_port else []
-    if isolated:
-        # Keep this mode restricted to preflight and backup, not restore or DDL.
-        if args[0] not in ('psql', 'pg_dump'):
-            raise BackupError('Unsupported isolated PostgreSQL client')
-        command = _isolated_pg_binary(args[0], cfg)
-        # Clear the environment on both sides of runuser; pin the local socket
-        # and administrative role, and never prompt for a database password.
-        env = clean_tool_environment()
-        return _run(['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/env', '-i',
-                     'PATH=' + env['PATH'], 'LANG=' + env['LANG'], command,
-                     '--host=/var/run/postgresql', '--username=postgres', '--no-password',
-                     *options, *args[1:]], timeout=timeout, stdin=stdin, stdout=stdout, isolated=True)
-    try:
-        command = pg_binary(args[0], cfg.pg_bin_directory if cfg else None)
-    except PlatformError as exc:
-        raise BackupError(str(exc)) from exc
-    return _run(['runuser', '-u', 'postgres', '--', command, *options, *args[1:]],
-                timeout=timeout, stdin=stdin, stdout=stdout)
+    if isolated and args[0] not in ('psql', 'pg_dump'):
+        raise BackupError('Unsupported isolated PostgreSQL client')
+    command = _isolated_pg_binary(args[0], cfg)
+    host = ['--host=/var/run/postgresql'] if isolated else []
+    env = clean_tool_environment()
+    return _run(['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/env', '-i',
+                 'PATH=' + env['PATH'], 'LANG=' + env['LANG'], command,
+                 *host, '--username=postgres', '--no-password', *options, *args[1:]],
+                timeout=timeout, stdin=stdin, stdout=stdout, isolated=isolated)
 
 
 def _sql(sql: str, database: str = 'postgres', cfg: Configuration | None = None, *,
@@ -253,15 +245,8 @@ def _check_dump(source: Path, cfg: Configuration | None = None, *, isolated: boo
     with source.open('rb') as stream:
         if stream.read(5) != b'PGDMP':
             raise BackupError('Not a PostgreSQL custom-format dump (PGDMP)')
-    if isolated:
-        executable = _isolated_pg_binary('pg_restore', cfg)
-        _run([executable, '--list', str(source)], timeout=180, isolated=True)
-        return
-    try:
-        executable = pg_binary('pg_restore', cfg.pg_bin_directory if cfg else None)
-    except PlatformError as exc:
-        raise BackupError(str(exc)) from exc
-    _run([executable, '--list', str(source)], timeout=180)
+    executable = _isolated_pg_binary('pg_restore', cfg)
+    _run([executable, '--list', str(source)], timeout=180, isolated=isolated)
 
 
 def _artifacts(cfg: Configuration) -> list[tuple[str, Path, str]]:
@@ -665,11 +650,22 @@ def _terminate(name: str, cfg: Configuration | None = None) -> None:
          f"WHERE datname = '{name}' AND pid <> pg_backend_pid()", cfg=cfg)
 
 
-def _django_check(cfg: Configuration, staged_name: str) -> None:
+def _django_check(cfg: Configuration, staged_name: str) -> RestoreCredentialCheck:
     try:
-        check_staged_migrations(cfg, staged_name)
+        expected = _sql(DATABASE_IDENTITY_SQL, database=staged_name, cfg=cfg, isolated=True)
+        if not expected.startswith(staged_name + '|'):
+            raise RuntimeErrorSafe('Cannot verify the staged PostgreSQL database identity')
+        return check_staged_migrations(cfg, staged_name, expected_identity=expected)
     except RuntimeErrorSafe as exc:
-        raise BackupError(str(exc)) from exc
+        raise BackupError(str(exc)) from None
+
+
+def _restore_credentials_current(cfg: Configuration, checked) -> None:
+    if isinstance(checked, RestoreCredentialCheck):
+        try:
+            revalidate_restore_credentials(cfg, checked)
+        except RuntimeErrorSafe as exc:
+            raise BackupError(str(exc)) from None
 
 
 def _pending_recovery() -> bool:
@@ -1260,12 +1256,14 @@ class BackupManager:
                     old_services: list[str] = []
                     old_files_undo = None
                     swapped = False
+                    credential_check = None
                     try:
                         systemd = SystemdServices(self.cfg)
                         if staged_name:
                             # The active database is still untouched and services are running.
                             with tracker.step('verify_application'):
-                                _django_check(self.cfg, staged_name)
+                                credential_check = _django_check(self.cfg, staged_name)
+                                _restore_credentials_current(self.cfg, credential_check)
                         tracker.start('stop_services')
                         old_services = _services_stop_for_restore(systemd)
                         tracker.done('stop_services', skipped=not old_services)
@@ -1276,6 +1274,7 @@ class BackupManager:
                         if restore_media:
                             self._backup('media', purpose='pre_restore')
                         tracker.done('safety_backup')
+                        _restore_credentials_current(self.cfg, credential_check)
                         tracker.start('replace')
                         if staged_name:
                             previous_name = 'nbo_prev_' + uuid.uuid4().hex[:16]
@@ -1292,6 +1291,7 @@ class BackupManager:
                         if restore_media:
                             old_files_undo = _replace_artifacts(self.cfg, stage)
                         tracker.done('replace')
+                        _restore_credentials_current(self.cfg, credential_check)
                         tracker.start('restart_services')
                         _services_restart_after(systemd, old_services)
                         tracker.done('restart_services', skipped=not old_services)

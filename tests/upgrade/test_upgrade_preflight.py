@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from netbox_ops.restore_environment import NetBoxRuntime
 from netbox_ops.config import Configuration, DEFAULT_UNITS
 from netbox_ops.i18n import Translator
 from netbox_ops.migration_environment import (
@@ -75,6 +76,7 @@ class DependencyReviewTests(unittest.TestCase):
         return review_plan_dependencies(
             plan, self.cfg, pin=self.pin, core_reader=self.read, resolver=self.resolver,
             download=self.download, ltree_probe=self.ltree,
+            credential_review=lambda plan, *_: plan,
         )
 
     def test_netbox_only_checks_disabled_local_package_and_core(self):
@@ -90,6 +92,36 @@ class DependencyReviewTests(unittest.TestCase):
         self.assertEqual((self.root / 'requirements.txt').read_bytes(), self.core)
         self.ltree.assert_called_once_with(self.cfg, self.live)
         self.assertFalse(self.download.called)
+
+    def test_application_credential_revision_changes_automatic_plan_approval(self):
+        signatures = iter(('a' * 64, 'b' * 64))
+
+        def verify(cfg, installation, base, enabled, *, services, credential_key):
+            context = NetBoxRuntime('netbox', installation.python, installation.root / 'netbox',
+                                    {'NETBOX_DB_PASSWORD': 'synthetic-plan-canary'}, uid=123, gid=124)
+            services.observe_runtime('netbox', context)
+            services.observe_signature(next(signatures))
+            return 'c' * 64
+
+        def review():
+            return review_plan_dependencies(
+                self.build(), self.cfg, pin=self.pin, core_reader=self.read, resolver=self.resolver,
+                download=self.download, ltree_probe=self.ltree, runtime_check=verify,
+                base_resolver=Mock(return_value=Path('/usr/bin/python3.12')),
+            )
+
+        with (patch('netbox_ops.upgrade_preflight.automatic_binding_key', return_value=bytes(32)),
+              patch('netbox_ops.upgrade_preflight.static_destination'),
+              patch('netbox_ops.upgrade_preflight._run_git',
+                    return_value='fccc9e803e53ffd4e174b407ce57c76adb955466')):
+            first, second = review(), review()
+        self.assertTrue(first.can_execute and second.can_execute)
+        self.assertNotEqual(first.fingerprint, second.fingerprint)
+        self.assertNotIn('synthetic-plan-canary', repr(first))
+        for language in ('en', 'pt'):
+            translator = Translator(language)
+            self.assertIn(translator('upgrade_msg_credential_verified'),
+                          summary_lines(first, translator, localized=True))
 
     def test_new_core_package_with_identical_local_pin_is_resolved_and_retained(self):
         self.read.return_value += b'\nDisabled_Plugin==1.0'
@@ -487,7 +519,8 @@ class LtreeProbeTests(unittest.TestCase):
     def test_catalog_probe_distinguishes_extension_and_privileges(self):
         root = Path('/opt/netbox')
         live = SimpleNamespace(root=root, python=root / 'venv/bin/python')
-        runtime = SimpleNamespace(python=live.python, working_directory=root / 'netbox',
+        runtime = NetBoxRuntime(python=live.python, working_directory=root / 'netbox',
+                                uid=1001, gid=1001,
                                   username='nobody', environment={})
         discover = Mock(return_value=runtime)
         runner = Mock()
@@ -520,7 +553,8 @@ class LtreeProbeTests(unittest.TestCase):
     def test_admin_offer_requires_local_matching_public_schema_and_verified_admin(self):
         root = Path('/opt/netbox')
         live = SimpleNamespace(root=root, python=root / 'venv/bin/python')
-        runtime = SimpleNamespace(python=live.python, working_directory=root / 'netbox',
+        runtime = NetBoxRuntime(python=live.python, working_directory=root / 'netbox',
+                                uid=1001, gid=1001,
                                   username='nobody', environment={})
         identity = 'netbox|5432|1234'
         local = [identity, '160015', 'netbox', 'netbox', 'public', 'public', '',
@@ -549,7 +583,8 @@ class LtreeProbeTests(unittest.TestCase):
     def test_native_installability_uses_migration_not_service_create_privilege(self):
         root = Path('/opt/netbox')
         live = SimpleNamespace(root=root, python=root / 'venv/bin/python')
-        runtime = SimpleNamespace(python=live.python, working_directory=root / 'netbox',
+        runtime = NetBoxRuntime(python=live.python, working_directory=root / 'netbox',
+                                uid=1001, gid=1001,
                                   username='nobody', environment={})
         identity = 'netbox|5432|1234'
         service = [identity, '160015', 'netbox', 'netbox', 'public', 'public', '',

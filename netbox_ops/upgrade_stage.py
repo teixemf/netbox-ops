@@ -1,19 +1,30 @@
 """Execute one pinned NetBox stage inside the caller's maintenance window."""
 from __future__ import annotations
 
+import contextvars
+import hashlib
+import json
 import os
 import re
+import socket
 import stat
+import struct
 import subprocess
+import sys
+import tempfile
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
-from .migration_environment import ServiceCredentials
+from .migration_environment import ServiceCredentials, trusted_discovery_executable
+from .upgrade_application import management_command
 from .upgrade_checkout import checkout_pinned_stage
 from .upgrade_discovery import GitNetBoxInstallation, inspect_git_installation
 from .upgrade_execution import UpgradeExecutionError
+from .upgrade_messages import UpgradeMessage
 from .upgrade_diagnostics import run_checked
-from .upgrade_process import run_managed
+from .upgrade_process import run_managed, upgrade_signals
 from .upgrade_git import PinnedStage
 from .upgrade_runtime import upgrade_environment
 from .upgrade_services import require_quiesced_writers
@@ -65,21 +76,126 @@ def resolve_base_python(
     return selected
 
 
-# Upstream invokes python3 netbox/manage.py in the activated venv. Read
-# literal NUL-delimited entries once, close the input before sourcing the
-# pinned script and export only in a manage.py subshell. Neither pip nor
-# the documentation builder inherits credentials. Never eval the values.
-_SERVICE_SCRIPT = """
-mapfile -d '' -t nbo_credentials || exit 1
-exec </dev/null
+_REVIEWED_SCRIPTS = frozenset({
+    '0b2cd383b40920355ab277c7ce783d29803edbae',  # NetBox 4.0
+    'a4db8774755bfdb1fbfbde340fe784fd5532c619',  # NetBox 4.1 and 4.2
+    '75a3ffc7f71cf031b68b55abad38e90aba515f75',  # NetBox 4.2.8 through 4.4
+    'ac4788defc380ce21aa5ab7ac00eb8ed27da83cc',  # NetBox 4.5
+    'f6dbd23a6e235ae115b85c644650a52fb05e3576',  # NetBox 4.6
+    'fccc9e803e53ffd4e174b407ce57c76adb955466',  # NetBox 4.7
+})
+_MANAGEMENT = (
+    ('migrate',), ('trace_paths', '--no-input'), ('collectstatic', '--no-input'),
+    ('remove_stale_contenttypes', '--no-input'), ('reindex', '--lazy'), ('clearsessions',),
+)
+
+
+def reviewed_upgrade_commands(blob: str) -> tuple[tuple[str, ...], ...]:
+    if blob not in _REVIEWED_SCRIPTS:
+        raise UpgradeExecutionError(UpgradeMessage(
+            'Target upgrade script has an unverified Django command boundary', 'credential_script_unverified'))
+    if blob == 'fccc9e803e53ffd4e174b407ce57c76adb955466':
+        return (*_MANAGEMENT[:2], ('rebuild_config_context_cache',), *_MANAGEMENT[2:])
+    return _MANAGEMENT
+
+
+_SCRIPT_CLIENT = """
+import json
+import socket
+import sys
+with socket.socket(socket.AF_UNIX) as client:
+    client.connect(sys.argv[1])
+    client.sendall(json.dumps(sys.argv[2:]).encode())
+    client.shutdown(socket.SHUT_WR)
+    if client.recv(1) != b'0':
+        sys.exit(1)
+"""
+_DISPATCH_SCRIPT = """
+nbo_python=$1
+nbo_client=$2
+nbo_socket=$3
+nbo_source=$4
+shift 4
 python3() (
     if [[ "$1" == netbox/manage.py ]]; then
-        export -- "${nbo_credentials[@]}" || exit 1
+        shift
+        exec "$nbo_python" -I -S -c "$nbo_client" "$nbo_socket" "$@"
     fi
     exec python3 "$@"
 )
-source "$0"
+source "$nbo_source"
 """
+
+
+@contextmanager
+def _management_socket(allowed, dispatch):
+    """Keep the upstream script and its tools outside the credential context."""
+    completed = []
+    errors = []
+    stopping = threading.Event()
+    busy = threading.Event()
+    with (tempfile.TemporaryDirectory(prefix='nbo-stage-') as scratch,
+          socket.socket(socket.AF_UNIX) as server, upgrade_signals() as cancel):
+        path = str(Path(scratch) / 'manage')
+        server.bind(path)
+        server.listen(1)
+        server.settimeout(0.1)
+
+        def serve():
+            while not stopping.is_set():
+                try:
+                    client, _ = server.accept()
+                except TimeoutError:
+                    continue
+                busy.set()
+                try:
+                    with client:
+                        client.settimeout(2)
+                        _, uid, _ = struct.unpack('3i', client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                        with client.makefile('rb') as stream:
+                            request = stream.read(4097)
+                        if uid != 0 or len(request) > 4096 or len(completed) >= len(allowed):
+                            raise ValueError
+                        args = allowed[len(completed)]
+                        if json.loads(request) != list(args):
+                            raise ValueError
+                        dispatch(list(args))
+                        completed.append(args)
+                        client.sendall(b'0')
+                except (OSError, ValueError, RecursionError):
+                    errors.append(UpgradeExecutionError('Upstream NetBox management command dispatch failed'))
+                    return
+                except BaseException as exc:
+                    errors.append(exc)
+                    return
+                finally:
+                    busy.clear()
+
+        worker = threading.Thread(target=contextvars.copy_context().run, args=(serve,))
+        worker.start()
+        try:
+            yield path
+        finally:
+            stopping.set()
+            if busy.is_set() and len(completed) != len(allowed):
+                cancel.requested = True
+            worker.join()
+            if errors:
+                raise errors[0]
+        if tuple(completed) != allowed:
+            raise UpgradeExecutionError('Upstream NetBox management commands did not complete')
+
+
+def _verified_script_bytes(script: Path) -> bytes:
+    with os.fdopen(os.open(script, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or info.st_mode & 0o022 or not 0 < info.st_size <= 65536):
+            raise UpgradeExecutionError('NetBox upgrade script is missing or unsafe')
+        raw = stream.read(65537)
+        if len(raw) != info.st_size:
+            raise UpgradeExecutionError('NetBox upgrade script changed after credential preflight')
+    return raw
 
 
 def run_stage(
@@ -90,6 +206,8 @@ def run_stage(
     checkout: Callable = checkout_pinned_stage,
     base_python: Callable = resolve_base_python,
     prepare_script: Callable[[GitNetBoxInstallation], dict[str, str]] | None = None,
+    script_blob: str | None = None,
+    revalidate: Callable | None = None,
 ) -> GitNetBoxInstallation:
     """Run a stage after verified backup and under the shared exclusive lock.
 
@@ -113,28 +231,34 @@ def run_stage(
     if prepare_script is not None:
         require_quiesced_writers(systemd)
         env.update(prepare_script(live))
-    commands = (
-        ('upgrade script', ['/bin/bash', str(script)], 3600),
-        ('Django system check', [str(live.python), str(root / 'netbox/manage.py'),
-                                 'check'], 120),
-        ('migration check', [str(live.python), str(root / 'netbox/manage.py'),
-                             'migrate', '--check'], 120),
-    )
-    credentials = services.selected() if services is not None else {}
-    for label, command, timeout in commands:
+    runtime = services.runtime() if services is not None else None
+    if runtime is None:
+        raise UpgradeExecutionError('Cannot run the upgrade script without a verified NetBox service account')
+    raw = _verified_script_bytes(script)
+    actual = hashlib.sha1(f'blob {len(raw)}\0'.encode() + raw, usedforsecurity=False).hexdigest()
+    if actual != script_blob:
+        raise UpgradeExecutionError('Target upgrade script changed after credential preflight')
+    allowed = reviewed_upgrade_commands(actual)
+    launcher = trusted_discovery_executable(sys.executable)
+
+    def manage(args, label='management command'):
         require_quiesced_writers(systemd)
-        options = dict(runner=runner, timeout=timeout, cwd=root,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if credentials and label == 'upgrade script':
-            with os.fdopen(os.memfd_create('netbox-ops'), 'w+b') as stream:
-                for key, value in credentials.items():
-                    stream.write(f'{key}={value}\0'.encode('utf-8'))
-                stream.seek(0)
-                run_checked('netbox.' + label, ['/bin/bash', '-c', _SERVICE_SCRIPT, str(script)],
-                            env=env, stdin=stream, **options)
-        else:
-            run_checked('netbox.' + label, command, env=env | credentials,
-                        stdin=subprocess.DEVNULL, **options)
+        if revalidate is not None:
+            revalidate(live)
+        management_command(runtime, root, args, services.selected(), operation='netbox',
+                           label=label, runner=runner, timeout=3600 if label == 'management command' else 120)
+
+    with (tempfile.TemporaryDirectory(prefix='nbo-script-') as scratch,
+          _management_socket(allowed, manage) as endpoint):
+        reviewed = Path(scratch) / 'upgrade.sh'
+        reviewed.write_bytes(raw)
+        run_checked('netbox.upgrade script',
+                    ['/bin/bash', '-c', _DISPATCH_SCRIPT, str(script), launcher, _SCRIPT_CLIENT, endpoint,
+                     str(reviewed)],
+                    runner=runner, timeout=3600, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    manage(['check'], 'Django system check')
+    manage(['migrate', '--check'], 'migration check')
     require_quiesced_writers(systemd)
     final = inspector(root)
     if (final.root != root or final.commit != stage.commit

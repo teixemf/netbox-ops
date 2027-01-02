@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from typing import Callable
 
-from .migration_environment import CREDENTIAL_NAMES
+from .migration_environment import clean_tool_environment
 from .upgrade_discovery import _trusted_origin, inspect_git_installation
 from .upgrade_execution import UpgradeExecutionError
 from .upgrade_diagnostics import run_checked
@@ -25,8 +25,8 @@ _VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+\Z')
 def _run_git(root: Path, arguments: list[str], *,
              runner: Callable = run_managed, timeout: int = 120) -> str:
     """Run Git without inherited Git overrides or hooks; never leak Git output."""
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith('GIT_') and key not in CREDENTIAL_NAMES}
+    env = clean_tool_environment()
+    env['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0')
     command = ['git', '--no-optional-locks', '-c', 'core.hooksPath=/dev/null',

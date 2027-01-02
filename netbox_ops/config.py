@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .migration_environment import (
     MigrationEnvironmentError, MigrationEnvironmentPolicy, MigrationEnvironmentReason, parse_policy,
+    parse_application_allowlist,
 )
 from .platform import (
     default_units, discover_service_units, PlatformError, postgres_cluster_port,
@@ -45,6 +46,7 @@ class Configuration:
     pg_bin_directory: Path | None = None
     postgres_port: int | None = None
     migration_environment: MigrationEnvironmentPolicy | None = None
+    application_environment_allow: tuple[str, ...] = ()
 
     @property
     def artifacts(self) -> tuple[tuple[str, Path, bool], ...]:
@@ -149,12 +151,16 @@ def load_config(path: Path = CONFIG_PATH, *, require_migration: bool = False) ->
         if not isinstance(data, dict) or set(data) - {'services', 'backup', 'upgrade'}:
             raise ValueError('top-level keys: only services, backup and upgrade are supported')
         policy = None
+        application_allow = ()
         if 'upgrade' in data:
             upgrade = data['upgrade']
             if (_has_duplicate_keys(data) or not isinstance(upgrade, dict)
-                    or set(upgrade) != {'migration_environment'}):
+                    or not upgrade
+                    or set(upgrade) - {'migration_environment', 'application_environment_allow'}):
                 raise MigrationEnvironmentError(MigrationEnvironmentReason.INVALID_POLICY)
-            policy = parse_policy(upgrade['migration_environment'], Path(path).absolute())
+            if 'migration_environment' in upgrade:
+                policy = parse_policy(upgrade['migration_environment'], Path(path).absolute())
+            application_allow = parse_application_allowlist(upgrade.get('application_environment_allow', []))
         if require_migration and policy is None:
             raise MigrationEnvironmentError(MigrationEnvironmentReason.CONFIG_CHANGED)
         # Decide isolation from the securely read policy before any subprocess.
@@ -226,7 +232,8 @@ def load_config(path: Path = CONFIG_PATH, *, require_migration: bool = False) ->
                 raise ValueError('Cannot resolve Debian PostgreSQL cluster port; set backup.postgres_port')
         if media == directory or directory in media.parents or media in directory.parents:
             raise ValueError('backup and media directories must not overlap')
-        return Configuration(units, directory, database, owner, media, bin_directory, postgres_port, policy)
+        return Configuration(units, directory, database, owner, media, bin_directory, postgres_port, policy,
+                             application_allow)
     except MigrationEnvironmentError as exc:
         raise ConfigError(str(exc)) from None
     except (OSError, UnicodeError, ValueError, TypeError) as exc:
@@ -251,4 +258,4 @@ def migration_configuration_identity(cfg: Configuration) -> tuple:
     """Nonsecret execution settings, bound alongside the environment revision."""
     return (tuple(sorted(cfg.units.items())), str(cfg.backup_directory), cfg.database,
             cfg.database_owner, str(cfg.media_directory), str(cfg.pg_bin_directory),
-            cfg.postgres_port)
+            cfg.postgres_port, cfg.application_environment_allow)

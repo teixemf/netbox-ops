@@ -176,6 +176,12 @@ fi
 install -d -o root -g root -m 0700 /etc/netbox-ops /var/log/netbox-ops
 # Persistent data is deliberately outside /opt/netbox-ops (Git-rebuildable code).
 install -d -o root -g root -m 0700 /var/lib/netbox-ops /var/lib/netbox-ops/backups
+"${ROOT}/venv/bin/python" -I -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from netbox_ops.migration_environment import automatic_binding_key
+automatic_binding_key(provision=True)
+' "${ROOT}"
 if [[ ! -e /etc/netbox-ops/config.json ]]; then
     install -o root -g root -m 0600 "${ROOT}/config.example.json" /etc/netbox-ops/config.json
 fi

@@ -5,13 +5,15 @@ import hashlib
 import io
 import json
 import os
-import pwd
 import re
 import secrets
+import stat
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 from dataclasses import dataclass
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from typing import Callable
@@ -29,7 +31,8 @@ from .plugin_upgrade import (
     PluginUpgrade, _apply_requirements, _command, prepare_plugin_upgrade, read_plugin_registry,
     additional_dependency_pins, bind_reviewed_dependencies, verify_reviewed_resolution,
 )
-from .restore_environment import netbox_runtime
+from .restore_environment import netbox_runtime, run_application
+from .upgrade_application import static_destination
 from .services import SystemdServices
 from .upgrade_checkout import _run_git, fetch_pinned_stage
 from .upgrade_discovery import GitNetBoxInstallation, check_prerequisites
@@ -39,9 +42,9 @@ from .upgrade_process import run_managed
 from .upgrade_git import PinnedStage
 from .upgrade_plan import UpgradePlan, UpgradeStage
 from .upgrade_recovery import _read_config
-from .upgrade_runtime import upgrade_environment, probe_ltree
+from .upgrade_runtime import upgrade_environment, probe_ltree, validate_upgrade_runtime
 from .upgrade_services import require_quiesced_writers
-from .upgrade_stage import run_stage
+from .upgrade_stage import reviewed_upgrade_commands, run_stage
 
 _VERSION = re.compile(r'\d+\.\d+(?:\.\d+)?')
 _SERVER_PROBE = """
@@ -66,30 +69,23 @@ class CombinedStage:
     pins: PluginUpgrade
     resolution: DependencyPreflight
     wheelhouse: Path
+    script_blob: str | None = None
 
 
 def probe_server_versions(
     cfg: Configuration, live: GitNetBoxInstallation, *,
-    runner: Callable = subprocess.run, discover: Callable = netbox_runtime,
+    runner: Callable = run_managed, discover: Callable = netbox_runtime,
+    report_providers: Callable | None = None,
 ) -> tuple[str, str]:
     """Read real database and both Redis server versions as the NetBox user."""
     try:
-        client = (partial(run_isolated_discovery, runner=runner)
-                  if isinstance(cfg, Configuration) and cfg.migration_environment is not None else runner)
+        client = partial(run_isolated_discovery, runner=subprocess.run if runner is run_managed else runner)
         runtime = discover(cfg, runner=client)
         if runtime.python != live.python or runtime.working_directory != live.root / 'netbox':
             raise ValueError
-        account = (pwd.getpwuid(int(runtime.username)) if runtime.username.isdigit()
-                   else pwd.getpwnam(runtime.username))
-        if account.pw_uid == 0:
-            raise ValueError
-        response = runner(
-            [str(runtime.python), '-c', _SERVER_PROBE],
-            cwd=runtime.working_directory, env=runtime.environment,
-            user=account.pw_uid, group=account.pw_gid,
-            extra_groups=os.getgrouplist(account.pw_name, account.pw_gid),
-            capture_output=True, text=True, check=False, timeout=60,
-        )
+        if report_providers is not None:
+            report_providers(runtime.providers)
+        response = run_application(runtime, ['-c', _SERVER_PROBE], runner=runner)
         if response.returncode:
             raise ValueError
         values = json.loads(response.stdout)
@@ -293,6 +289,12 @@ def prepare_combined_stages(
         _check_servers(cfg, live, planned, approval, probe=probe)
         fetch(live.root, pinned)
         core = git(live.root, ['show', pinned.commit + ':requirements.txt']).encode('utf-8')
+        script_blob = None
+        if getattr(plan, 'service_credential_binding', None) is not None:
+            script_blob = git(live.root, ['rev-parse', '--verify', pinned.commit + ':upgrade.sh'])
+            if script_blob != plan.dependency_reviews[index].upgrade_script_blob:
+                raise UpgradeExecutionError('Target upgrade script changed after credential preflight')
+            reviewed_upgrade_commands(script_blob)
         pins = prepare_plugin_upgrade(plan, local, core, stage_index=index)
         pins = bind_reviewed_dependencies(plan, index, pinned.commit, core, pins)
         wheelhouse = wheel_root / f'stage-{index + 1}'
@@ -318,8 +320,66 @@ def prepare_combined_stages(
         )
         if prior_passed and (resolved.status != 'passed' or not resolved.checked_core):
             raise UpgradeExecutionError('Approved combined dependency verification became uncertain')
-        prepared.append(CombinedStage(pinned, core, pins, resolved, wheelhouse))
+        prepared.append(CombinedStage(pinned, core, pins, resolved, wheelhouse, script_blob))
     return tuple(prepared)
+
+
+def verify_combined_credential_preview(cfg, plan, stages, base_python, services, key, *, runner=run_managed):
+    """Rehearse each exact offline target with the service's paths and account.
+
+    The private mount namespace substitutes the candidate code and venv. The
+    original configuration and standard local paths are mounted by descriptor,
+    so a credential in configuration.py never needs a plaintext preview copy.
+    """
+    live = plan.source.installation
+    if services.runtime() is None:
+        raise UpgradeExecutionError('Cannot rehearse a NetBox upgrade without a verified service account')
+    for stage in stages:
+        try:
+            with tempfile.TemporaryDirectory(prefix='nbo-target-', dir='/run') as temp, ExitStack() as stack:
+                work = Path(temp)
+                archive, target = work / 'source.tar', work / 'target'
+                target.mkdir()
+                _run_git(live.root, ['archive', '--format=tar', '--output=' + str(archive), stage.pinned.commit],
+                         runner=runner)
+                with tarfile.open(archive, 'r:') as source:
+                    source.extractall(target, filter='data')
+                archive.unlink()
+                venv = target / 'venv'
+                env = isolated_dependency_environment()
+                run_checked('wheel.prepare', [str(base_python), '-I', '-m', 'venv', str(venv)],
+                            runner=runner, timeout=180, env=env, cwd=work, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                pins = [f'{name}=={version}' for name, version in stage.resolution.packages]
+                if not pins:
+                    raise UpgradeExecutionError('Cannot rehearse NetBox without the complete reviewed wheel set')
+                run_checked('wheel.prepare', [
+                    str(venv / 'bin/python'), '-I', '-m', 'pip', '--isolated', 'install',
+                    '--no-index', '--find-links', str(stage.wheelhouse), '--only-binary=:all:', *pins,
+                ], runner=runner, timeout=600, env=env, cwd=work, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                mounts = [(target / 'netbox', live.root / 'netbox'), (venv, live.root / 'venv')]
+                for relative in ('netbox/netbox/configuration.py', 'netbox/netbox/ldap_config.py',
+                                 'netbox/media', 'netbox/scripts', 'netbox/reports'):
+                    original = live.root / relative
+                    if not original.exists() and relative != 'netbox/netbox/configuration.py':
+                        continue
+                    fd = os.open(original, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    stack.callback(os.close, fd)
+                    info = os.fstat(fd)
+                    preview = target / relative
+                    if stat.S_ISDIR(info.st_mode):
+                        preview.mkdir(exist_ok=True)
+                    elif stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022:
+                        preview.touch(exist_ok=False)
+                    else:
+                        raise UpgradeExecutionError('Cannot safely mount a NetBox local path into the target rehearsal')
+                    mounts.append((Path(f'/proc/{os.getpid()}/fd/{fd}'), original))
+                validate_upgrade_runtime(cfg, live, base_python, plan.source.inventory.enabled,
+                                         services=services, credential_key=key, mounts=mounts)
+                static_destination(services.runtime(), live.root, services.selected(), mounts=mounts)
+        except (OSError, tarfile.TarError):
+            raise UpgradeExecutionError('Cannot prepare the read-only NetBox target runtime rehearsal') from None
 
 
 def recheck_combined_stage(
@@ -373,6 +433,7 @@ def run_combined_stage(
     services: ServiceCredentials | None = None,
     stage_runner: Callable = run_stage, inventory_reader: Callable = inventory_plugins,
     runner: Callable = run_managed,
+    revalidate: Callable | None = None,
 ) -> tuple[GitNetBoxInstallation, tuple[tuple[str, str | None], ...]]:
     """Use the official script with exact constraints and verify all approved pins."""
     root = live.root
@@ -411,6 +472,8 @@ def run_combined_stage(
                     'PIP_FIND_LINKS': str(prepared.wheelhouse), 'PIP_NO_CACHE_DIR': '1'}
 
         options = {'services': services} if services is not None else {}
+        if prepared.script_blob is not None:
+            options.update(script_blob=prepared.script_blob, revalidate=revalidate)
         final = stage_runner(live, prepared.pinned, systemd=systemd, prepare_script=prepare_script, **options)
     require_quiesced_writers(systemd)
     env = upgrade_environment(base_python)
@@ -428,4 +491,7 @@ def run_combined_stage(
         raise UpgradeExecutionError('Combined stage installed versions differ from approved pins')
     if services is not None:
         env = env | services.selected()
+        if services.runtime() is not None:
+            return final, read_plugin_registry(final, services.selected(), systemd=systemd, runner=runner,
+                                               runtime=services.runtime())
     return final, read_plugin_registry(final, env, systemd=systemd, runner=runner)

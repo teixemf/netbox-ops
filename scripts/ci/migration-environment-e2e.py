@@ -247,20 +247,24 @@ def audit_subprocess(event, arguments):
         COMMAND_VIOLATIONS.append('caller credential inherited')
         raise FixtureFailure('caller credential inherited')
     application = False
+    operation = None
     if isinstance(command, (tuple, list)) and len(command) >= 3:
         if os.fsdecode(command[0]) == str(ROOT / 'venv/bin/python'):
             if os.fsdecode(command[1]) == str(ROOT / 'netbox/manage.py'):
-                application = os.fsdecode(command[2]) in ('check', 'migrate', 'collectstatic', 'shell')
+                operation = os.fsdecode(command[2])
+                application = operation in ('check', 'migrate', 'collectstatic', 'shell')
             elif os.fsdecode(command[1]) == '-c':
                 code = os.fsdecode(command[2])
                 application = any(marker in code for marker in (
-                    '<netbox-ops-probe>', 'get_installed_plugins', 'SHOW server_version'))
+                    '<netbox-ops-probe>', 'get_installed_plugins', 'SHOW server_version',
+                    'settings.STATIC_ROOT', "call_command('collectstatic'"))
+                if "call_command('collectstatic'" in code:
+                    operation = 'collectstatic'
     COMMAND_COUNTS['application' if application else 'auxiliary'] += 1
     if not application and any(value in payload for value in EXTERNAL_CANARIES):
         COMMAND_VIOLATIONS.append('external credential reached auxiliary process')
         raise FixtureFailure('external credential reached auxiliary process')
-    if ROCKY_APPROVED and application and os.fsdecode(command[1]) == str(ROOT / 'netbox/manage.py'):
-        operation = os.fsdecode(command[2])
+    if ROCKY_APPROVED and application and operation is not None:
         if operation in ('check', 'migrate', 'collectstatic'):
             from netbox_ops.migration_environment import CREDENTIAL_NAMES
 
