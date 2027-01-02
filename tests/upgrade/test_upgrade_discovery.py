@@ -230,11 +230,17 @@ class GitInstallationTests(unittest.TestCase):
                 self.assertEqual((context.backup_postgres, context.redis_binary), ('16.4', '7.2.1'))
             probe.assert_not_called()
             code.write_text('# pristine fixture\n')
-            probe.return_value = ('16.4', '7.2.1')
+            def observed_versions(config, installation, *, report_providers):
+                report_providers(('EnvironmentFile',))
+                return '16.4', '7.2.1'
+
+            probe.side_effect = observed_versions
             refreshed = discover_context(cfg, read_only=True, releases=False)
             self.assertTrue(refreshed.can_validate)
             self.assertIsNone(refreshed.backup_postgres)
-            probe.assert_called_once_with(cfg, refreshed.installation)
+            self.assertEqual(refreshed.credential_providers, ('EnvironmentFile',))
+            probe.assert_called_once()
+            self.assertEqual(probe.call_args.args, (cfg, refreshed.installation))
 
     def test_porcelain_rename_copy_counts_paths_and_escapes_hostile_names(self):
         status = ('R  renamed\n\x1b[2J\u202e\0?? old name\0C  new copy\0old copy\0'

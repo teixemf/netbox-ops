@@ -6,7 +6,7 @@ stage=preflight
 vm_pid=
 tmp=
 started=$SECONDS
-fail() { printf 'FAIL: Rocky CI / %s\n' "$stage" >&2; exit 1; }
+fail() { printf '::error::Rocky VM host failed at %s\n' "$stage"; exit 1; }
 cleanup() {
   if [[ -n "$vm_pid" ]]; then
     kill -KILL "$vm_pid" 2>/dev/null || true

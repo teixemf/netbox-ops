@@ -132,6 +132,7 @@ def exercise(mode):
         checking = True
         expected = _sql(DATABASE_IDENTITY_SQL, database=staged, cfg=cfg, isolated=True)
         for label, directives, configuration, expected_providers in cases:
+            print(f'Checking {label} credential delivery', flush=True)
             set_units(directives, dropins)
             CONFIG.write_bytes(source + configuration)
             run('systemctl', 'start', *UNITS)
@@ -222,5 +223,5 @@ if __name__ == '__main__':
         else:
             exercise(phase)
     except Exception as error:
-        print(f'FAIL: credential-provider VM fixture ({phase}, {type(error).__name__})', file=sys.stderr)
+        print(f'::error::Credential-provider VM fixture failed ({phase}, {type(error).__name__})')
         sys.exit(1)
