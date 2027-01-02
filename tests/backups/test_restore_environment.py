@@ -10,129 +10,58 @@ from unittest.mock import patch
 from netbox_ops.config import Configuration, DEFAULT_UNITS
 from netbox_ops.restore_environment import (
     DJANGO_STAGE_CHECK, NetBoxRuntime, RuntimeErrorSafe,
-    _assignments, _environment_files, _read_environment_file,
-    _running_service_environment, _stopped_service_environment,
     check_staged_migrations, netbox_runtime,
 )
 
 
 class ServiceEnvironmentTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        self.cwd = self.root / 'netbox'
-        self.cwd.mkdir()
-        (self.cwd / 'manage.py').write_text('# Test manage.py\n')
-        self.bin = self.root / 'venv' / 'bin'
-        self.bin.mkdir(parents=True)
-        (self.bin / 'python').touch()
         self.cfg = Configuration({**DEFAULT_UNITS, 'netbox': 'custom-netbox.service'})
+        self.cwd = Path('/opt/netbox/netbox')
+        self.python = Path('/opt/netbox/venv/bin/python')
+        self.account = self.enterContext(patch('netbox_ops.restore_environment.pwd.getpwnam'))
+        self.account.return_value = type('Account', (), {
+            'pw_name': 'netbox', 'pw_uid': 123, 'pw_gid': 124, 'pw_dir': '/',
+        })()
+        self.enterContext(patch('netbox_ops.restore_environment.os.getgrouplist', return_value=[124]))
+        self.enterContext(patch('netbox_ops.restore_environment._paths',
+                                return_value=(self.python, self.cwd, self.cwd)))
+        self.enterContext(patch('netbox_ops.restore_environment._source', return_value=((1,), None)))
+        self.enterContext(patch.object(Path, 'resolve', autospec=True, side_effect=lambda path, **_: path))
+        self.context = self.enterContext(patch('netbox_ops.restore_environment._configured_context',
+            return_value=({'NETBOX_DB_PASSWORD': 'configured'}, (), (), (), {'ExecMainStartTimestamp': 10})))
 
-    def _unit(self, **overrides):
-        values = {
-            'User': 'netbox',
-            'WorkingDirectory': str(self.cwd),
-            'ExecStart': f'{{ path={self.bin / "gunicorn"} ; argv[]=/example ; }}',
-            'MainPID': '0',
-            'Environment': 'NETBOX_DB_PASSWORD=inline ENV_SETTING="two words"',
-            'EnvironmentFiles': '',
-            'UnsetEnvironment': '',
-            'PassEnvironment': '',
-            'PAMName': '',
-        }
+    def _runner(self, **overrides):
+        values = {'Id': 'custom-netbox.service', 'LoadState': 'loaded', 'User': 'netbox',
+                  'FragmentPath': __file__, 'MainPID': '0'}
         values.update(overrides)
-        return '\n'.join(f'{name}={value}' for name, value in values.items()) + '\n'
-
-    def _runner(self, output):
-        def run(argv, **kwargs):
-            self.assertEqual(argv[-1], 'custom-netbox.service')
-            self.assertIn('EnvironmentFiles', argv[3])
-            self.assertTrue(kwargs['capture_output'])
-            return subprocess.CompletedProcess(argv, 0, output, '')
-        return run
+        output = '\n'.join(f'{name}={value}' for name, value in values.items())
+        return lambda argv, **_: subprocess.CompletedProcess(argv, 0, output, '')
 
     def test_service_environment_and_paths_are_discovered(self):
-        runtime = netbox_runtime(self.cfg, runner=self._runner(self._unit()))
-        self.assertEqual(runtime.username, 'netbox')
-        self.assertEqual(runtime.python, self.bin / 'python')
+        runtime = netbox_runtime(self.cfg, runner=self._runner())
+        self.assertEqual((runtime.uid, runtime.gid), (123, 124))
+        self.assertEqual(runtime.python, self.python)
         self.assertEqual(runtime.working_directory, self.cwd)
-        self.assertEqual(runtime.environment['NETBOX_DB_PASSWORD'], 'inline')
-        self.assertEqual(runtime.environment['ENV_SETTING'], 'two words')
+        self.assertEqual(runtime.environment, {'NETBOX_DB_PASSWORD': 'configured'})
 
-    def test_environment_file_from_resolved_unit_and_drop_in_overrides_inline(self):
-        envfile = self.root / 'my-netbox.env'
-        envfile.write_text(
-            '# test\nNETBOX_DB_PASSWORD="file password"\nNETBOX_CONFIGURATION=custom.settings\n'
-        )
-        unit = self._unit(
-            EnvironmentFiles=f'{envfile} (ignore_errors=no)',
-            UnsetEnvironment='ENV_SETTING',
-        )
-        runtime = netbox_runtime(self.cfg, runner=self._runner(unit))
-        self.assertEqual(runtime.environment['NETBOX_DB_PASSWORD'], 'file password')
-        self.assertEqual(runtime.environment['NETBOX_CONFIGURATION'], 'custom.settings')
-        self.assertNotIn('ENV_SETTING', runtime.environment)
-
-    def test_multiple_files_and_optional_missing_file(self):
-        first = self.root / 'first.env'
-        second = self.root / 'second.env'
-        first.write_text('ONE=one\nKEY=old\n')
-        second.write_text('KEY=new\n')
-        settings = {
-            'EnvironmentFiles': (f'{first} (ignore_errors=no) '
-                                 f'{self.root / "missing.env"} (ignore_errors=yes) '
-                                 f'{second} (ignore_errors=no)'),
-        }
-        self.assertEqual(_stopped_service_environment(settings), {'ONE': 'one', 'KEY': 'new'})
-
-    def test_environment_file_preserves_plain_space_and_literal_dollar(self):
-        config = self.root / 'secrets.env'
-        config.write_text(
-            'NETBOX_DB_PASSWORD=two words $NOT_EXPANDED\n'
-            'NETBOX_TOKEN="quoted value with spaces"\n'
-        )
-        variables = _read_environment_file(config)
-        self.assertEqual(variables['NETBOX_DB_PASSWORD'], 'two words $NOT_EXPANDED')
-        self.assertEqual(variables['NETBOX_TOKEN'], 'quoted value with spaces')
-
-    def test_running_service_environment_is_preferred(self):
-        unit = self._unit(MainPID='4321', Environment='NETBOX_DB_PASSWORD=stale')
+    def test_running_service_environment_mismatch_is_refused(self):
+        runner = self._runner(MainPID='4321', ControlGroup='/system.slice/custom-netbox.service')
         with patch('netbox_ops.restore_environment._running_service_environment',
-                   return_value={'NETBOX_DB_PASSWORD': 'active process'}) as get_env:
-            runtime = netbox_runtime(self.cfg, runner=self._runner(unit))
-        get_env.assert_called_once_with('4321')
-        self.assertEqual(runtime.environment['NETBOX_DB_PASSWORD'], 'active process')
+                   return_value={'NETBOX_DB_PASSWORD': 'outdated'}) as get_env:
+            with self.assertRaisesRegex(RuntimeErrorSafe, 'credentials changed') as error:
+                netbox_runtime(self.cfg, runner=runner)
+            self.assertNotIn('outdated', str(error.exception))
+            self.assertEqual(get_env.call_args.args[:4], ('4321', 123, 124, '/system.slice/custom-netbox.service'))
+            self.assertEqual(netbox_runtime(self.cfg, runner=runner, configured_only=True).environment,
+                             {'NETBOX_DB_PASSWORD': 'configured'})
 
-    def test_live_proc_environment_is_binary_null_separated(self):
-        with patch('pathlib.Path.read_bytes',
-                   return_value=b'NETBOX_DB_PASSWORD=secret\x00NETBOX_CONFIGURATION=plugins\x00'):
-            values = _running_service_environment('1234')
-        self.assertEqual(values['NETBOX_DB_PASSWORD'], 'secret')
-        self.assertEqual(values['NETBOX_CONFIGURATION'], 'plugins')
-
-    def test_invalid_or_unsupported_environment_fails_closed(self):
-        for properties in (
-            {'PassEnvironment': 'NETBOX_DB_PASSWORD'},
-            {'PAMName': 'login'},
-            {'EnvironmentFiles': '/not/real (ignore_errors=no)'},
-            {'Environment': 'INVALID'},
-        ):
-            with self.subTest(properties=properties):
-                with self.assertRaises(RuntimeErrorSafe):
-                    _stopped_service_environment(properties)
-        with self.assertRaises(RuntimeErrorSafe):
-            _environment_files('unexpected-format')
-        with self.assertRaises(RuntimeErrorSafe):
-            _assignments('PASSWORD="unterminated')
-
-    def test_service_user_and_runtime_must_be_valid(self):
+    def test_root_service_and_unsupported_pam_are_refused(self):
+        self.account.return_value.pw_uid = 0
         with self.assertRaisesRegex(RuntimeErrorSafe, 'non-root'):
-            netbox_runtime(self.cfg, runner=self._runner(self._unit(User='root')))
-        with self.assertRaisesRegex(RuntimeErrorSafe, 'locate'):
-            netbox_runtime(
-                self.cfg, runner=self._runner(self._unit(WorkingDirectory=str(self.root / 'absent')))
-            )
+            netbox_runtime(self.cfg, runner=self._runner(User='root'))
+        with self.assertRaisesRegex(RuntimeErrorSafe, 'execution context'):
+            netbox_runtime(self.cfg, runner=self._runner(PAMName='login'))
 
     def test_service_errors_never_reveal_credentials(self):
         def runner(argv, **kwargs):
@@ -148,7 +77,7 @@ class StagedMigrationTests(unittest.TestCase):
         self.stage = 'nbo_stage_0123456789abcdef'
         self.runtime = NetBoxRuntime(
             'netbox', Path('/custom/venv/bin/python'), Path('/custom/netbox'),
-            {'NETBOX_DB_PASSWORD': 'SECRET_NEVER_LOG', 'NETBOX_CONFIGURATION': 'my-config'},
+            {'NETBOX_DB_PASSWORD': 'SECRET_NEVER_LOG'}, uid=123, gid=124, groups=(124,),
         )
 
     def test_runs_as_service_user_and_overrides_only_database_in_child(self):
@@ -156,16 +85,17 @@ class StagedMigrationTests(unittest.TestCase):
 
         def runner(argv, **kwargs):
             calls.append((argv, kwargs))
-            return subprocess.CompletedProcess(argv, 0, b'', b'')
+            return subprocess.CompletedProcess(argv, 0, 'a' * 64, '')
         with patch('netbox_ops.restore_environment.netbox_runtime', return_value=self.runtime):
             check_staged_migrations(self.cfg, self.stage, runner=runner)
         argv, options = calls[0]
-        self.assertEqual(argv[:4], ['runuser', '-u', 'netbox', '--'])
-        self.assertEqual(argv[4], '/custom/venv/bin/python')
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(argv[0], '/custom/venv/bin/python')
+        self.assertEqual((options['user'], options['group']), (123, 124))
         self.assertEqual(options['cwd'], Path('/custom/netbox'))
         self.assertEqual(options['env']['NBO_STAGE_DATABASE'], self.stage)
         self.assertEqual(options['env']['NBO_ACTIVE_DATABASE'], 'netbox')
-        self.assertEqual(options['env']['NETBOX_CONFIGURATION'], 'my-config')
+        self.assertEqual(options['env']['NETBOX_DB_PASSWORD'], 'SECRET_NEVER_LOG')
         self.assertNotIn('SECRET_NEVER_LOG', ' '.join(argv))
 
     def test_plugin_migrations_fail_without_disclosing_child_output(self):
@@ -180,7 +110,7 @@ class StagedMigrationTests(unittest.TestCase):
         def runner(argv, **kwargs):
             return subprocess.CompletedProcess(argv, 11, b'', b'password=SECRET_NEVER_LOG')
         with patch('netbox_ops.restore_environment.netbox_runtime', return_value=self.runtime):
-            with self.assertRaises(RuntimeErrorSafe) as failure:
+            with self.assertRaisesRegex(RuntimeErrorSafe, 'settings loading') as failure:
                 check_staged_migrations(self.cfg, self.stage, runner=runner)
         self.assertNotIn('SECRET_NEVER_LOG', str(failure.exception))
 
@@ -206,9 +136,9 @@ class StagedMigrationTests(unittest.TestCase):
                     '        return self\n'
                     '    def __exit__(self, *args): pass\n'
                     '    def execute(self, sql):\n'
-                    '        assert sql == "SELECT current_database()"\n'
+                    '        assert sql.startswith("SELECT current_database()")\n'
                     '    def fetchone(self):\n'
-                    '        return (settings.DATABASES["default"]["NAME"],)\n'
+                    '        return (settings.DATABASES["default"]["NAME"] + "|5432|1234",)\n'
                     'class Connection(BaseDatabaseWrapper):\n'
                     '    def __init__(self):\n'
                     '        self.settings_dict = settings.DATABASES["default"]\n'
@@ -268,6 +198,13 @@ class StagedMigrationTests(unittest.TestCase):
                 capture_output=True, check=False,
             )
             self.assertEqual(pending.returncode, 10, pending.stderr)
+            mismatched = subprocess.run(
+                [sys.executable, '-c', DJANGO_STAGE_CHECK],
+                env={**environment, 'NBO_EXPECTED_IDENTITY': self.stage + '|9999|5678'},
+                capture_output=True, check=False,
+            )
+            self.assertEqual(mismatched.returncode, 13)
+            self.assertEqual((mismatched.stdout, mismatched.stderr), (b'', b''))
 
 
 if __name__ == '__main__':

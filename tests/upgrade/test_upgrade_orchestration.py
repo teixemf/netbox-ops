@@ -26,7 +26,7 @@ class OrchestrationTests(unittest.TestCase):
             'require_quiesced_writers', 'start_upgrade_writers',
             'resolve_base_python', 'read_netbox_health', 'wait_for_netbox_health',
             'inventory_plugins', 'validate_netbox_only_pins',
-            'validate_upgrade_runtime', '_private_directory', 'preflight_plugin_upgrade', 'run_plugin_stage',
+            'validate_upgrade_runtime', 'verify_service_credentials', '_private_directory', 'preflight_plugin_upgrade', 'run_plugin_stage',
         )
         for name in names:
             self.enterContext(patch.object(orchestration, name, getattr(self.calls, name)))
@@ -281,7 +281,7 @@ class PluginOrchestrationTests(unittest.TestCase):
             '_capture_quiesced_recovery', 'require_quiesced_writers',
             'start_upgrade_writers', 'resolve_base_python', 'read_netbox_health',
             'wait_for_netbox_health', 'inventory_plugins',
-            'validate_netbox_only_pins', 'validate_upgrade_runtime', '_private_directory',
+            'validate_netbox_only_pins', 'validate_upgrade_runtime', 'verify_service_credentials', '_private_directory',
             'preflight_plugin_upgrade', 'run_plugin_stage',
         )
         for name in names:

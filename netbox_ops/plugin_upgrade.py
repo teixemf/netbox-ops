@@ -16,6 +16,7 @@ from .migration_environment import ServiceCredentials
 from .upgrade_messages import UpgradeMessage, join_diagnostics
 from .plugin_compatibility import PYPI_INDEX, isolated_dependency_preflight
 from .plugin_inventory import configured_plugin_packages, inventory_plugins, normalize_name, resolve_plugin_package
+from .upgrade_application import application_probe, management_command
 from .upgrade_discovery import GitNetBoxInstallation, inspect_git_installation
 from .upgrade_execution import ExecutionApproval, UpgradeExecutionError
 from .upgrade_diagnostics import run_checked
@@ -381,7 +382,8 @@ def preflight_plugin_upgrade(plan: UpgradePlan, approval: ExecutionApproval,
         raise UpgradeExecutionError('NetBox core requirements are missing')
     prepared = prepare_plugin_upgrade(plan, _read_config(root, 'local_requirements.txt'), core)
     prepared = bind_reviewed_dependencies(plan, 0, installation.commit, core, prepared)
-    isolation = {'isolated': True} if plan.migration_environment_binding is not None else {}
+    isolation = {'isolated': True} if (plan.migration_environment_binding is not None
+                                      or plan.service_credential_binding is not None) else {}
     if wheelhouse is not None:
         if download is None:
             raise UpgradeExecutionError('Plugin wheel preparation is unavailable')
@@ -448,6 +450,7 @@ def run_plugin_stage(
     inspector: Callable = inspect_git_installation, inventory_reader: Callable = inventory_plugins,
     migration: MigrationExecutionContext | None = None,
     services: ServiceCredentials | None = None,
+    revalidate_runtime: Callable | None = None,
 ) -> tuple[tuple[str, str | None], ...]:
     """Install exact pins in the existing venv, then migrate and collect static files.
 
@@ -463,11 +466,17 @@ def run_plugin_stage(
     def revalidate():
         if migration is not None:
             migration.revalidate()
+        elif revalidate_runtime is not None:
+            revalidate_runtime()
 
     def application_env():
         if migration is not None:
             return migration.application_environment()
-        return env if services is None else env | services.selected()
+        return services.selected() if services is not None else {}
+
+    runtime = migration.service_runtime() if migration is not None else services.runtime() if services else None
+    if runtime is None:
+        raise UpgradeExecutionError('Cannot run plugin migrations without a verified NetBox service account')
 
     options = {'isolated': True} if migration is not None else {}
     require_quiesced_writers(systemd)
@@ -504,7 +513,6 @@ def run_plugin_stage(
             or inventory.requirements_hash != hashlib.sha256(prepared.requirements).hexdigest()
             or any(actual.get(name) != version for name, version in prepared.expected)):
         raise UpgradeExecutionError('Installed plugin or core versions differ from approved pins')
-    manage = [python, str(root / 'netbox/manage.py')]
     for label, args in (
         ('Django system check', ['check']),
         ('migration', ['migrate', '--no-input']),
@@ -512,17 +520,17 @@ def run_plugin_stage(
         ('migration check', ['migrate', '--check']),
     ):
         require_quiesced_writers(systemd)
-        _command([*manage, *args], root, application_env(), label, runner, 1800)
-    return read_plugin_registry(final, application_env(), systemd=systemd, runner=runner)
+        revalidate()
+        management_command(runtime, root, args, application_env(), operation='plugin', label=label, runner=runner)
+    revalidate()
+    return read_plugin_registry(final, application_env(), systemd=systemd, runner=runner, runtime=runtime)
 
 
 def read_plugin_registry(
     installation: GitNetBoxInstallation, env: dict[str, str], *,
-    systemd: SystemdServices, runner: Callable = run_managed,
+    systemd: SystemdServices, runner: Callable = run_managed, runtime=None,
 ) -> tuple[tuple[str, str | None], ...]:
     """Read the local Django registry without restarting the writers."""
-    root = installation.root
-    python = str(installation.python)
     # The local Django registry provides app labels and runtime versions, which
     # are not necessarily identical to distribution names and versions.
     probe = (
@@ -532,9 +540,10 @@ def read_plugin_registry(
         "print(json.dumps(get_installed_plugins()))"
     )
     require_quiesced_writers(systemd)
+    if runtime is None or runtime.python != installation.python:
+        raise UpgradeExecutionError('Cannot verify the configured plugin registry service account')
     try:
-        data = json.loads(_command([python, '-c', probe], root / 'netbox', env,
-                                   'loading check', runner, output=True))
+        data = json.loads(application_probe(runtime, probe, env, label='loading check', runner=runner))
         if (not isinstance(data, dict)
                 or any(not isinstance(k, str) or (v is not None and not isinstance(v, str))
                        for k, v in data.items())):

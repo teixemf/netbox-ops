@@ -7,14 +7,17 @@ from pathlib import Path
 from dataclasses import replace
 from typing import Callable
 
-from .config import Configuration
-from .migration_environment import MigrationEnvironmentBinding, ServiceCredentials
+from .config import Configuration, migration_configuration_identity
+from .migration_environment import (
+    MigrationEnvironmentBinding, MigrationEnvironmentError, ServiceCredentials, automatic_binding_key,
+)
 from .services import ExclusiveLock, SystemdServices, write_audit
 from .upgrade_execution import (
     ExecutionApproval, UpgradeExecutionError, validate_execution_approval,
     validate_netbox_only_pins,
 )
 from .upgrade_combined import download_stage_wheels, prepare_combined_stages, recheck_combined_stage, run_combined_stage
+from .upgrade_combined import verify_combined_credential_preview
 from .upgrade_discovery import UpgradeDiscoveryError
 from .upgrade_git import PinnedStage, pin_release_stages
 from .upgrade_health import read_netbox_health, wait_for_netbox_health
@@ -125,6 +128,7 @@ def _execute_upgrade(
 
     configured = isinstance(cfg, Configuration) and cfg.migration_environment is not None
     binding = getattr(plan, 'migration_environment_binding', None)
+    automatic = getattr(plan, 'service_credential_binding', None)
     if configured or binding is not None:
         # Even after Phase A validation, core/combined opt-in must remain
         # independently blocked until the upstream script boundary is reviewed.
@@ -132,6 +136,8 @@ def _execute_upgrade(
             raise UpgradeExecutionError('Migration environment execution is not yet enabled')
         if not configured or not isinstance(binding, MigrationEnvironmentBinding):
             raise UpgradeExecutionError('Migration environment changed after approval')
+    elif isinstance(plan, UpgradePlan) and not isinstance(automatic, MigrationEnvironmentBinding):
+        raise UpgradeExecutionError('NetBox credential compatibility must be verified before approval')
     check_cancelled()
     report('preflight')
     if os.geteuid() != 0:
@@ -156,24 +162,40 @@ def _execute_upgrade(
             # Construct exactly one approved snapshot under the same lock as
             # plan revalidation, before preparing wheels or entering maintenance.
             base_python = resolve_base_python(live, isolated=True)
+            service_options = {'service_binding': automatic} if automatic is not None else {}
             migration = MigrationExecutionContext(
-                cfg, live, base_python, plan.source.inventory.enabled, binding,
+                cfg, live, base_python, plan.source.inventory.enabled, binding, **service_options,
             )
         if operation == 'plugins':
             prepared = preflight_plugin_upgrade(
                 plan, approval, wheelhouse=Path(wheel_root) / 'plugins', download=download_stage_wheels,
             )
-        services = ServiceCredentials()
+        services = ServiceCredentials(cfg.application_environment_allow if isinstance(cfg, Configuration) else ())
+        credential_key = None
         if migration is None:
-            base_python = resolve_base_python(live)
-            validate_upgrade_runtime(cfg, live, base_python, plan.source.inventory.enabled, services=services)
+            base_python = resolve_base_python(live, **({'isolated': True} if automatic else {}))
+            if automatic is not None:
+                try:
+                    credential_key = automatic_binding_key()
+                except MigrationEnvironmentError:
+                    raise UpgradeExecutionError('NetBox credential approval key is unavailable') from None
+            else:
+                validate_upgrade_runtime(cfg, live, base_python, plan.source.inventory.enabled, services=services)
 
-        def revalidate_migration() -> None:
+        def revalidate_migration(installation=None) -> None:
             if migration is not None:
                 migration.revalidate()
+            elif automatic is not None:
+                identity = validate_upgrade_runtime(cfg, installation or live, base_python,
+                                                    plan.source.inventory.enabled, services=services,
+                                                    credential_key=credential_key)
+                if services.binding(credential_key, identity, migration_configuration_identity(cfg)) != automatic:
+                    raise UpgradeExecutionError('NetBox credential sources changed after approval; rediscover')
             else:
                 verify_service_credentials(cfg, services)
 
+        if automatic is not None:
+            revalidate_migration()
         def verify_ltree(index: int, *, after_migration: bool = False) -> None:
             planned = plan.stages[index]
             if tuple(map(int, planned.netbox_version.split('.')[:2])) < (4, 7):
@@ -197,7 +219,9 @@ def _execute_upgrade(
                   (PinnedStage(live.version, live.commit),))
         combined = (prepare_combined_stages(cfg, plan, approval, stages, wheel_root=Path(wheel_root))
                     if operation != 'plugins' else ())
-        systemd = SystemdServices(cfg, isolated=True) if migration is not None else SystemdServices(cfg)
+        if automatic is not None and combined:
+            verify_combined_credential_preview(cfg, plan, combined, base_python, services, credential_key)
+        systemd = SystemdServices(cfg, isolated=True) if migration is not None or automatic else SystemdServices(cfg)
         recovery = None
         phase = 'stop writers'
         completed = 0
@@ -236,8 +260,9 @@ def _execute_upgrade(
                                               systemd=systemd, migration=migration)
                     revalidate_migration()
                 else:
+                    options = {'revalidate_runtime': revalidate_migration} if automatic is not None else {}
                     loaded = run_plugin_stage(live, plan, prepared, base_python, systemd=systemd,
-                                              services=services)
+                                              services=services, **options)
                 verify_ltree(0, after_migration=True)
                 if {name for name, _ in loaded} != {name for name, _ in baseline.plugins}:
                     raise UpgradeExecutionError('Configured plugin registry changed during installation')
@@ -264,6 +289,7 @@ def _execute_upgrade(
                 # Git objects and the offline wheelhouse are already prepared.
                 live, loaded = run_combined_stage(
                     live, plan, combined[index - 1], base_python, systemd=systemd, services=services,
+                    **({'revalidate': revalidate_migration} if automatic is not None else {}),
                 )
                 verify_ltree(index - 1, after_migration=True)
                 if {name for name, _ in loaded} != {name for name, _ in baseline.plugins}:

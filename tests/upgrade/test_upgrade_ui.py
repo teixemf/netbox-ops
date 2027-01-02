@@ -479,7 +479,7 @@ class UpgradeCliTests(InterfaceFixture):
             return review_plan_dependencies(
                 plan, self.cfg, pin=Mock(return_value=(pinned,)),
                 core_reader=Mock(return_value=requirements), resolver=Mock(return_value=resolved),
-                ltree_probe=Mock(return_value=LtreeEvidence(status)))
+                ltree_probe=Mock(return_value=LtreeEvidence(status)), credential_review=lambda plan, *_: plan)
 
         inventory = replace(self.inventory, requirements_hash=hashlib.sha256(local).hexdigest(),
                             requirements=(DeclaredRequirement(1, 'example-plugin', 'pinned', '1.0.0'),))
@@ -688,6 +688,7 @@ class UpgradeTuiTests(InterfaceFixture):
         probe = Mock(return_value=evidence)
         reviewed = review_plan_dependencies(
             plan, self.cfg, pin=Mock(return_value=(PinnedStage('4.7.3', 'a' * 40),)), ltree_probe=probe,
+            credential_review=lambda plan, *_: plan,
         )
         probe.assert_called_once_with(self.cfg, installed)
         return reviewed

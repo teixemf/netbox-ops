@@ -1,12 +1,17 @@
 """Exercise stage execution without running NetBox or systemd."""
+import hashlib
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from netbox_ops.migration_environment import ServiceCredentials
+from netbox_ops.restore_environment import NetBoxRuntime
 from netbox_ops.upgrade_execution import UpgradeExecutionError
 from netbox_ops.upgrade_git import PinnedStage
 from netbox_ops.upgrade_stage import run_stage
@@ -17,7 +22,7 @@ class StageTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
-        (root / 'upgrade.sh').touch()
+        (root / 'upgrade.sh').write_text('# test fixture\n')
         self.old = SimpleNamespace(root=root, commit='a' * 40,
                                    python=root / 'venv/bin/python',
                                    python_version='3.12.1', version='4.3.9')
@@ -35,10 +40,23 @@ class StageTests(unittest.TestCase):
             for name in ('netbox', 'netbox-rq')
         ]
 
+        self.runtime = NetBoxRuntime('netbox', self.old.python, root / 'netbox', {},
+                                     uid=1001, gid=1001, groups=(1001,))
+        self.services = ServiceCredentials()
+        self.services.observe_runtime('netbox', self.runtime)
+
+    def script_blob(self):
+        raw = (self.old.root / 'upgrade.sh').read_bytes()
+        return hashlib.sha1(f'blob {len(raw)}\0'.encode() + raw, usedforsecurity=False).hexdigest()
+
     def run_upgrade(self):
-        return run_stage(self.old, self.stage, systemd=self.systemd,
-                         runner=self.runner, inspector=self.inspector,
-                         checkout=self.checkout, base_python=self.base_python)
+        with (patch('netbox_ops.upgrade_stage._management_socket', return_value=nullcontext('/run/test')),
+             patch('netbox_ops.upgrade_stage.trusted_discovery_executable', return_value=sys.executable),
+             patch('netbox_ops.upgrade_stage.reviewed_upgrade_commands', return_value=()),
+              patch('netbox_ops.upgrade_stage._verified_script_bytes', side_effect=Path.read_bytes)):
+            return run_stage(self.old, self.stage, systemd=self.systemd, script_blob=self.script_blob(),
+                             services=self.services, runner=self.runner, inspector=self.inspector,
+                             checkout=self.checkout, base_python=self.base_python)
 
     def test_success_uses_selected_python_and_checks_migrations(self):
         self.assertIs(self.run_upgrade(), self.live)
@@ -49,11 +67,13 @@ class StageTests(unittest.TestCase):
         self.assertEqual(calls[2].args[0][-2:], ['migrate', '--check'])
         self.systemd.start.assert_not_called()
 
+    @unittest.skipUnless(os.geteuid() == 0, 'real upstream launcher requires a root-owned control socket')
     def test_real_bash_scopes_literal_credentials_to_manage_commands(self):
+        from dataclasses import replace
         root = self.old.root
         services = ServiceCredentials()
         secret = 'a b=$(touch unintended) "$HOME" ; *'
-        services.observe({'NETBOX_DB_PASSWORD': secret, 'PYTHONPATH': 'unsafe'})
+        services.observe_runtime('netbox', replace(self.runtime, environment={'NETBOX_DB_PASSWORD': secret}))
         (root / 'upgrade.sh').write_text("""
 set -eu
 cd "$(dirname "$0")"
@@ -63,25 +83,27 @@ python3 netbox/manage.py migrate
 python3 netbox/manage.py collectstatic
 test -z "${NETBOX_DB_PASSWORD-}"
 """)
-        (root / 'netbox').mkdir()
-        (root / 'netbox/manage.py').write_text(
-            'import os,sys,pathlib\n'
-            'assert "PYTHONPATH" not in os.environ\n'
-            'pathlib.Path(sys.argv[1]).write_text(os.environ["NETBOX_DB_PASSWORD"])\n')
+        observed = []
 
         def runner(command, **kwargs):
             self.assertNotIn(secret, repr(command))
-            if command[0] == '/bin/bash':
-                self.assertNotIn('NETBOX_DB_PASSWORD', kwargs['env'])
-                return subprocess.run(command, **kwargs)
-            self.assertEqual(kwargs['env']['NETBOX_DB_PASSWORD'], secret)
-            return SimpleNamespace(returncode=0)
+            self.assertNotIn('NETBOX_DB_PASSWORD', kwargs['env'])
+            return subprocess.run(command, **kwargs)
 
-        run_stage(self.old, self.stage, systemd=self.systemd, services=services, runner=runner,
-                  inspector=self.inspector, checkout=self.checkout, base_python=self.base_python)
+        def manage(runtime, app_root, args, environment, **kwargs):
+            self.assertEqual(runtime.uid, 1001)
+            self.assertEqual(environment, {'NETBOX_DB_PASSWORD': secret})
+            observed.append(args)
+
+        with (patch('netbox_ops.upgrade_stage.management_command', side_effect=manage),
+              patch('netbox_ops.upgrade_stage.trusted_discovery_executable', return_value=sys.executable),
+              patch('netbox_ops.upgrade_stage.reviewed_upgrade_commands',
+                    return_value=(('migrate',), ('collectstatic',)))):
+            run_stage(self.old, self.stage, systemd=self.systemd, services=services, runner=runner,
+                      inspector=self.inspector, checkout=self.checkout, base_python=self.base_python,
+                      script_blob=self.script_blob())
         self.assertFalse((root / 'unintended').exists())
-        for name in ('migrate', 'collectstatic'):
-            self.assertEqual((root / name).read_text(), secret)
+        self.assertEqual(observed, [['migrate'], ['collectstatic'], ['check'], ['migrate', '--check']])
 
     def test_missing_base_python_blocks_checkout(self):
         self.base_python.side_effect = UpgradeExecutionError('base Python unavailable')

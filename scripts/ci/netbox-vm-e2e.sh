@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run service and database backup smoke tests inside a disposable NetBox CI VM.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "::error::NetBox VM smoke fixture failed at line $LINENO"' ERR
 
 fail() {
   echo "FAIL: $*" >&2
@@ -124,7 +125,17 @@ echo 'PASS: real NetBox database backup, verification and contents'
 
 echo 'Modifying the NetBox tag, then restoring the real database backup'
 netbox_tag mutate
-"${cli[@]}" restore db --file "$backup_file" --yes --acknowledge-data-loss
+if restore_result=$("${cli[@]}" restore db --file "$backup_file" --yes --acknowledge-data-loss 2>&1); then
+  printf '%s\n' "$restore_result"
+else
+  # Report only fixed restore diagnostics. Other command output can contain
+  # deployment details and belongs in the job log, not in an annotation.
+  printf '%s\n' "$restore_result" | grep -oE \
+    'Cannot (verify (NetBox service credentials and account|NetBox Python and manage.py from its service|effective systemd credential properties|the staged PostgreSQL database identity|the running NetBox service environment)|discover the NetBox runtime from its service|validate NetBox and plugin migrations on staged database|revalidate NetBox application credentials during restore)|NetBox (web and RQ credential sources differ|credential sources changed during restore|service credentials changed)|Required NetBox credential source is unavailable|Unsafe NetBox credential source|Restored database has unapplied NetBox or plugin migrations' | \
+    awk '!seen[$0]++ { print "::error::" $0 }' || true
+  printf '%s\n' "$restore_result"
+  fail 'NetBox database restore failed'
+fi
 netbox_tag verify
 
 systemctl is-active --quiet netbox.service netbox-rq.service nginx.service \

@@ -28,7 +28,8 @@ case "$mode" in
       curl -fLsS --retry 3 \
         -o /tmp/netbox-source.tar.gz \
         "https://github.com/netbox-community/netbox/archive/refs/tags/v$netbox_version.tar.gz"
-      tar -xzf /tmp/netbox-source.tar.gz -C /opt/netbox --strip-components=1
+      (umask 022; tar --no-same-owner --no-same-permissions \
+        -xzf /tmp/netbox-source.tar.gz -C /opt/netbox --strip-components=1)
       rm -f /tmp/netbox-source.tar.gz
     fi
 
@@ -121,6 +122,12 @@ NGINX
     ;;
 
   provision)
+    # Older immutable archive baselines kept the GitHub tar modes (0775).
+    # Normalize only root-owned source paths in this disposable overlay.
+    if [[ "$netbox_version" == 4.7.3 ]]; then
+      find /opt/netbox/netbox -user root -group root \( -type f -o -type d \) \
+        -perm /022 -exec chmod go-w -- {} +
+    fi
     # Each overlay receives independent credentials and a new NetBox database.
     systemctl start postgresql redis-server nginx
     password=$(openssl rand -hex 24)

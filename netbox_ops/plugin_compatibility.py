@@ -11,7 +11,6 @@ import gzip
 import hashlib
 import io
 import json
-import os
 import re
 import ssl
 import stat
@@ -29,7 +28,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener, urlopen
 
 from .migration_environment import (
-    CREDENTIAL_NAMES, isolated_dependency_environment, trusted_discovery_executable,
+    isolated_dependency_environment, trusted_discovery_executable,
 )
 from .upgrade_messages import UpgradeMessage
 from .plugin_inventory import normalize_name
@@ -700,12 +699,7 @@ def isolated_dependency_preflight(plugin_pins: Sequence[str], core_pins: Sequenc
         except OSError:
             return DependencyPreflight('unknown', UpgradeMessage(
                 'Isolated resolver unavailable or timed out', 'resolver_unavailable'))
-        env = isolated_dependency_environment()
-    else:
-        env = {name: value for name, value in os.environ.items()
-               if not name.startswith(('PIP_', 'PYTHON'))
-               and name not in CREDENTIAL_NAMES and name != 'VIRTUAL_ENV'}
-        env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_CACHE_DIR='1', PYTHONNOUSERSITE='1')
+    env = isolated_dependency_environment()
     with tempfile.TemporaryDirectory(prefix='netbox-ops-resolver-') as temp:
         report = Path(temp) / 'report.json'
         index = ['--no-index', '--find-links', str(wheelhouse)] if wheelhouse is not None else ['--index-url', PYPI_INDEX]

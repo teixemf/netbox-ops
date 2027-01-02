@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import pwd
 import re
 import stat
 import subprocess
@@ -15,10 +14,10 @@ from functools import partial
 from urllib.parse import urlsplit
 
 from .config import Configuration
-from .migration_environment import isolated_dependency_environment, run_isolated_discovery
+from .migration_environment import ServiceCredentials, isolated_dependency_environment, run_isolated_discovery
 from .plugin_inventory import normalize_name, _read_regular, _installed_packages
 from .plugin_upgrade import _parse
-from .restore_environment import netbox_runtime
+from .restore_environment import netbox_runtime, run_application
 from .services import ExclusiveLock, SystemdServices, order_services, upgrade_recovery_pending, write_audit
 from .upgrade_discovery import GitNetBoxInstallation, inspect_git_installation
 from .upgrade_maintenance import begin_maintenance, finish_maintenance
@@ -213,17 +212,11 @@ def _runtimes(cfg: Configuration, installation):
 
 def _verify_no_sources(cfg: Configuration, installation):
     try:
-        for runtime in _runtimes(cfg, installation):
-            account = (pwd.getpwuid(int(runtime.username)) if runtime.username.isdigit()
-                       else pwd.getpwnam(runtime.username))
-            if account.pw_uid == 0:
-                raise ValueError
-            result = run_managed(
-                [str(runtime.python), '-c', _SOURCE_PROBE], cwd=runtime.working_directory,
-                env={**runtime.environment, 'NBO_OPTIONAL_DB': cfg.database},
-                user=account.pw_uid, group=account.pw_gid,
-                extra_groups=os.getgrouplist(account.pw_name, account.pw_gid),
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        services = ServiceCredentials(cfg.application_environment_allow)
+        for name, runtime in zip(('netbox', 'netbox-rq'), _runtimes(cfg, installation), strict=True):
+            services.observe_runtime(name, runtime)
+            result = run_application(runtime, ['-c', _SOURCE_PROBE],
+                                     environment={**runtime.environment, 'NBO_OPTIONAL_DB': cfg.database})
             if result.returncode or result.stdout.strip() not in ('git-present', 'git-absent'):
                 raise ValueError
             if result.stdout.strip() == 'git-present':

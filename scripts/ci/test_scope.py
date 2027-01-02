@@ -17,6 +17,7 @@ VM_WORKFLOWS = {
 }
 VM_FIXTURES = {
     'scripts/ci/cross_minor_metadata.py': 'netbox',
+    'scripts/ci/credential-providers-e2e.py': 'netbox',
     'scripts/ci/migration-environment-e2e.py': 'netbox',
     'scripts/ci/netbox-vm-upgrade-e2e.sh': 'netbox',
     'scripts/ci/rocky_ci_trust.py': 'netbox',
@@ -74,7 +75,7 @@ def file_scope(path: str) -> frozenset[str]:
         return frozenset({'unit', VM_FIXTURES[path]})
     if path in SHARED_VM:
         return VMS | {'unit'}
-    if path == '.github/workflows/tests.yml':
+    if path in {'.github/workflows/tests.yml', 'scripts/ci/annotate-unittest.sh'}:
         return STANDARD
     if path.startswith('tests/integration/'):
         return frozenset({'unit', 'postgres'})

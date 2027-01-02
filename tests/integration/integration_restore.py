@@ -7,6 +7,7 @@ import io
 import os
 import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 from netbox_ops.backups import BackupError, BackupManager, _drop_db, _pg, _sql, _stage_db
 from netbox_ops.config import Configuration, DEFAULT_UNITS
+from netbox_ops.restore_environment import DATABASE_IDENTITY_SQL, NetBoxRuntime
 
 
 @unittest.skipUnless(
@@ -420,6 +422,41 @@ class RealRestoreTests(unittest.TestCase):
                 self.manager.restore('db', source)
         self.assertEqual(len(staged), 1)
         self._assert_failed_restore_unchanged(expected_media)
+
+    def test_external_credential_context_receives_the_real_staged_database_identity(self):
+        source = self.manager.backup('db').path
+        self._change_to_b()
+        credential = 'synthetic-restore-canary'
+        runtime = NetBoxRuntime(
+            'netbox', Path('/opt/netbox/venv/bin/python'), Path('/opt/netbox/netbox'),
+            {'NETBOX_DB_PASSWORD': credential}, uid=123, gid=124,
+        )
+        observed = []
+
+        def verify(run_context, arguments, *, environment, **kwargs):
+            self.assertIs(run_context, runtime)
+            self.assertNotIn(credential, repr(arguments))
+            self.assertEqual(environment['NETBOX_DB_PASSWORD'], credential)
+            if 'NBO_STAGE_DATABASE' not in environment:
+                return subprocess.CompletedProcess(arguments, 0, 'a' * 64)
+            staged = environment['NBO_STAGE_DATABASE']
+            observed.append(staged)
+            self.assertEqual(self._marker(staged), 'A')
+            self.assertEqual(self._marker(), 'B')
+            self.assertEqual(environment['NBO_ACTIVE_DATABASE'], self.database)
+            self.assertEqual(environment['NBO_EXPECTED_IDENTITY'],
+                             _sql(DATABASE_IDENTITY_SQL, database=staged, cfg=self.cfg))
+            return subprocess.CompletedProcess(arguments, 0, 'a' * 64)
+
+        # The harness exposes the same disposable cluster on the fixed socket
+        # used by restore validation and its separate fixture socket.
+        with (patch('netbox_ops.restore_environment.netbox_runtime', return_value=runtime),
+              patch('netbox_ops.restore_environment.run_application', side_effect=verify)):
+            self.manager.restore('db', source)
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(len(set(observed)), 1)
+        self.assertEqual(self._marker(), 'A')
+        self.assertNotIn(credential.encode(), Path(str(source) + '.json').read_bytes())
 
     def test_utf8_staging_in_sql_ascii_cluster_real_postgres(self):
         # Regression #24: query the actual cluster settings and stage a real dump.

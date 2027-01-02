@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build a secret-free NetBox VM and check two disposable boots from its QCOW2.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "::error::NetBox VM host failed at line $LINENO"' ERR
 mode=$1
 baseline_version=${NETBOX_VM_BASELINE_VERSION:-4.7.3}
 source_version=${NETBOX_VM_CROSS_MINOR_SOURCE:-4.4.10}
@@ -165,7 +166,7 @@ elif [[ "$mode" == verify ]]; then
   scenario="${NETBOX_VM_UPGRADE_SCENARIO:-}"
   if [[ -n "$scenario" ]]; then
     case "$scenario" in
-      netbox|plugins|combined|cross-minor|failure|migration-internal|migration-external|migration-hybrid|migration-rotate-stop|migration-rotate-backup|migration-pre47-admin) attempts=(1) ;;
+      netbox|plugins|combined|credentials-combined|cross-minor|failure|migration-internal|migration-external|migration-hybrid|migration-rotate-stop|migration-rotate-backup|migration-pre47-admin) attempts=(1) ;;
       *) echo 'Invalid upgrade test scenario' >&2; exit 2 ;;
     esac
   fi

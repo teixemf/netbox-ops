@@ -215,26 +215,22 @@ assume restoring the old requirements is sufficient after database migrations.
 
 ### Automatic service credentials
 
-For NetBox and PostgreSQL on the same host, leave
-`upgrade.migration_environment` absent. NetBox can load its credentials
-internally or receive them from systemd. The default works for NetBox,
-plugin-only and combined upgrades. No binding key or second password file
-is required.
+Leave `upgrade.migration_environment` absent for automatic compatibility with
+the installed web and RQ services. NetBox Ops checks application-managed
+configuration, effective systemd environment files and native systemd
+credential delivery, including hybrid installations. Plan diagnostics report
+the verified maintenance context and PostgreSQL identity. Credential changes
+after approval require a new review.
 
-The read-only probes use the effective environments of `netbox` and
-`netbox-rq`. Only nonempty `NETBOX_DB_PASSWORD`, `NETBOX_SECRET_KEY` and
-`NETBOX_REDIS_PASSWORD` are selected for migration commands. Both services
-must agree. Before maintenance, netbox-ops verifies that the resolved
-systemd settings (including EnvironmentFile and drop-ins) supply those
-same values with the services stopped. If they differ, reconcile the units
-and their running environments, then rediscover. Exporting a password in
-the operator's shell does not supply it to migrations.
+The pinned upstream script retains its normal dependency and Django
+sequence. NetBox Ops dispatches its Django commands as the NetBox service
+account and keeps Git, pip and builds in the clean administrative context.
+A read-only rehearsal validates the target runtime, including dependencies
+needed when the virtualenv is rebuilt. Static files are collected as the
+service user and published to the verified installation directory.
 
-Values stay in memory for the operation. The pinned upstream script reads
-them through anonymous input and exports them only for its
-`python3 netbox/manage.py` calls. Dependency tools and the documentation
-builder run without them. Keep NetBox and plugin code trusted. Database
-identity, ltree, backup and approval checks still apply.
+See the [credential compatibility guide](NETBOX_CREDENTIALS.md) for per-operation
+requirements, systemd capabilities, additional variables and recovery.
 
 ### Optional migration credentials
 

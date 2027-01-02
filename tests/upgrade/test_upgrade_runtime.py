@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from netbox_ops.backups import BackupError, observe_backup_postgres_version
+from netbox_ops.restore_environment import NetBoxRuntime
 from netbox_ops.config import Configuration, migration_configuration_identity
 from netbox_ops.upgrade_execution import UpgradeExecutionError, validate_netbox_only_pins
 from netbox_ops.migration_environment import (
@@ -41,18 +42,13 @@ class RuntimeTests(unittest.TestCase):
         )
         root = Path('/opt/netbox')
         self.installation = SimpleNamespace(root=root, python=root / 'venv/bin/python')
-        self.runtime = SimpleNamespace(
-            python=self.installation.python, working_directory=root / 'netbox',
-            username='netbox', environment={'SECRET': 'never log this'},
-        )
+        self.runtime = NetBoxRuntime('netbox', self.installation.python, root / 'netbox',
+                                     {}, uid=1001, gid=1001, groups=(1001,))
         self.discover = Mock(return_value=self.runtime)
         self.sql = Mock(return_value='netbox|5432|1234.5')
         self.runner = Mock(return_value=SimpleNamespace(
             returncode=0, stdout='netbox|5432|1234.5',
         ))
-        self.enterContext(patch('netbox_ops.upgrade_runtime.pwd.getpwnam', return_value=
-                                SimpleNamespace(pw_uid=1001, pw_gid=1001, pw_name='netbox')))
-        self.enterContext(patch('netbox_ops.upgrade_runtime.os.getgrouplist', return_value=[1001]))
 
     def test_local_backup_observations_only_use_fixed_read_only_catalogue_queries(self):
         cfg = replace(self.cfg, database='backup_target', postgres_port=55432)
@@ -191,10 +187,9 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(call.kwargs['env']['NBO_EXPECTED_DB'], 'netbox')
             self.assertEqual(call.kwargs['env']['NBO_EXPECTED_MEDIA'], str(self.cfg.media_directory))
             self.assertEqual(call.kwargs['env']['NBO_EXPECTED_PLUGINS'], '["example_plugin"]')
-        self.assertIn('SECRET', self.runner.call_args_list[0].kwargs['env'])
-        self.assertNotIn('SECRET', self.runner.call_args_list[1].kwargs['env'])
-        self.assertEqual(self.runner.call_args_list[1].kwargs['env']['PYTHON'],
-                         '/usr/bin/python3.12')
+        for call in self.runner.call_args_list:
+            self.assertNotIn('SECRET', call.kwargs['env'])
+            self.assertNotIn('PYTHON', call.kwargs['env'])
 
     def test_mismatched_database_identity_blocks_upgrade(self):
         self.runner.return_value.stdout = 'netbox|5432|different-server'
@@ -203,7 +198,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(self.runner.call_count, 1)
 
     def test_unexpected_service_python_blocks_probe(self):
-        self.runtime.python = Path('/usr/bin/python3')
+        self.discover.return_value = replace(self.runtime, python=Path('/usr/bin/python3'))
         with self.assertRaises(UpgradeExecutionError):
             self.verify()
         self.runner.assert_not_called()
@@ -222,10 +217,9 @@ class RuntimeTests(unittest.TestCase):
         self.sql.assert_not_called()
 
     def test_root_service_user_rejected(self):
-        with patch('netbox_ops.upgrade_runtime.pwd.getpwnam',
-                   return_value=SimpleNamespace(pw_uid=0, pw_gid=0, pw_name='root')):
-            with self.assertRaises(UpgradeExecutionError):
-                self.verify()
+        self.discover.return_value = replace(self.runtime, uid=0)
+        with self.assertRaises(UpgradeExecutionError):
+            self.verify()
         self.runner.assert_not_called()
 
     def test_ltree_missing_uses_agreed_server_version_and_marks_only_observations(self):
@@ -270,7 +264,8 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(env['HOME'], '/')
             self.assertEqual(env['NETBOX_DB_PASSWORD'], 'service-only')
             self.assertEqual(env['NETBOX_SECRET_KEY'], 'synthetic')
-            self.assertFalse({'SECRET', 'PYTHONPATH', 'NETBOX_REDIS_PASSWORD'} & env.keys())
+            self.assertFalse({'SECRET', 'PYTHONPATH'} & env.keys())
+            self.assertEqual(env['NETBOX_REDIS_PASSWORD'], '')
 
     def test_restart_configuration_must_match_before_stopping_writers(self):
         services = ServiceCredentials()
@@ -287,8 +282,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_service_mismatch_or_rotation_blocks_without_exposing_values(self):
         self.runtime.environment['NETBOX_DB_PASSWORD'] = 'service-only'
-        other = SimpleNamespace(**vars(self.runtime))
-        other.environment = {'NETBOX_DB_PASSWORD': 'other-only'}
+        other = replace(self.runtime, environment={'NETBOX_DB_PASSWORD': 'other-only'})
         self.discover.side_effect = [self.runtime, other]
         with self.assertRaisesRegex(UpgradeExecutionError, 'service credentials differ') as caught:
             self.verify()
@@ -315,7 +309,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(call.kwargs['env']['NBO_VERIFY_MIGRATION_ROLE'], str(index % 2))
             self.assertEqual(call.kwargs['user'], 1001)
             self.assertEqual('NETBOX_DB_PASSWORD' in call.kwargs['env'], index % 2 == 1)
-            self.assertEqual('SECRET' in call.kwargs['env'], index % 2 == 0)
+            self.assertNotIn('SECRET', call.kwargs['env'])
         self.runner.reset_mock()
         row = ['netbox|5432|1234.5', '160016', 'role', 'role', 'public',
                'public', 'public', True, True, True, True, True, '127.0.0.1']
@@ -326,7 +320,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(self.runner.call_count, 4)
         for index, call in enumerate(self.runner.call_args_list):
             self.assertEqual('NETBOX_DB_PASSWORD' in call.kwargs['env'], index % 2 == 1)
-            self.assertEqual('SECRET' in call.kwargs['env'], index % 2 == 0)
+            self.assertNotIn('SECRET', call.kwargs['env'])
 
     def test_opt_in_service_discovery_client_isolated_from_application_probes(self):
         snapshot = MigrationEnvironmentSnapshot({'NETBOX_DB_PASSWORD': 'approved-canary'}, bytes(32))
@@ -348,7 +342,7 @@ class RuntimeTests(unittest.TestCase):
             for offset in (0, 3):
                 self.assertEqual(calls[offset].args[0][0], '/usr/bin/systemctl')
                 self.assertEqual(set(calls[offset].kwargs['env']), {'PATH', 'HOME', 'LANG'})
-                self.assertEqual(calls[offset + 1].kwargs['env']['SECRET'], 'never log this')
+                self.assertNotIn('SECRET', calls[offset + 1].kwargs['env'])
                 self.assertEqual(calls[offset + 2].kwargs['env']['NETBOX_DB_PASSWORD'], 'approved-canary')
             self.assertNotIn('caller-canary', repr(calls))
             self.assertEqual(os.environ['NETBOX_DB_PASSWORD'], 'caller-canary')

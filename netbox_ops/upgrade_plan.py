@@ -128,6 +128,7 @@ class StageDependencyReview:
     ltree_details: tuple[str, ...] = ()
     ltree_identity: str = ''
     ltree_admin_port: int | None = None
+    upgrade_script_blob: str | None = None
 
 
 @dataclass(frozen=True)
@@ -150,6 +151,7 @@ class UpgradePlan:
     plugin_paths: tuple[PathAdvisory, ...] = ()
     migration_environment_binding: MigrationEnvironmentBinding | None = field(default=None, repr=False)
     migration_environment_details: tuple[str, ...] = ()
+    service_credential_binding: MigrationEnvironmentBinding | None = field(default=None, repr=False)
 
     @property
     def can_execute(self) -> bool:
@@ -319,6 +321,9 @@ def _fingerprint(plan: UpgradePlan) -> str:
     }
     if plan.migration_environment_binding is not None:
         payload['migration_environment'] = plan.migration_environment_binding.fingerprint_input()
+    if plan.service_credential_binding is not None:
+        payload['service_credentials'] = plan.service_credential_binding.fingerprint_input()
+        payload['upgrade_scripts'] = [review.upgrade_script_blob for review in plan.dependency_reviews]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode('utf-8')).hexdigest()
 
 

@@ -15,6 +15,7 @@ from netbox_ops.plugin_compatibility import (
     DependencyPreflight, PluginCompatibility, PluginReview,
 )
 from netbox_ops.plugin_inventory import InstalledPackage, PluginInventory
+from netbox_ops.restore_environment import NetBoxRuntime, run_application
 from netbox_ops.migration_environment import MigrationEnvironmentBinding, ServiceCredentials
 from netbox_ops.plugin_upgrade import (
     _apply_requirements, preflight_plugin_upgrade, prepare_plugin_upgrade,
@@ -293,11 +294,22 @@ class PluginStageTests(_PluginFixture):
         self.inspector = Mock(return_value=self.installation)
         self.runner = Mock(side_effect=self.respond)
         self.apply = self.enterContext(patch('netbox_ops.plugin_upgrade._apply_requirements'))
+        self.runtime = NetBoxRuntime('netbox', self.installation.python, self.root / 'netbox',
+                                     {}, uid=1001, gid=1001, groups=(1001,))
+        def collect(runtime, root, env, operation, runner):
+            run_application(runtime, [str(root / 'netbox/manage.py'), 'collectstatic', '--no-input'],
+                            environment=env, runner=runner, capture=False)
+        self.enterContext(patch('netbox_ops.upgrade_application._collect_static', side_effect=collect))
 
     def respond(self, command, **kwargs):
         return SimpleNamespace(returncode=0, stdout='{"example_plugin":"1.5.0","other_plugin":"2.0.0"}')
 
     def run_stage(self, **kwargs):
+        if 'migration' not in kwargs:
+            if 'services' not in kwargs:
+                kwargs['services'] = ServiceCredentials()
+            services = kwargs['services']
+            services.observe_runtime('netbox', replace(self.runtime, environment=services.selected()))
         return run_plugin_stage(
             self.installation, self.plan, self.prepared, Path('/usr/bin/python3.12'),
             systemd=self.systemd, runner=self.runner, inspector=self.inspector,
@@ -344,6 +356,7 @@ class PluginStageTests(_PluginFixture):
         self.plan = replace(self.plan, migration_environment_binding=MigrationEnvironmentBinding(bytes(32)))
         migration = Mock()
         migration.matches_plan.return_value = True
+        migration.service_runtime.return_value = self.runtime
         migration.application_environment.return_value = {'NETBOX_DB_PASSWORD': 'synthetic-canary'}
         with patch.dict(os.environ, {'NETBOX_DB_PASSWORD': 'synthetic-parent'}):
             self.run_stage(migration=migration)
@@ -355,13 +368,14 @@ class PluginStageTests(_PluginFixture):
             self.assertEqual(call.kwargs['env']['NETBOX_DB_PASSWORD'], 'synthetic-canary')
         self.assertEqual([item.kwargs for item in self.inspector.call_args_list],
                          [{'isolated': True}] * 2)
-        self.assertEqual(migration.revalidate.call_count, 3)
+        self.assertEqual(migration.revalidate.call_count, 8)
         self.assertEqual(migration.application_environment.call_count, 5)
 
     def test_revalidation_failure_prevents_next_mutation(self):
         self.plan = replace(self.plan, migration_environment_binding=MigrationEnvironmentBinding(bytes(32)))
         migration = Mock()
         migration.matches_plan.return_value = True
+        migration.service_runtime.return_value = self.runtime
         migration.revalidate.side_effect = UpgradeExecutionError('Migration environment changed after approval')
         with self.assertRaisesRegex(UpgradeExecutionError, 'changed after approval'):
             self.run_stage(migration=migration)

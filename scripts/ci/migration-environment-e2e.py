@@ -65,9 +65,9 @@ def require(condition, label):
         raise FixtureFailure(label)
 
 
-def run(*args, **kwargs):
+def run(*args, timeout=60, **kwargs):
     return subprocess.run(
-        args, check=True, capture_output=True, timeout=60,
+        args, check=True, capture_output=True, timeout=timeout,
         env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8'},
         **kwargs).stdout
 
@@ -156,7 +156,8 @@ def configure(mode, *, pre47=False):
         previous = PHASE
         if pre47:
             PHASE = f'pre-4.7 fixture configuration systemctl {action}'
-        run('/usr/bin/systemctl', action, *units)
+        # Allow systemd's standard 90-second stop deadline to elapse.
+        run('/usr/bin/systemctl', action, *units, timeout=120 if action == 'stop' else 60)
         if pre47:
             PHASE = previous
 
@@ -247,20 +248,24 @@ def audit_subprocess(event, arguments):
         COMMAND_VIOLATIONS.append('caller credential inherited')
         raise FixtureFailure('caller credential inherited')
     application = False
+    operation = None
     if isinstance(command, (tuple, list)) and len(command) >= 3:
         if os.fsdecode(command[0]) == str(ROOT / 'venv/bin/python'):
             if os.fsdecode(command[1]) == str(ROOT / 'netbox/manage.py'):
-                application = os.fsdecode(command[2]) in ('check', 'migrate', 'collectstatic', 'shell')
+                operation = os.fsdecode(command[2])
+                application = operation in ('check', 'migrate', 'collectstatic', 'shell')
             elif os.fsdecode(command[1]) == '-c':
                 code = os.fsdecode(command[2])
                 application = any(marker in code for marker in (
-                    '<netbox-ops-probe>', 'get_installed_plugins', 'SHOW server_version'))
+                    '<netbox-ops-probe>', 'get_installed_plugins', 'SHOW server_version',
+                    'settings.STATIC_ROOT', "call_command('collectstatic'"))
+                if "call_command('collectstatic'" in code:
+                    operation = 'collectstatic'
     COMMAND_COUNTS['application' if application else 'auxiliary'] += 1
     if not application and any(value in payload for value in EXTERNAL_CANARIES):
         COMMAND_VIOLATIONS.append('external credential reached auxiliary process')
         raise FixtureFailure('external credential reached auxiliary process')
-    if ROCKY_APPROVED and application and os.fsdecode(command[1]) == str(ROOT / 'netbox/manage.py'):
-        operation = os.fsdecode(command[2])
+    if ROCKY_APPROVED and application and operation is not None:
         if operation in ('check', 'migrate', 'collectstatic'):
             from netbox_ops.migration_environment import CREDENTIAL_NAMES
 
@@ -921,7 +926,7 @@ def main():
         failure = True
         print('FAIL: migration environment subprocess boundary', file=sys.stderr)
     if failure:
-        print(f'FAIL: migration environment {mode} / {PHASE}{outcome}', file=sys.stderr)
+        print(f'::error::Migration environment {mode} failed at {PHASE}{outcome}')
         return 1
     for milestone in MILESTONES:
         print(f'PASS: {mode}: {milestone}')

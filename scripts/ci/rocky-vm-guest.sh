@@ -9,7 +9,7 @@ mode=${1:-}
 input_digest=${2:-}
 fail() {
   local status=${1:-}
-  printf 'FAIL: Rocky guest / %s%s\n' "$stage" "${status:+ status=$status}" >&3
+  printf '::error::Rocky guest failed at %s%s\n' "$stage" "${status:+ (status $status)}" >&3
   exit 1
 }
 exec 3>&1
@@ -224,6 +224,7 @@ POSTGRES
 cat > "$pgdata/pg_hba.conf" <<'HBA'
 local all postgres             peer
 host  netbox netbox 127.0.0.1/32 scram-sha-256
+host  /^nbo_stage_[0-9a-f]{16}$ netbox 127.0.0.1/32 scram-sha-256
 HBA
 restorecon -RF "$pgdata"
 systemctl start postgresql.service
@@ -357,6 +358,10 @@ assert cfg.migration_environment is None
 PY
 
 stage=real-migration-lifecycle
+if [[ "$mode" == external ]]; then
+  timeout --kill-after=10s 600 "$python" -I -B \
+    /opt/netbox-ops/scripts/ci/credential-providers-e2e.py native-only >&3
+fi
 (
   umask 022
   timeout --kill-after=10s 1200 "$python" -I -B \

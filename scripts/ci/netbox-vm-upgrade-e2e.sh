@@ -2,7 +2,7 @@
 # Only the CI host may launch this fixture in a disposable overlay.
 set -Eeuo pipefail
 # Report the failed fixture line without echoing commands or credentials.
-trap 'echo "FAIL: upgrade E2E fixture line $LINENO" >&2' ERR
+trap 'echo "::error::Upgrade E2E fixture failed at line $LINENO"' ERR
 scenario=${1:?Missing scenario}
 source_version=${2:-4.4.10}
 fixture=${3:-fresh}
@@ -21,8 +21,13 @@ esac
 [[ $(cat /run/netbox-ops-ci-e2e) == netbox-ci-e2e ]]
 case "$(systemd-detect-virt --vm)" in qemu|kvm) ;; *) exit 1 ;; esac
 migration_case=''
+credential_case=''
 case "$scenario" in
   netbox|plugins|combined|cross-minor|failure) ;;
+  credentials-combined)
+    credential_case=retain-hybrid
+    scenario=combined
+    ;;
   migration-internal|migration-external|migration-hybrid|migration-rotate-stop|migration-rotate-backup)
     [[ "$fixture" == fresh ]]
     migration_case=${scenario#migration-}
@@ -159,6 +164,10 @@ wait_health() {
   return 1
 }
 wait_health "$old"
+if [[ -n "$credential_case" ]]; then
+  python3 -I -B /opt/netbox-ops/scripts/ci/credential-providers-e2e.py "$credential_case"
+  wait_health "$old"
+fi
 if [[ -n "$migration_case" ]]; then
   # The pinned real source fixture, but a separate disposable overlay
   # and a dedicated test-only in-process executor. Never patch product files.
@@ -269,8 +278,24 @@ PY
   [[ $(runuser -u postgres -- psql -X -At -d netbox -c "SELECT count(*) FROM pg_extension WHERE extname='ltree'") == 0 ]]
   wait_health "$old"
 fi
-(cd "$root/netbox" && runuser -u netbox -- "$root/venv/bin/python" manage.py shell -c \
-  "from extras.models import Tag; Tag.objects.create(name='Upgrade CI',slug='upgrade-ci',color='123456')")
+fixture_manage() {
+  if [[ -z "$credential_case" ]]; then
+    (cd "$root/netbox" && runuser -u netbox -- "$root/venv/bin/python" manage.py "$@")
+  else
+    python3 - "$@" <<'PY'
+import sys
+sys.path.insert(0, '/opt/netbox-ops')
+from netbox_ops.config import load_config
+from netbox_ops.restore_environment import netbox_runtime, run_application
+
+runtime = netbox_runtime(load_config())
+result = run_application(runtime, [str(runtime.working_directory / 'manage.py'), *sys.argv[1:]], capture=False)
+sys.exit(result.returncode)
+PY
+  fi
+}
+fixture_manage shell -c \
+  "from extras.models import Tag; Tag.objects.create(name='Upgrade CI',slug='upgrade-ci',color='123456')"
 media="$root/netbox/media/upgrade-ci.txt"
 printf 'upgrade media fixture\n' > "$media"
 chown netbox:netbox "$media"
@@ -426,6 +451,7 @@ import curses
 import sys
 import subprocess
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -435,6 +461,7 @@ from netbox_ops.i18n import Translator
 from netbox_ops.tui import CursesMenu
 from netbox_ops.upgrade_dashboard import UpgradeDashboard
 from netbox_ops.upgrade_plan import UpgradePlanError
+from netbox_ops.upgrade_ui import execute_plan
 from tests.helpers.fake_screen import FakeScreen
 
 scenario, target, plugin, plugin_target, status_url = sys.argv[1:]
@@ -556,13 +583,31 @@ assert not Path('/var/lib/netbox-ops/upgrade.pending').exists()
 assert not any(cfg.backup_directory.iterdir())
 assert dashboard._enabled('execute')
 # Use the exact reviewed plan, the real confirmation prompts and the actual
-# worker/progress path. Do not patch execute_plan or the backend here.
+# worker/progress path. Record only exception locations if execution fails.
 menu.t = dashboard.t = Translator('en')
 approval = [10, *map(ord, status_url), 10, 10, *map(ord, 'UPGRADE'), 10]
 if plan.requires_strong_confirmation:
     approval.extend([*map(ord, 'UNCERTAIN'), 10])
 screen.keys = iter([*approval, 10])
-assert menu._execute_reviewed_upgrade('Upgrade', cfg, operation, plan)
+def observe_execution(*args, **kwargs):
+    try:
+        return execute_plan(*args, **kwargs)
+    except Exception as exc:
+        error = exc
+        for _ in range(3):
+            if error is None:
+                break
+            entries = traceback.extract_tb(error.__traceback__)
+            location = ' > '.join(f'{Path(frame.filename).name}:{frame.lineno}' for frame in entries)
+            detail = ''
+            if type(error).__module__ == 'netbox_ops.restore_environment' and type(error).__name__ == 'RuntimeErrorSafe':
+                detail = f' {error}'
+            print(f'::error::Upgrade execution failed ({type(error).__name__}, {location}).{detail}')
+            error = error.__cause__ or error.__context__
+        raise
+
+with patch('netbox_ops.upgrade_ui.execute_plan', side_effect=observe_execution):
+    assert menu._execute_reviewed_upgrade('Upgrade', cfg, operation, plan)
 assert any('Upgrade validated.' in text for _, _, text, _ in screen.frames[-1]), screen.frames[-1]
 model.reset()
 assert not dashboard._enabled('execute')
@@ -628,9 +673,9 @@ fi
 [[ $(sha256sum "$root/netbox/netbox/configuration.py" | cut -d' ' -f1) == "$config_sha" ]]
 [[ $(sha256sum "$media" | cut -d' ' -f1) == "$media_sha" ]]
 [[ $(stat -c '%U:%G:%a' "$media") == netbox:netbox:640 ]]
-(cd "$root/netbox" && runuser -u netbox -- "$root/venv/bin/python" manage.py shell -c \
-  "from extras.models import Tag; assert Tag.objects.get(slug='upgrade-ci').name=='Upgrade CI'")
-(cd "$root" && "$root/venv/bin/python" netbox/manage.py migrate --check --noinput)
+fixture_manage shell -c \
+  "from extras.models import Tag; assert Tag.objects.get(slug='upgrade-ci').name=='Upgrade CI'"
+fixture_manage migrate --check --noinput
 if [[ "$scenario" == plugins || "$scenario" == combined ]]; then
   grep -qx "$plugin==$new_plugin" "$root/local_requirements.txt"
   grep -qx 'tomli-w==1.2.0' "$root/local_requirements.txt"
@@ -726,3 +771,6 @@ if [[ "$scenario" == netbox ]]; then
   echo 'PASS: Git dependency persisted through upgrade and was safely removed'
 fi
 echo "PASS: $scenario real upgrade scenario"
+if [[ -n "$credential_case" ]]; then
+  python3 -I -B /opt/netbox-ops/scripts/ci/credential-providers-e2e.py verify-retained
+fi
