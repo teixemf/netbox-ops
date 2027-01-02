@@ -925,7 +925,7 @@ def main():
         failure = True
         print('FAIL: migration environment subprocess boundary', file=sys.stderr)
     if failure:
-        print(f'FAIL: migration environment {mode} / {PHASE}{outcome}', file=sys.stderr)
+        print(f'::error::Migration environment {mode} failed at {PHASE}{outcome}')
         return 1
     for milestone in MILESTONES:
         print(f'PASS: {mode}: {milestone}')

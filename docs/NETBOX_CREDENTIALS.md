@@ -2,6 +2,8 @@
 
 NetBox Ops discovers the effective NetBox web and RQ systemd units. It checks the Python executable, service account, working directory, credential delivery, and PostgreSQL identity before a reviewed operation can use Django. NetBox loads its normal configuration in its own virtualenv. Review the CLI plan or the TUI plan details for verified capabilities and blockers.
 
+Keep the application source, virtualenv executables, and their parent directories root-controlled and free of group or other write permissions. When unpacking the official source archive as root, use a `022` umask with `tar --no-same-owner --no-same-permissions`. Keep the separate media and other service-writable data directories under their normal service ownership.
+
 ## Compatibility
 
 This matrix describes the supported execution paths and their prerequisites. A mechanism listed in a unit is only detected until runtime verification succeeds. PostgreSQL backup and media coverage are independent of application credentials.

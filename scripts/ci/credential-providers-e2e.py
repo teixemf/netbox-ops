@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import traceback
 from pathlib import Path
 
 ROOT = Path('/opt/netbox')
@@ -223,5 +224,7 @@ if __name__ == '__main__':
         else:
             exercise(phase)
     except Exception as error:
-        print(f'::error::Credential-provider VM fixture failed ({phase}, {type(error).__name__})')
+        frames = traceback.extract_tb(error.__traceback__)
+        location = ' > '.join(f'{Path(frame.filename).name}:{frame.lineno}' for frame in frames)
+        print(f'::error::Credential-provider VM fixture failed ({phase}, {type(error).__name__}, {location})')
         sys.exit(1)

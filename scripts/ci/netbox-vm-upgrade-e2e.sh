@@ -278,8 +278,24 @@ PY
   [[ $(runuser -u postgres -- psql -X -At -d netbox -c "SELECT count(*) FROM pg_extension WHERE extname='ltree'") == 0 ]]
   wait_health "$old"
 fi
-(cd "$root/netbox" && runuser -u netbox -- "$root/venv/bin/python" manage.py shell -c \
-  "from extras.models import Tag; Tag.objects.create(name='Upgrade CI',slug='upgrade-ci',color='123456')")
+fixture_manage() {
+  if [[ -z "$credential_case" ]]; then
+    (cd "$root/netbox" && runuser -u netbox -- "$root/venv/bin/python" manage.py "$@")
+  else
+    python3 - "$@" <<'PY'
+import sys
+sys.path.insert(0, '/opt/netbox-ops')
+from netbox_ops.config import load_config
+from netbox_ops.restore_environment import netbox_runtime, run_application
+
+runtime = netbox_runtime(load_config())
+result = run_application(runtime, [str(runtime.working_directory / 'manage.py'), *sys.argv[1:]], capture=False)
+sys.exit(result.returncode)
+PY
+  fi
+}
+fixture_manage shell -c \
+  "from extras.models import Tag; Tag.objects.create(name='Upgrade CI',slug='upgrade-ci',color='123456')"
 media="$root/netbox/media/upgrade-ci.txt"
 printf 'upgrade media fixture\n' > "$media"
 chown netbox:netbox "$media"
@@ -435,6 +451,7 @@ import curses
 import sys
 import subprocess
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -444,6 +461,7 @@ from netbox_ops.i18n import Translator
 from netbox_ops.tui import CursesMenu
 from netbox_ops.upgrade_dashboard import UpgradeDashboard
 from netbox_ops.upgrade_plan import UpgradePlanError
+from netbox_ops.upgrade_ui import execute_plan
 from tests.helpers.fake_screen import FakeScreen
 
 scenario, target, plugin, plugin_target, status_url = sys.argv[1:]
@@ -565,13 +583,23 @@ assert not Path('/var/lib/netbox-ops/upgrade.pending').exists()
 assert not any(cfg.backup_directory.iterdir())
 assert dashboard._enabled('execute')
 # Use the exact reviewed plan, the real confirmation prompts and the actual
-# worker/progress path. Do not patch execute_plan or the backend here.
+# worker/progress path. Record only exception locations if execution fails.
 menu.t = dashboard.t = Translator('en')
 approval = [10, *map(ord, status_url), 10, 10, *map(ord, 'UPGRADE'), 10]
 if plan.requires_strong_confirmation:
     approval.extend([*map(ord, 'UNCERTAIN'), 10])
 screen.keys = iter([*approval, 10])
-assert menu._execute_reviewed_upgrade('Upgrade', cfg, operation, plan)
+def observe_execution(*args, **kwargs):
+    try:
+        return execute_plan(*args, **kwargs)
+    except Exception as exc:
+        entries = traceback.extract_tb(exc.__traceback__)
+        location = ' > '.join(f'{Path(frame.filename).name}:{frame.lineno}' for frame in entries)
+        print(f'::error::Upgrade execution failed ({type(exc).__name__}, {location})')
+        raise
+
+with patch('netbox_ops.upgrade_ui.execute_plan', side_effect=observe_execution):
+    assert menu._execute_reviewed_upgrade('Upgrade', cfg, operation, plan)
 assert any('Upgrade validated.' in text for _, _, text, _ in screen.frames[-1]), screen.frames[-1]
 model.reset()
 assert not dashboard._enabled('execute')
@@ -637,9 +665,9 @@ fi
 [[ $(sha256sum "$root/netbox/netbox/configuration.py" | cut -d' ' -f1) == "$config_sha" ]]
 [[ $(sha256sum "$media" | cut -d' ' -f1) == "$media_sha" ]]
 [[ $(stat -c '%U:%G:%a' "$media") == netbox:netbox:640 ]]
-(cd "$root/netbox" && runuser -u netbox -- "$root/venv/bin/python" manage.py shell -c \
-  "from extras.models import Tag; assert Tag.objects.get(slug='upgrade-ci').name=='Upgrade CI'")
-(cd "$root" && "$root/venv/bin/python" netbox/manage.py migrate --check --noinput)
+fixture_manage shell -c \
+  "from extras.models import Tag; assert Tag.objects.get(slug='upgrade-ci').name=='Upgrade CI'"
+fixture_manage migrate --check --noinput
 if [[ "$scenario" == plugins || "$scenario" == combined ]]; then
   grep -qx "$plugin==$new_plugin" "$root/local_requirements.txt"
   grep -qx 'tomli-w==1.2.0' "$root/local_requirements.txt"
