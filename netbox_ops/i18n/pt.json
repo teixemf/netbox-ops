@@ -178,7 +178,7 @@
   "tui_action_unavailable": "Acção indisponível para o estado actual do serviço.",
   "tui_confirm_token": "Escreva exactamente {token} para confirmar.",
   "tui_log_count_title": "Quantidade de logs",
-  "tui_log_count_info": "Introduza um número entre 1 e 500.",
+  "tui_log_count_info": "Introduza um número entre 1 e {maximum}.",
   "tui_log_count_prompt": "Linhas: ",
   "action_enable": "Activar no arranque",
   "action_disable": "Desactivar no arranque",

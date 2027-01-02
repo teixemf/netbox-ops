@@ -20,7 +20,7 @@ from .config import CONFIG_PATH, SERVICE_NAMES, ConfigError, load_config
 from .i18n import Translator
 from .journal import JournalPanel, JournalViewport
 from .menu import TUI_MENU_ACTIONS
-from .services import (ServiceError, ServiceState, SystemdServices, ServiceVersionCache,
+from .services import (MAX_LOG_LINES, ServiceError, ServiceState, SystemdServices, ServiceVersionCache,
                        challenge, order_services, perform_service_batch)
 
 if TYPE_CHECKING:
@@ -28,7 +28,6 @@ if TYPE_CHECKING:
 
 SECTIONS = {0: 'menu_services', 1: 'menu_backups', 2: 'menu_updates',
             3: 'menu_maintenance'}
-LOG_COUNTS = (10, 20, 50, 100, 200, 500)
 ACTIONS = ('start', 'stop', 'restart', 'enable', 'disable')
 
 
@@ -586,7 +585,7 @@ class CursesMenu:
         while True:
             frame = self._frame(self.t('tui_log_count_title'), self.t('tui_confirm_hint'))
             if frame:
-                self._put(4, 3, self.t('tui_log_count_info'))
+                self._put(4, 3, self.t('tui_log_count_info', maximum=MAX_LOG_LINES))
                 self._put(6, 3, f'{self.t("tui_log_count_prompt")}({initial}) {typed}', 'section')
                 self.stdscr.refresh()
             key = self.stdscr.getch()
@@ -594,11 +593,11 @@ class CursesMenu:
                 return None
             if key in (10, 13, curses.KEY_ENTER):
                 value = int(typed) if typed else initial
-                if 1 <= value <= 500:
+                if 1 <= value <= MAX_LOG_LINES:
                     return value
             elif key in (curses.KEY_BACKSPACE, 127, 8):
                 typed = typed[:-1]
-            elif 48 <= key <= 57 and len(typed) < 3:
+            elif 48 <= key <= 57 and len(typed) <= len(str(MAX_LOG_LINES)):
                 typed += chr(key)
 
     def _status(self) -> None:
