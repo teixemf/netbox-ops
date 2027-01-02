@@ -224,6 +224,7 @@ POSTGRES
 cat > "$pgdata/pg_hba.conf" <<'HBA'
 local all postgres             peer
 host  netbox netbox 127.0.0.1/32 scram-sha-256
+host  /^nbo_stage_[0-9a-f]{16}$ netbox 127.0.0.1/32 scram-sha-256
 HBA
 restorecon -RF "$pgdata"
 systemctl start postgresql.service
